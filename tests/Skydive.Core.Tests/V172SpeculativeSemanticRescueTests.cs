@@ -1,0 +1,570 @@
+using System.Collections.Concurrent;
+using System.Net;
+using System.Text;
+using System.Text.Json;
+
+namespace Skydive.Core.Tests;
+
+internal static class V172SpeculativeSemanticRescueTests
+{
+    private static readonly SpeechUtteranceMetrics Near = new(.06, .03, 300, 10);
+    private static readonly AzureConnection FakeConnection = new(_ => ValueTask.FromResult("test-bearer-token"));
+
+    public static async Task RunAsync(Action<bool, string> check)
+    {
+        TestDeterministicPreGateInvariants(check);
+        await TestEndToEndLocalActiveRescueAndShadowCloudBypassAsync(check);
+        await TestGemmaIncompatibleAndTimeoutColdFallbackAsync(check);
+        await TestNewSpeechOnsetInterruptionPreservesFinalAndInputDriftForcesFreshCaptureAsync(check);
+        await TestMultiSegmentDecisionChainSemanticRescueAsync(check);
+    }
+
+    private static void TestDeterministicPreGateInvariants(Action<bool, string> check)
+    {
+        // Positive cases: strictly equivalent after benign filler / polite lead-in removal
+        var p1 = SpeculativeSemanticRescueGate.Evaluate("嗯，我们打开 Teams", "打开 Teams");
+        var p2 = SpeculativeSemanticRescueGate.Evaluate("uh please open Chrome", "open Chrome");
+        var p3 = SpeculativeSemanticRescueGate.Evaluate("那个，帮我打开设置", "打开设置");
+        var p4 = SpeculativeSemanticRescueGate.Evaluate("打开 嗯，设置", "打开 设置");
+        var p5 = SpeculativeSemanticRescueGate.Evaluate("打开 Chrome", "嗯，打开 Chrome");
+
+        check(p1.IsEligible && p1.Kind == SpeculativeSemanticRescueKind.Equivalent &&
+              p2.IsEligible && p3.IsEligible && p4.IsEligible && p5.IsEligible,
+            $"v1.72 gate: benign filler & polite lead-in equivalents pass deterministic pre-gate (p1={p1.Reason}, p2={p2.Reason}, p3={p3.Reason}, p4={p4.Reason}, p5={p5.Reason})");
+
+        // Negative cases: MUST fail closed without ever invoking Gemma!
+        var nStrict = SpeculativeSemanticRescueGate.Evaluate("打开 Teams", "打开 Teams。");
+        var nAdditive = SpeculativeSemanticRescueGate.Evaluate("打开 Teams", "打开 Teams 并搜索 Alice");
+        var nCjkSwap = SpeculativeSemanticRescueGate.Evaluate("给张三打电话", "给李四打电话");
+        var nAppSwap = SpeculativeSemanticRescueGate.Evaluate("打开微信", "打开日历");
+        var nHomophone = SpeculativeSemanticRescueGate.Evaluate("找玉林", "找玉玲");
+        var nAsciiSwap = SpeculativeSemanticRescueGate.Evaluate("open Teams", "open Chrome");
+        var nCaseOnly = SpeculativeSemanticRescueGate.Evaluate("open Teams", "open teams");
+        var nLeadCaseDiff = SpeculativeSemanticRescueGate.Evaluate("我们打开 Teams", "打开 teams");
+        var nDictation = SpeculativeSemanticRescueGate.Evaluate("发消息说 嗯 你好", "发消息说 你好");
+        var nQuoted = SpeculativeSemanticRescueGate.Evaluate("查找 \"um hello\"", "查找 \"hello\"");
+        var nDigits = SpeculativeSemanticRescueGate.Evaluate("设置 1 分钟", "设置 1.5 分钟");
+        var nSymbols = SpeculativeSemanticRescueGate.Evaluate("打开 a+b", "打开 a$b");
+        var nInternalPunct = SpeculativeSemanticRescueGate.Evaluate("打开 C:\\a", "打开 C:/a");
+        var nOverride = SpeculativeSemanticRescueGate.Evaluate("打开 Chrome", "不对打开 Chrome");
+        var nBrake = SpeculativeSemanticRescueGate.Evaluate("打开 Chrome", "停下算了");
+        var nPossessive = SpeculativeSemanticRescueGate.Evaluate("我的文档", "文档");
+        var nPoliteQuestion = SpeculativeSemanticRescueGate.Evaluate("请问现在几点", "现在几点");
+        var nConnector = SpeculativeSemanticRescueGate.Evaluate("打开 Chrome 然后搜索", "打开 Chrome 搜索");
+
+        check(!nStrict.IsEligible && nStrict.Reason == "already_strict_match" &&
+              !nAdditive.IsEligible &&
+              !nCjkSwap.IsEligible &&
+              !nAppSwap.IsEligible &&
+              !nHomophone.IsEligible &&
+              !nAsciiSwap.IsEligible && nAsciiSwap.Reason == "ascii_entity_mismatch" &&
+              !nCaseOnly.IsEligible && nCaseOnly.Reason == "case_only" &&
+              !nLeadCaseDiff.IsEligible &&
+              !nDictation.IsEligible && nDictation.Reason == "dictation_mismatch" &&
+              !nQuoted.IsEligible && nQuoted.Reason == "quoted_literal_mismatch" &&
+              !nDigits.IsEligible && nDigits.Reason == "digit_mismatch" &&
+              !nSymbols.IsEligible && nSymbols.Reason == "symbol_mismatch" &&
+              !nInternalPunct.IsEligible && nInternalPunct.Reason == "internal_punctuation" &&
+              !nOverride.IsEligible && nOverride.Reason == "brake_or_override" &&
+              !nBrake.IsEligible &&
+              !nPossessive.IsEligible &&
+              !nPoliteQuestion.IsEligible &&
+              !nConnector.IsEligible,
+            "v1.72 gate: strictly rejects additive tails, CJK/app/ASCII entity swaps, dictation/quotes/digits/symbols/case/override/possessive/connectors");
+
+        // StrictPromotionKey MUST remain untouched!
+        check(!PartialASRShadowEvaluator.MatchesForSpeculativePromotion("嗯，我们打开 Teams", "打开 Teams"),
+            "v1.72 gate: StrictPromotionKey / MatchesForSpeculativePromotion remains strictly unchanged");
+
+        // Multi-segment chain gate rejects cross-fragment dictation payload changes!
+        var chainDict = SpeculativeSemanticRescueGate.EvaluateChain(
+            "嗯 你好", "你好",
+            "发消息说 嗯 你好", "发消息说 你好");
+        check(!chainDict.IsEligible && chainDict.Reason == "chain_dictation_mismatch",
+            $"v1.72 gate: EvaluateChain blocks cross-fragment dictation payload drift (reason={chainDict.Reason})");
+    }
+
+    private static async Task TestEndToEndLocalActiveRescueAndShadowCloudBypassAsync(Action<bool, string> check)
+    {
+        // 1. local + active rescues "嗯，我们打开 Chrome" -> "打开 Chrome" and promotes with 1 total LLM request!
+        var telemetry = new RecordingTelemetry();
+        var desktop = new ControllableDesktop();
+        var stubPredictor = new ControlledLocalPredictor
+        {
+            HandoffVerdictFactory = (_, _, _) => Task.FromResult(LocalHandoffVerdict.Compatible(0.94))
+        };
+        using var localActive = CloudDecisionSidecar.Create(
+            () => throw new InvalidOperationException("No Azure"),
+            telemetry,
+            () => "TestApp",
+            k => k switch
+            {
+                SkydiveEnvConfig.DecisionBackendEnvVar => "local",
+                "SKYDIVE_CLOUD_DECISION_MODE" => "active",
+                _ => null
+            },
+            nowMs: () => 0,
+            localPredictor: stubPredictor)!;
+
+        int modelRequests = 0;
+        using var terra = CreateTerra(() =>
+        {
+            Interlocked.Increment(ref modelRequests);
+            return CompletedReply("rescued_plan");
+        });
+        using var session = CreateSession(terra, desktop, telemetry, localActive);
+        session.OnVoiceSessionStarted();
+        session.OnVoiceSpeechStarted("u_rescue_1");
+        session.OnVoicePartialTranscript("嗯，我们打开 Chrome", "u_rescue_1", Near, identityVerified: true);
+        session.OnVoiceSpeechStopped(Near, "u_rescue_1", "嗯，我们打开 Chrome");
+        await WaitUntilAsync(() => Volatile.Read(ref modelRequests) == 1);
+
+        var report = await session.HandleVoiceFinalTranscriptAsync("打开 Chrome", Near, "u_rescue_1")
+            .WaitAsync(TimeSpan.FromSeconds(5));
+
+        var verifyEvt = telemetry.Events.FirstOrDefault(e => e.Name == "voice.speculative_semantic_verify");
+        string serializedVerify = JsonSerializer.Serialize(verifyEvt.Fields ?? new Dictionary<string, object?>());
+        bool privacySafe = verifyEvt.Name == "voice.speculative_semantic_verify" &&
+                           Equals(verifyEvt.Fields!["verdict"], "compatible") &&
+                           Equals(verifyEvt.Fields["backend"], "local") &&
+                           !serializedVerify.Contains("Chrome", StringComparison.Ordinal) &&
+                           !serializedVerify.Contains("打开", StringComparison.Ordinal);
+        bool promotedHit = telemetry.Events.Any(e => e.Name == "speculative.outcome" && Equals(e.Fields["hit"], true));
+
+        check(report is { Completed: true, FinalSay: "rescued_plan" } &&
+              Volatile.Read(ref modelRequests) == 1 &&
+              stubPredictor.HandoffCalls == 1 &&
+              promotedHit &&
+              privacySafe,
+            $"v1.72 E2E: local+active rescues filler/lead-in mismatch with 1 LLM call, promotes hit, and logs zero raw text (reqs={modelRequests}, handoff={stubPredictor.HandoffCalls}, hit={promotedHit}, priv={privacySafe})");
+
+        // 2. local + shadow MUST NEVER invoke VerifyEarlyHandoffCompatibilityAsync (observe-only)!
+        var telShadow = new RecordingTelemetry();
+        var stubShadow = new ControlledLocalPredictor();
+        using var localShadow = CloudDecisionSidecar.Create(
+            () => throw new InvalidOperationException("No Azure"),
+            telShadow,
+            () => "TestApp",
+            k => k switch
+            {
+                SkydiveEnvConfig.DecisionBackendEnvVar => "local",
+                "SKYDIVE_CLOUD_DECISION_MODE" => "shadow",
+                _ => null
+            },
+            nowMs: () => 0,
+            localPredictor: stubShadow)!;
+        int shadowModelReqs = 0;
+        using var terraShadow = CreateTerra(() =>
+        {
+            Interlocked.Increment(ref shadowModelReqs);
+            return CompletedReply("shadow_cold");
+        });
+        using var shadowSession = CreateSession(terraShadow, new ControllableDesktop(), telShadow, localShadow);
+        shadowSession.OnVoiceSessionStarted();
+        shadowSession.OnVoiceSpeechStarted("u_sh_1");
+        shadowSession.OnVoicePartialTranscript("嗯，我们打开 Chrome", "u_sh_1", Near, identityVerified: true);
+        shadowSession.OnVoiceSpeechStopped(Near, "u_sh_1", "嗯，我们打开 Chrome");
+        await WaitUntilAsync(() => Volatile.Read(ref shadowModelReqs) == 1);
+        var shadowRep = await shadowSession.HandleVoiceFinalTranscriptAsync("打开 Chrome", Near, "u_sh_1")
+            .WaitAsync(TimeSpan.FromSeconds(5));
+
+        check(!localShadow.SupportsSemanticHandoffVerification &&
+              stubShadow.HandoffCalls == 0 &&
+              Volatile.Read(ref shadowModelReqs) == 2 &&
+              shadowRep is { Completed: true, FinalSay: "shadow_cold" },
+            $"v1.72 E2E: local+shadow preserves strict observe-only isolation with zero Gemma verify calls (handoff={stubShadow.HandoffCalls}, reqs={shadowModelReqs})");
+    }
+
+    private static async Task TestGemmaIncompatibleAndTimeoutColdFallbackAsync(Action<bool, string> check)
+    {
+        foreach (bool isTimeout in new[] { false, true })
+        {
+            var telemetry = new RecordingTelemetry();
+            var stub = new ControlledLocalPredictor
+            {
+                HandoffVerdictFactory = async (_, _, ct) =>
+                {
+                    if (isTimeout)
+                    {
+                        await Task.Delay(1200, ct);
+                        return LocalHandoffVerdict.Compatible(0.99);
+                    }
+                    return LocalHandoffVerdict.Incompatible(0.22);
+                }
+            };
+            using var sidecar = CloudDecisionSidecar.Create(
+                () => throw new InvalidOperationException("No Azure"),
+                telemetry,
+                () => "TestApp",
+                k => k switch
+                {
+                    SkydiveEnvConfig.DecisionBackendEnvVar => "local",
+                    "SKYDIVE_CLOUD_DECISION_MODE" => "active",
+                    _ => null
+                },
+                nowMs: () => 0,
+                localPredictor: stub)!;
+
+            int modelReqs = 0;
+            using var terra = CreateTerra(() =>
+            {
+                int n = Interlocked.Increment(ref modelReqs);
+                return CompletedReply(n == 1 ? "spec_discarded" : "cold_fallback");
+            });
+            using var session = CreateSession(terra, new ControllableDesktop(), telemetry, sidecar);
+            session.OnVoiceSessionStarted();
+            session.OnVoiceSpeechStarted("u_rej");
+            session.OnVoicePartialTranscript("嗯，打开设置", "u_rej", Near, identityVerified: true);
+            session.OnVoiceSpeechStopped(Near, "u_rej", "嗯，打开设置");
+            await WaitUntilAsync(() => Volatile.Read(ref modelReqs) == 1);
+
+            var rep = await session.HandleVoiceFinalTranscriptAsync("打开设置", Near, "u_rej")
+                .WaitAsync(TimeSpan.FromSeconds(5));
+            var verifyEvt = telemetry.Events.FirstOrDefault(e => e.Name == "voice.speculative_semantic_verify");
+            string expectedVerdict = isTimeout ? "abstain" : "incompatible";
+            check(rep is { Completed: true, FinalSay: "cold_fallback" } &&
+                  Volatile.Read(ref modelReqs) == 2 &&
+                  Equals(verifyEvt.Fields?["verdict"], expectedVerdict),
+                $"v1.72 E2E: Gemma {(isTimeout ? "timeout" : "incompatible")} fails closed to exactly one full Final cold fallback (reqs={modelReqs}, verdict={verifyEvt.Fields?["verdict"]})");
+        }
+    }
+
+    private static async Task TestNewSpeechOnsetInterruptionPreservesFinalAndInputDriftForcesFreshCaptureAsync(Action<bool, string> check)
+    {
+        // 1. New speech onset during semantic verify cancels verify, preserves interrupted Final in _unactedVoiceBuffer,
+        //    and NEVER double-submits!
+        var enteredVerify = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        bool verifyCancelled = false;
+        var stubInt = new ControlledLocalPredictor
+        {
+            HandoffVerdictFactory = async (_, _, ct) =>
+            {
+                enteredVerify.TrySetResult();
+                try { await Task.Delay(5000, ct); return LocalHandoffVerdict.Compatible(0.95); }
+                catch (OperationCanceledException) { verifyCancelled = true; throw; }
+            }
+        };
+        var telInt = new RecordingTelemetry();
+        using var sidecarInt = CloudDecisionSidecar.Create(
+            () => throw new InvalidOperationException("No Azure"),
+            telInt,
+            () => "TestApp",
+            k => k switch
+            {
+                SkydiveEnvConfig.DecisionBackendEnvVar => "local",
+                "SKYDIVE_CLOUD_DECISION_MODE" => "active",
+                _ => null
+            },
+            nowMs: () => 0,
+            localPredictor: stubInt)!;
+
+        int reqsInt = 0;
+        var capturedBodies = new ConcurrentQueue<string>();
+        using var terraInt = CreateTerra(body =>
+        {
+            capturedBodies.Enqueue(body);
+            Interlocked.Increment(ref reqsInt);
+            return CompletedReply("merged_turn");
+        });
+        using var sessionInt = CreateSession(terraInt, new ControllableDesktop(), telInt, sidecarInt);
+        sessionInt.OnVoiceSessionStarted();
+        sessionInt.OnVoiceSpeechStarted("u_int_1");
+        sessionInt.OnVoicePartialTranscript("嗯，打开设置", "u_int_1", Near, identityVerified: true);
+        sessionInt.OnVoiceSpeechStopped(Near, "u_int_1", "嗯，打开设置");
+        await WaitUntilAsync(() => Volatile.Read(ref reqsInt) == 1);
+
+        Task<AgentTurnReport?> interruptedFinalTask = sessionInt.HandleVoiceFinalTranscriptAsync("打开设置", Near, "u_int_1");
+        await enteredVerify.Task.WaitAsync(TimeSpan.FromSeconds(2));
+
+        // User starts speaking continuation while Gemma verification is still in flight!
+        sessionInt.OnVoiceSpeechStarted("u_int_2");
+        var interruptedReport = await interruptedFinalTask.WaitAsync(TimeSpan.FromSeconds(2));
+        bool bufferedPreserved = sessionInt.HasDeferredPreemptedVoiceFragmentsForTesting;
+
+        // Finish second utterance -> should compose buffered "打开设置" with "查一下蓝牙"!
+        sessionInt.OnVoicePartialTranscript("查一下蓝牙", "u_int_2", Near, identityVerified: true);
+        sessionInt.OnVoiceSpeechStopped(Near, "u_int_2", "查一下蓝牙");
+        var secondRep = await sessionInt.HandleVoiceFinalTranscriptAsync("查一下蓝牙", Near, "u_int_2")
+            .WaitAsync(TimeSpan.FromSeconds(5));
+        string lastBody = System.Text.RegularExpressions.Regex.Unescape(capturedBodies.LastOrDefault() ?? "");
+        check(verifyCancelled &&
+              interruptedReport is null &&
+              bufferedPreserved &&
+              secondRep is { Completed: true } &&
+              lastBody.Contains("打开设置", StringComparison.Ordinal) &&
+              lastBody.Contains("查一下蓝牙", StringComparison.Ordinal),
+            $"v1.72 E2E: new speech onset during semantic verify cancels verify, returns null without double-submit, preserves Final in buffer, and merges with next speech (cancelled={verifyCancelled}, buf={bufferedPreserved})");
+
+        // 2. Physical input tick changing during semantic verify MUST abort promotion and force fresh capture!
+        var desktopDrift = new ControllableDesktop();
+        var stubDrift = new ControlledLocalPredictor
+        {
+            HandoffVerdictFactory = (_, _, _) =>
+            {
+                desktopDrift.InputTick += 100; // simulated user physical key/click during verify!
+                return Task.FromResult(LocalHandoffVerdict.Compatible(0.96));
+            }
+        };
+        var telDrift = new RecordingTelemetry();
+        using var sidecarDrift = CloudDecisionSidecar.Create(
+            () => throw new InvalidOperationException("No Azure"),
+            telDrift,
+            () => "TestApp",
+            k => k switch
+            {
+                SkydiveEnvConfig.DecisionBackendEnvVar => "local",
+                "SKYDIVE_CLOUD_DECISION_MODE" => "active",
+                _ => null
+            },
+            nowMs: () => 0,
+            localPredictor: stubDrift)!;
+        int driftReqs = 0;
+        using var terraDrift = CreateTerra(() =>
+        {
+            int n = Interlocked.Increment(ref driftReqs);
+            return CompletedReply(n == 1 ? "stale_spec" : "fresh_after_drift");
+        });
+        using var sessionDrift = CreateSession(terraDrift, desktopDrift, telDrift, sidecarDrift);
+        sessionDrift.OnVoiceSessionStarted();
+        sessionDrift.OnVoiceSpeechStarted("u_dr");
+        sessionDrift.OnVoicePartialTranscript("嗯，打开设置", "u_dr", Near, identityVerified: true);
+        sessionDrift.OnVoiceSpeechStopped(Near, "u_dr", "嗯，打开设置");
+        await WaitUntilAsync(() => Volatile.Read(ref driftReqs) == 1);
+        int capturesBeforeFinal = desktopDrift.CaptureCount;
+        var driftRep = await sessionDrift.HandleVoiceFinalTranscriptAsync("打开设置", Near, "u_dr")
+            .WaitAsync(TimeSpan.FromSeconds(5));
+        check(driftRep is { Completed: true, FinalSay: "fresh_after_drift" } &&
+              Volatile.Read(ref driftReqs) == 2 &&
+              desktopDrift.CaptureCount > capturesBeforeFinal,
+            $"v1.72 E2E: physical input tick change during semantic verify blocks promotion and forces fresh capture (reqs={driftReqs}, caps={capturesBeforeFinal}->{desktopDrift.CaptureCount})");
+    }
+
+    private static async Task TestMultiSegmentDecisionChainSemanticRescueAsync(Action<bool, string> check)
+    {
+        double now = 0;
+        var telemetry = new RecordingTelemetry();
+        var desktop = new ControllableDesktop();
+        string? seenEarly = null, seenFinal = null;
+        var stub = new ControlledLocalPredictor
+        {
+            ClassifyFactory = (_, _, _, _) => Task.FromResult(LocalDecisionOutcome.FromScores(0.95, 0.01)),
+            HandoffVerdictFactory = (early, final, _) =>
+            {
+                seenEarly = early;
+                seenFinal = final;
+                return Task.FromResult(LocalHandoffVerdict.Compatible(0.93));
+            }
+        };
+        using var sidecar = CloudDecisionSidecar.Create(
+            () => throw new InvalidOperationException("No Azure"),
+            telemetry,
+            () => "TestApp",
+            k => k switch
+            {
+                SkydiveEnvConfig.DecisionBackendEnvVar => "local",
+                "SKYDIVE_CLOUD_DECISION_MODE" => "active",
+                _ => null
+            },
+            nowMs: () => Volatile.Read(ref now),
+            localPredictor: stub)!;
+
+        int reqs = 0;
+        using var terra = CreateTerra(() =>
+        {
+            Interlocked.Increment(ref reqs);
+            return CompletedReply("multi_seg_rescued");
+        });
+        using var session = CreateSession(terra, desktop, telemetry, sidecar);
+        session.OnVoiceSessionStarted();
+
+        // Segment A: "Find"
+        session.OnVoiceSpeechStarted("seg_a");
+        now = 200;
+        session.OnVoiceSpeechStopped(Near, "seg_a", "");
+        now = 300;
+        // Segment B preempts A before A's Final arrives
+        session.OnVoiceSpeechStarted("seg_b");
+        now = 400;
+        await session.HandleVoiceFinalTranscriptAsync("打开 Chrome", Near, "seg_a");
+        session.OnVoicePartialTranscript("嗯，帮我查天气", "seg_b", Near, identityVerified: true);
+        await sidecar.WhenIdle.WaitAsync(TimeSpan.FromSeconds(2));
+        await WaitUntilAsync(() => Volatile.Read(ref reqs) == 1 && session.HasPendingSpeculativeTurnForTesting);
+
+        session.OnVoiceSpeechStopped(Near, "seg_b", "嗯，帮我查天气");
+        var rep = await session.HandleVoiceFinalTranscriptAsync("查天气", Near, "seg_b")
+            .WaitAsync(TimeSpan.FromSeconds(5));
+
+        check(rep is { Completed: true, FinalSay: "multi_seg_rescued" } &&
+              Volatile.Read(ref reqs) == 1 &&
+              seenEarly is not null && seenEarly.Contains("打开 Chrome", StringComparison.Ordinal) && seenEarly.Contains("嗯，帮我查天气", StringComparison.Ordinal) &&
+              seenFinal is not null && seenFinal.Contains("打开 Chrome", StringComparison.Ordinal) && seenFinal.Contains("查天气", StringComparison.Ordinal),
+            $"v1.72 E2E: multi-segment Decision chain passes full joined early/final text to Gemma and promotes cleanly (reqs={reqs}, early='{seenEarly}', final='{seenFinal}')");
+    }
+
+    private static TerraResponsesClient CreateTerra(Func<HttpResponseMessage> reply) =>
+        CreateTerra(_ => reply());
+
+    private static TerraResponsesClient CreateTerra(Func<string, HttpResponseMessage> reply)
+    {
+        var terra = new TerraResponsesClient(FakeConnection, new LambdaHttpHandler(async req =>
+        {
+            string body = req.Content is not null ? await req.Content.ReadAsStringAsync() : "";
+            return reply(body);
+        }));
+        terra.SyncPictureGeometry(1056, 594, 1.5, CursorSpeedPreset.Balanced);
+        return terra;
+    }
+
+    private static AgentSession CreateSession(TerraResponsesClient terra, ControllableDesktop desktop, RecordingTelemetry telemetry, CloudDecisionSidecar sidecar)
+    {
+        var opts = new AgentSessionOptions
+        {
+            EnableInterCommandPacing = false,
+            SpeculativePartialAsrEnabled = true,
+            VoiceHoldEnabled = false,
+            VadMinUtterancePeakRms = 0.015
+        };
+        var session = new AgentSession(
+            terra,
+            SkydiveWireProtocol.Default,
+            desktop,
+            new NullOverlay(),
+            telemetry,
+            new NullArchive(),
+            new NullMemory(),
+            opts,
+            cloudDecision: sidecar);
+        session.DesktopControlEnabled = true;
+        session.ScreenAccessEnabled = true;
+        return session;
+    }
+
+    private sealed class NullOverlay : IOverlayPresenter
+    {
+        public Task<ToolExecutionResult> ApplyOverlayAsync(WireCommand command, CapturedFrame? activeFrame, CancellationToken ct) =>
+            Task.FromResult(ToolExecutionResult.Success("{\"ok\":true}"));
+        public Task ShowAgentCursorAsync(DesktopPixel pixel, bool clickPulse, CancellationToken ct) => Task.CompletedTask;
+        public Task HideAgentCursorAsync(CancellationToken ct) => Task.CompletedTask;
+        public string DescribeVisibleOverlays() => string.Empty;
+    }
+
+    private sealed class NullArchive : IScreenArchive
+    {
+        public int RecordFrame(byte[] jpeg, int width, int height, string app, string windowTitle, string action, string hint) => 1;
+        public IReadOnlyList<ArchivedFrameInfo> QueryList(string? filter = null) => [];
+        public IReadOnlyList<FrameAttachment> RecallFrames(RecallScreenAction query) => [];
+    }
+
+    private sealed class NullMemory : IMemoryStore
+    {
+        public string ReadMemory(string? fileName = null) => string.Empty;
+        public string PatchMemory(string fileName, string content, string mode) => "ok";
+    }
+
+    private static HttpResponseMessage CompletedReply(string say)
+    {
+        string sse =
+            "data: {\"type\":\"response.created\",\"response\":{\"id\":\"r_v172\"}}\n\n" +
+            $"data: {{\"type\":\"response.output_text.delta\",\"delta\":{JsonSerializer.Serialize($"say \"{say}\"\ndone\n")}}}\n\n" +
+            "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"r_v172\",\"status\":\"completed\"}}\n\n";
+        return new HttpResponseMessage(HttpStatusCode.OK)
+        {
+            Content = new StringContent(sse, Encoding.UTF8, "text/event-stream")
+        };
+    }
+
+    private static async Task WaitUntilAsync(Func<bool> cond, int timeoutMs = 3000)
+    {
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        while (!cond() && sw.ElapsedMilliseconds < timeoutMs)
+            await Task.Delay(10);
+    }
+
+    private sealed class ControlledLocalPredictor : ILocalDecisionPredictor
+    {
+        public int HandoffCalls;
+        public Func<string, string, string, CancellationToken, Task<LocalDecisionOutcome>>? ClassifyFactory { get; set; }
+        public Func<string, string, CancellationToken, Task<LocalHandoffVerdict>>? HandoffVerdictFactory { get; set; }
+
+        public Task WarmUpAsync(CancellationToken ct = default) => Task.CompletedTask;
+        public Task<string?> EnsureSetupAsync(CancellationToken ct = default) => Task.FromResult<string?>(null);
+        public Task<LocalDecisionOutcome> ClassifyAsync(string partialTranscript, string frontmostApp, string activeTurnStatus, CancellationToken ct = default, bool allowSetup = true) =>
+            ClassifyFactory is not null
+                ? ClassifyFactory(partialTranscript, frontmostApp, activeTurnStatus, ct)
+                : Task.FromResult(LocalDecisionOutcome.FromScores(0.05, 0.01));
+
+        public Task<LocalHandoffVerdict> VerifyEarlyHandoffCompatibilityAsync(string dispatchedPartial, string finalTranscript, CancellationToken ct = default)
+        {
+            Interlocked.Increment(ref HandoffCalls);
+            return HandoffVerdictFactory is not null
+                ? HandoffVerdictFactory(dispatchedPartial, finalTranscript, ct)
+                : Task.FromResult(LocalHandoffVerdict.Compatible(0.95));
+        }
+
+        public void Dispose() { }
+    }
+
+    private sealed class LambdaHttpHandler(Func<HttpRequestMessage, Task<HttpResponseMessage>> fn) : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken) => fn(request);
+    }
+
+    private sealed class ControllableDesktop : IDesktopEnvironment
+    {
+        private static readonly byte[] FakeJpeg = [0xFF, 0xD8, 0xFF, 0xD9];
+        public int CaptureCount;
+        public uint InputTick = 42;
+        public string ActiveAppName => "TestApp";
+        public string ActiveWindowTitle => "Window";
+        public bool IsForegroundSelf => false;
+        public int ActiveExternalProcessId => 1001;
+        public nint ActiveExternalWindowHandle => (nint)2001;
+        public nint ActiveDisplayHandle => (nint)3001;
+        public bool IsInUnstableDisplayTransition => false;
+        public long DisplayTopologyRevision => 1;
+        public CursorSpeedPreset CursorSpeed => CursorSpeedPreset.Balanced;
+        public IReadOnlyList<string> HeldInputs => Array.Empty<string>();
+        public uint GetLastInputTick() => InputTick;
+        public Task<bool> RestoreExternalFocusAsync(CancellationToken ct) => Task.FromResult(true);
+        public Task<CapturedFrame> CaptureScreenAsync(bool highDetail, PixelRect? roiOnFullImage, CancellationToken ct)
+        {
+            int seq = Interlocked.Increment(ref CaptureCount);
+            return Task.FromResult(new CapturedFrame(
+                seq,
+                DateTimeOffset.UtcNow,
+                FakeJpeg,
+                1056,
+                594,
+                new PixelRect(0, 0, 1584, 891),
+                (nint)3001,
+                (nint)2001,
+                "TestApp",
+                "Window"));
+        }
+        public Task<(CapturedFrame Frame, bool Changed, bool Settled)> WaitForSettleAsync(CapturedFrame baseline, int maxWaitMs, CancellationToken ct) =>
+            Task.FromResult((baseline, true, true));
+        public Task<ToolExecutionResult> ExecuteDesktopActionAsync(WireCommand command, CapturedFrame activeFrame, DesktopPixel? anchoredPixel, (double X, double Y)? anchoredImagePoint, CancellationToken ct) =>
+            Task.FromResult(ToolExecutionResult.Success("{\"ok\":true}", mutatesDesktop: true));
+        public Task<int> ReleaseAllHeldInputsAsync() => Task.FromResult(0);
+        public Task<IReadOnlyList<WindowDescriptor>> ListWindowsAsync(CancellationToken ct) => Task.FromResult<IReadOnlyList<WindowDescriptor>>([]);
+    }
+
+    private sealed class RecordingTelemetry : ITelemetrySink
+    {
+        private int _seq;
+        public ConcurrentQueue<(string Name, int TurnId, Dictionary<string, object?> Fields)> Events { get; } = new();
+        public string TelemetryDirectory => string.Empty;
+        public int AllocateTurnId() => Interlocked.Increment(ref _seq);
+        public string AllocateUtteranceId() => $"u_v172_{Interlocked.Increment(ref _seq)}";
+        public string SaveFrame(int turnId, int step, string label, byte[] jpeg) => string.Empty;
+        public string? GenerateHtmlReport() => null;
+        public void RecordEvent(string eventName, int turnId, IReadOnlyDictionary<string, object?>? fields = null)
+        {
+            var copy = new Dictionary<string, object?>(StringComparer.Ordinal);
+            if (fields is not null)
+                foreach (var kv in fields)
+                    copy[kv.Key] = kv.Value;
+            Events.Enqueue((eventName, turnId, copy));
+        }
+    }
+}

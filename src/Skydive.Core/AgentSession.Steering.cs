@@ -553,6 +553,7 @@ public sealed partial class AgentSession
         TaskCompletionSource<bool>? holdWaiterToWake = null;
         CancellationTokenSource? stepCtsToCancel = null;
         CancellationTokenSource? promoCtsToCancel = null;
+        CancellationTokenSource? semanticCtsToCancel = null;
         int remainingHolds = 0;
         bool shouldInterrupt = false;
         bool emittedFailClosed = false;
@@ -634,9 +635,9 @@ public sealed partial class AgentSession
                     goto ExitLock;
                 }
 
-                // Real commit barrier failed closed: synchronously HardRevoke active turn & cancel promotion!
+                // Real commit barrier failed closed: synchronously HardRevoke active turn & cancel promotion/semantic verify!
                 emittedFailClosed = true;
-                bool wasPromoting = InvalidateSpeculativePromotionDetachingCts(out promoCtsToCancel);
+                bool wasPromoting = InvalidateSpeculativePromotionDetachingCts(out promoCtsToCancel, out semanticCtsToCancel);
                 if (_activeTurn is not null)
                 {
                     _activeTurn.HardRevoked = true;
@@ -670,6 +671,7 @@ public sealed partial class AgentSession
         ExecutionPermit.ResumeWaiters(waitersToResume);
         holdWaiterToWake?.TrySetResult(true);
         TryCancel(promoCtsToCancel);
+        TryCancel(semanticCtsToCancel);
         TryCancel(stepCtsToCancel);
         if (timersToCancel is not null)
         {
@@ -735,6 +737,7 @@ public sealed partial class AgentSession
         CancellationTokenSource? timerToCancel = null;
         CancellationTokenSource? stepCtsToCancel = null;
         CancellationTokenSource? promoCtsToCancel = null;
+        CancellationTokenSource? semanticCtsToCancel = null;
         List<TaskCompletionSource<bool>>? waitersToResume = null;
         TaskCompletionSource<bool>? brakeHoldWaiter = null;
         long? capturedEpoch;
@@ -749,7 +752,7 @@ public sealed partial class AgentSession
                 return null;
             }
 
-            _ = InvalidateSpeculativePromotionDetachingCts(out promoCtsToCancel);
+            _ = InvalidateSpeculativePromotionDetachingCts(out promoCtsToCancel, out semanticCtsToCancel);
             if (_activeTurn is not null)
             {
                 _activeTurn.HardRevoked = true;
@@ -770,6 +773,7 @@ public sealed partial class AgentSession
         ExecutionPermit.ResumeWaiters(waitersToResume);
         brakeHoldWaiter?.TrySetResult(true);
         TryCancel(promoCtsToCancel);
+        TryCancel(semanticCtsToCancel);
         TryCancel(stepCtsToCancel);
         TryCancel(timerToCancel);
         return capturedEpoch;

@@ -68,6 +68,14 @@ public sealed class CloudDecisionSidecar : IDisposable
 
     internal bool IsActive { get; }
     internal DecisionBackend Backend => _backend;
+    internal bool SupportsSemanticHandoffVerification
+    {
+        get
+        {
+            lock (_gate)
+                return !_disposed && _backend == DecisionBackend.Local && IsActive && _localPredictor is not null;
+        }
+    }
     internal event Action<Proposal>? PlanSuggested;
     internal Task WhenIdle { get { lock (_gate) return _drain; } }
 
@@ -239,6 +247,63 @@ public sealed class CloudDecisionSidecar : IDisposable
             try { await _localPredictor.WarmUpAsync(_shutdown.Token).ConfigureAwait(false); }
             catch { /* best-effort local slot pre-warm */ }
         }, CancellationToken.None);
+    }
+
+    /// <summary>
+    /// Post-Final semantic compatibility verification (macOS #169/#172) strictly gated to
+    /// <see cref="DecisionBackend.Local"/> + explicit <c>active</c> mode. Uses an independent
+    /// CTS and bounded 350 ms monotonic budget without entering <c>DrainAsync</c> or touching
+    /// <c>_inFlight</c>. Never runs on cloud or shadow modes.
+    /// </summary>
+    internal async Task<LocalHandoffVerdict> VerifyEarlyHandoffCompatibilityAsync(
+        string dispatchedPartial,
+        string finalTranscript,
+        CancellationToken ct = default)
+    {
+        ILocalDecisionPredictor? predictor;
+        lock (_gate)
+        {
+            if (_disposed || _backend != DecisionBackend.Local || !IsActive || _localPredictor is null)
+                return LocalHandoffVerdict.Abstain("unsupported");
+            predictor = _localPredictor;
+        }
+
+        const double budgetMs = LlamaGemmaDecisionClient.DefaultHandoffTimeoutSeconds * 1000.0;
+        double deadlineMs = _nowMs() + budgetMs;
+        using var verifyCts = CancellationTokenSource.CreateLinkedTokenSource(ct, _shutdown.Token);
+        verifyCts.CancelAfter(TimeSpan.FromMilliseconds(budgetMs));
+
+        try
+        {
+            Task<LocalHandoffVerdict> flight = predictor.VerifyEarlyHandoffCompatibilityAsync(
+                dispatchedPartial, finalTranscript, verifyCts.Token);
+            LocalHandoffVerdict verdict = await flight.WaitAsync(TimeSpan.FromMilliseconds(budgetMs), verifyCts.Token)
+                .ConfigureAwait(false);
+            if (_nowMs() >= deadlineMs)
+                return LocalHandoffVerdict.Abstain("timeout");
+            return verdict;
+        }
+        catch (TimeoutException)
+        {
+            try { verifyCts.Cancel(); } catch { }
+            return LocalHandoffVerdict.Abstain("timeout");
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested || _shutdown.IsCancellationRequested)
+        {
+            return LocalHandoffVerdict.Abstain("cancelled");
+        }
+        catch (OperationCanceledException)
+        {
+            return LocalHandoffVerdict.Abstain("timeout");
+        }
+        catch (ObjectDisposedException)
+        {
+            return LocalHandoffVerdict.Abstain("cancelled");
+        }
+        catch
+        {
+            return LocalHandoffVerdict.Abstain("local_server_unreachable");
+        }
     }
 
     internal static Uri? ResolveEndpoint(Func<string, string?> read)
