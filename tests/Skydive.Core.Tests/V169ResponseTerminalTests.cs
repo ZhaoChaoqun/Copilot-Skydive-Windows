@@ -701,6 +701,43 @@ internal static class V169ResponseTerminalTests
             check(oMix.TerminalMetadata?.Outcome == ResponseOutcomeKind.Filtered && mixDeltas == 0,
                 $"v1.69 R3 (P2 #2): mixed results + sibling category content_filters classifies Filtered with 0 deltas (outcome={oMix.TerminalMetadata?.Outcome}, deltas={mixDeltas})");
         }
+
+        // 12. Codex R3 P1 #4: UnactedVoiceBuffer.RemoveUtteranceIds removes hard-stopped predecessors P+A while keeping newer B intact!
+        {
+            var buf = new UnactedVoiceFragmentBuffer();
+            var t0 = DateTimeOffset.UtcNow;
+            buf.Record("Prefix P", t0, t0, "u_P");
+            buf.Record("Newer B", t0, t0, "u_B");
+            int removed = buf.RemoveUtteranceIds(new HashSet<string>(StringComparer.Ordinal) { "u_P", "u_A" });
+            check(removed == 1 && buf.Count == 1 && buf.Entries[0].UtteranceId == "u_B",
+                $"v1.69 R4 (P1 #4): UnactedVoiceBuffer.RemoveUtteranceIds drops consumed P/A while preserving newer B (removed={removed}, count={buf.Count})");
+        }
+
+        // 13. Codex R3 P1 #3: Failed zero-action incomplete with stuck held key fails closed on step 1 (NEVER retries with held Ctrl)!
+        {
+            int stuckFailCalls = 0;
+            var stuckDesk = new FakeDesktop { FailReleaseHeldInputs = true };
+            stuckDesk.SimulateHeld("ctrl");
+            var stuckFailModel = new DelegateModelClient((req, onDelta, gen, ct) =>
+            {
+                stuckFailCalls++;
+                onDelta("press return\ndone\n");
+                return Task.FromResult(new ModelTurnOutcome(
+                    "press return\ndone\n",
+                    $"r_sf_{stuckFailCalls}",
+                    "incomplete",
+                    CompletedCleanly: false,
+                    ResponseGeneration: gen,
+                    TerminalMetadata: new ResponseTerminalMetadata(Outcome: ResponseOutcomeKind.OutputLimit, IncompleteReason: "max_output_tokens")));
+            });
+            using var stuckFailSession = CreateSession(stuckFailModel, stuckDesk, NullTelemetrySink.Instance, maxSteps: 4);
+            stuckFailSession.DesktopControlEnabled = false;
+            var rStuckFail = await stuckFailSession.SubmitTurnAsync("Press enter stuck", fromVoice: false);
+            check(!rStuckFail.Completed &&
+                  rStuckFail.StopReason == "held_input_release_failed" &&
+                  stuckFailCalls == 1,
+                $"v1.69 R4 (P1 #3): failed zero-action incomplete with stuck held key fails closed on call 1 without retrying (stop={rStuckFail.StopReason}, calls={stuckFailCalls})");
+        }
     }
 
     private sealed class PipedSseStream : Stream
@@ -860,6 +897,7 @@ internal static class V169ResponseTerminalTests
         private readonly List<string> _held = [];
         private readonly byte[] _jpeg = [0xFF, 0xD8, 0xFF, 0xD9];
 
+        public bool FailReleaseHeldInputs { get; set; }
         public void SimulateHeld(string key) => _held.Add(key);
         public IReadOnlyList<string> HeldInputs => _held;
         public string ActiveAppName => "Notepad";
@@ -880,6 +918,8 @@ internal static class V169ResponseTerminalTests
             Task.FromResult(ToolExecutionResult.Success("{\"ok\":true}"));
         public Task<int> ReleaseAllHeldInputsAsync()
         {
+            if (FailReleaseHeldInputs)
+                return Task.FromResult(0);
             int c = _held.Count;
             _held.Clear();
             return Task.FromResult(c);

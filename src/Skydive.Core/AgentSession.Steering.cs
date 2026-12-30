@@ -1149,9 +1149,14 @@ public sealed partial class AgentSession
 
     private void AcknowledgeSteering(TurnRunState turn, ulong? responseGeneration)
     {
-        string? delivered;
+        // Codex R3 P1 #2: Verify active turn ownership & update _activeTurnUserPrompt atomically inside
+        // canonical `_turnControlGate -> _memoryGate` so a superseded turn can NEVER poison a newer turn's prompt!
         lock (_turnControlGate)
         {
+            if (!ReferenceEquals(_activeTurn, turn) || turn.HardRevoked)
+                return;
+
+            string? delivered;
             // PR #120 Round-2: Require positive generation match whenever yieldingResponseGeneration
             // or SteeringInbox.InFlightGeneration is versioned (never let untagged null ack versioned steering!).
             if (responseGeneration is { } gen)
@@ -1168,12 +1173,12 @@ public sealed partial class AgentSession
             {
                 delivered = null;
             }
-        }
 
-        if (!string.IsNullOrEmpty(delivered))
-        {
-            lock (_memoryGate)
-                _activeTurnUserPrompt = delivered;
+            if (!string.IsNullOrEmpty(delivered))
+            {
+                lock (_memoryGate)
+                    _activeTurnUserPrompt = delivered;
+            }
         }
     }
 

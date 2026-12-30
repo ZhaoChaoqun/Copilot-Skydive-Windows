@@ -2286,11 +2286,12 @@ public sealed partial class AgentSession : IDisposable
                     try
                     {
                         return CompleteHardStoppedSpeculativeWithoutRetry(
-                            syntheticPending,
-                            promotedSpeculative.TelemetryUtteranceId ?? voiceUtteranceId,
-                            userInput,
-                            rejectedLiveMeta,
-                            hardPromId);
+                                   syntheticPending,
+                                   promotedSpeculative.TelemetryUtteranceId ?? voiceUtteranceId,
+                                   userInput,
+                                   rejectedLiveMeta,
+                                   hardPromId)
+                               ?? new AgentTurnReport(0, false, true, false, string.Empty, 0, 0, "Speculative promotion cancelled before adoption.");
                     }
                     finally
                     {
@@ -4057,6 +4058,7 @@ public sealed partial class AgentSession : IDisposable
 
                 bool stepCommittedHistory = false;
                 bool stepPictureFinished = false;
+                PhysicalYieldFence? releasedPresentedFence = null;
 
                 bool CommitStepHistoryAndPicture()
                 {
@@ -4092,11 +4094,11 @@ public sealed partial class AgentSession : IDisposable
                         stepPictureFinished = true;
                         currentTurn.PhysicalInput?.FinishPicture(outcome.ResponseGeneration, committed: false);
                     }
-                    else if (handoff is not null)
+                    else if ((releasedPresentedFence ?? handoff) is { } fenceToRestore)
                     {
-                        // Codex R2 P1 #1: Picture presentation was cleared before running the batch so commands
-                        // never deadlocked on pending_presentation; restore the physical handoff fence on zero-action rollback!
-                        currentTurn.PhysicalInput?.RestoreRolledBackFence(handoff);
+                        // Codex R3 P1 #1: Restore the exact staged fence (both explicit handoff AND normal continuation
+                        // non-handoff fences staged in StageInputPicture) when rolling back zero-action incomplete!
+                        currentTurn.PhysicalInput?.RestoreRolledBackFence(fenceToRestore);
                     }
                     if (!captureReplayPayload)
                     {
@@ -4284,6 +4286,8 @@ public sealed partial class AgentSession : IDisposable
                     if (outcome.IsIncomplete)
                     {
                         await DrainLiveOverlaysBeforeIncompleteSettlementAsync().ConfigureAwait(false);
+                        if (!IsCurrentTurn(currentTurn.Epoch, turnCt))
+                            return BuildInterruptedReport(currentTurn, stepsExecuted, totalToolCalls, turnStopwatch.ElapsedMilliseconds);
                         bool anyStreamedOverlayOk = streamedOverlayResults.Values.Any(static t => t.IsCompletedSuccessfully && t.Result.Ok);
                         if (anyStreamedOverlayOk || !TryRollbackZeroActionIncompleteAndCaptureRetry(null, captureReplayPayload: false))
                             _ = CommitStepHistoryAndPicture();
@@ -4365,6 +4369,8 @@ public sealed partial class AgentSession : IDisposable
                     if (outcome.IsIncomplete)
                     {
                         await DrainLiveOverlaysBeforeIncompleteSettlementAsync().ConfigureAwait(false);
+                        if (!IsCurrentTurn(currentTurn.Epoch, turnCt))
+                            return BuildInterruptedReport(currentTurn, stepsExecuted, totalToolCalls, turnStopwatch.ElapsedMilliseconds);
                         bool anyStreamedOverlayOk = streamedOverlayResults.Values.Any(static t => t.IsCompletedSuccessfully && t.Result.Ok);
                         if (anyStreamedOverlayOk || !TryRollbackZeroActionIncompleteAndCaptureRetry(null, captureReplayPayload: false))
                             _ = CommitStepHistoryAndPicture();
@@ -4557,12 +4563,12 @@ public sealed partial class AgentSession : IDisposable
                         turnDoneMs: turnStopwatch.ElapsedMilliseconds);
                 }
 
-                    // Codex R2 P1 #1: Clear physical picture presentation barrier BEFORE entering command batch
-                    // execution so interactive commands in a non-hard incomplete response never spin on pending_presentation!
+                    // Codex R2 P1 #1 + R3 P1 #1: Clear physical picture presentation barrier BEFORE entering command batch
+                    // execution while capturing the actual staged fence (handoff OR normal continuation) for zero-action rollback!
                     if (outcome.IsIncomplete && !stepPictureFinished)
                     {
                         stepPictureFinished = true;
-                        if (currentTurn.PhysicalInput?.FinishPicture(outcome.ResponseGeneration, committed: true) == false)
+                        if (currentTurn.PhysicalInput?.FinishPicture(outcome.ResponseGeneration, committed: true, out releasedPresentedFence) == false)
                         {
                             _overlayProjector.CancelAllStreamingInkTextsSafe();
                             return BuildInterruptedReport(currentTurn, stepsExecuted, totalToolCalls, turnStopwatch.ElapsedMilliseconds);
@@ -6966,6 +6972,20 @@ public sealed partial class AgentSession : IDisposable
                     {
                         if (isZeroActionIncomplete)
                             _ = TryRollbackZeroActionIncompleteAndCaptureRetry(null, captureReplayPayload: false);
+                        // Codex R3 P2 #1: Honor late-arriving steering atomically before exiting on parse-error cap!
+                        bool yieldBeforeParseErrStop;
+                        lock (_turnControlGate)
+                        {
+                            yieldBeforeParseErrStop = currentTurn.YieldRequested || currentTurn.SteeringInbox.HasPending;
+                            if (!yieldBeforeParseErrStop)
+                                currentTurn.AcceptingSteering = false;
+                        }
+                        if (yieldBeforeParseErrStop)
+                        {
+                            consecutiveParseErrorSteps = 0;
+                            await PrepareSteeringYieldContinuationAsync(parsedCommands, steeringYieldCommandIndex).ConfigureAwait(false);
+                            continue;
+                        }
                         string lastErr = executedCommands
                             .Select(static c => c.Action)
                             .OfType<InvalidCommandAction>()
@@ -7061,8 +7081,10 @@ public sealed partial class AgentSession : IDisposable
                 {
                     if (outcome.IsIncomplete)
                     {
-                        // Codex R2 P1 #8: Drain in-flight liveOverlayChain BEFORE settling zero-action vs committed history!
+                        // Codex R2 P1 #8 + R3 P1 #2: Drain in-flight liveOverlayChain & re-verify ownership BEFORE settling history!
                         await DrainLiveOverlaysBeforeIncompleteSettlementAsync().ConfigureAwait(false);
+                        if (!IsCurrentTurn(currentTurn.Epoch, turnCt))
+                            return BuildInterruptedReport(currentTurn, stepsExecuted, totalToolCalls, turnStopwatch.ElapsedMilliseconds);
                         if (streamedOverlayResults.Values.Any(static t => t.IsCompletedSuccessfully && t.Result.Ok))
                             stepHadPartialOrUnknownSideEffect = true;
                         bool stillZeroAction = effectiveCompletedCommandCount == 0 && !stepHadPartialOrUnknownSideEffect;
@@ -7167,20 +7189,21 @@ public sealed partial class AgentSession : IDisposable
                             turnDoneMs: turnStopwatch.ElapsedMilliseconds);
                     }
 
-                    // Failed/blocked zero-action incomplete batch:
-                    if (!canRetryZeroActionBatch && step + 1 < maxSteps)
+                    // Codex R3 P1 #3: Release & verify HeldInputs at the common entry of failed/blocked zero-action
+                    // incomplete BEFORE retrying so retries #1/#2 can NEVER run with stuck Ctrl/Alt/Shift keys!
+                    bool failZeroHeldFailed = false;
+                    if (_desktop.HeldInputs.Count > 0)
                     {
-                        // Retry cap exhausted while still within step budget: roll back, release held keys, honor late steering, or fail closed!
+                        await SafeReleaseAllHeldInputsAsync().ConfigureAwait(false);
+                        lastKnownInputTick = _desktop.GetLastInputTick();
+                        if (!IsCurrentTurn(currentTurn.Epoch, turnCt))
+                            return BuildInterruptedReport(currentTurn, stepsExecuted, totalToolCalls, turnStopwatch.ElapsedMilliseconds);
+                        failZeroHeldFailed = _desktop.HeldInputs.Count > 0;
+                    }
+
+                    if (failZeroHeldFailed || (!canRetryZeroActionBatch && step + 1 < maxSteps))
+                    {
                         _ = TryRollbackZeroActionIncompleteAndCaptureRetry(null, captureReplayPayload: false);
-                        bool failZeroHeldFailed = false;
-                        if (_desktop.HeldInputs.Count > 0)
-                        {
-                            await SafeReleaseAllHeldInputsAsync().ConfigureAwait(false);
-                            lastKnownInputTick = _desktop.GetLastInputTick();
-                            if (!IsCurrentTurn(currentTurn.Epoch, turnCt))
-                                return BuildInterruptedReport(currentTurn, stepsExecuted, totalToolCalls, turnStopwatch.ElapsedMilliseconds);
-                            failZeroHeldFailed = _desktop.HeldInputs.Count > 0;
-                        }
                         bool yieldBeforeFailedZeroStop;
                         lock (_turnControlGate)
                         {

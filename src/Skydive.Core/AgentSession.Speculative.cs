@@ -3711,7 +3711,7 @@ public sealed partial class AgentSession
         }
     }
 
-    private AgentTurnReport CompleteHardStoppedSpeculativeWithoutRetry(
+    private AgentTurnReport? CompleteHardStoppedSpeculativeWithoutRetry(
         PendingSpeculativeTurn resolved,
         string? effectiveUid,
         string finalPrompt,
@@ -3721,6 +3721,8 @@ public sealed partial class AgentSession
         bool preserveNewerActiveVoice = false;
         bool voiceSessionLive;
         bool voiceMutedLive;
+        long capturedVoiceGen = 0;
+        ulong capturedWatchdogGen = 0;
         CancellationTokenSource? watchdogToCancel = null;
         lock (_voiceStateGate)
         {
@@ -3739,17 +3741,19 @@ public sealed partial class AgentSession
                 long currentEpoch = TurnEpoch;
                 lock (_speculativeGate)
                 {
-                    bool ownsPromotionNow = _speculativePromotionTaskId == promotionTaskId && currentEpoch == resolved.TurnEpoch;
-                    if (ownsPromotionNow)
-                    {
-                        // Ban further Early-Planner re-dispatch on this chain only while still owning this promotion/epoch.
-                        _cloudDecision?.Reset();
-                        _decisionOnset = null;
-                        // Codex R2 P1 #7: Clear promotion ownership atomically inside the EXACT SAME lock as PTT/busy rebinding
-                        // so no new speech onset can slip between rebinding and finally { ReleasePromotionState(); }!
-                        _isPromotingSpeculative = false;
-                        _speculativePromotionCts = null;
-                    }
+                    bool ownsPromotionNow = _speculativePromotionTaskId == promotionTaskId &&
+                                            currentEpoch == resolved.TurnEpoch &&
+                                            _activeTurn is null;
+                    // Codex R3 P2 #2: If promotion ownership was already lost (e.g. superseded/interrupted),
+                    // bail out cleanly without touching voice buffers, feedback, decision state, or HUD!
+                    if (!ownsPromotionNow)
+                        return null;
+
+                    // Ban further Early-Planner re-dispatch on this chain & clear promotion atomically in ONE lock!
+                    _cloudDecision?.Reset();
+                    _decisionOnset = null;
+                    _isPromotingSpeculative = false;
+                    _speculativePromotionCts = null;
 
                     if (matchesThisUtterance || !hasActiveIdleSpeech)
                     {
@@ -3797,7 +3801,31 @@ public sealed partial class AgentSession
                     _unactedVoiceBuffer.Clear();
                     _hasDeferredPreemptedVoiceFragments = false;
                 }
+                else
+                {
+                    // Codex R3 P1 #4: When preserving newer utterance B, still remove all deferred fragments
+                    // already consumed by this hard-stopped P+A speculation so P can NEVER prepend onto B!
+                    var consumedIds = new HashSet<string>(StringComparer.Ordinal);
+                    if (!string.IsNullOrEmpty(effectiveUid))
+                        consumedIds.Add(effectiveUid);
+                    if (resolved.Decision?.Proposal.Predecessors is { Length: > 0 } preds)
+                    {
+                        foreach (var (predUid, _) in preds)
+                        {
+                            if (!string.IsNullOrEmpty(predUid))
+                                consumedIds.Add(predUid);
+                        }
+                    }
+                    if (consumedIds.Count > 0)
+                    {
+                        _unactedVoiceBuffer.RemoveUtteranceIds(consumedIds);
+                        _hasDeferredPreemptedVoiceFragments = !_unactedVoiceBuffer.IsEmpty;
+                    }
+                }
             }
+
+            capturedVoiceGen = _voiceSessionGeneration;
+            capturedWatchdogGen = _speechStoppedWatchdogGeneration;
         }
         TryCancel(watchdogToCancel);
         ClearPrefetchedFrame();
@@ -3821,10 +3849,14 @@ public sealed partial class AgentSession
             ["early_planner"] = resolved.Decision is not null
         });
 
+        // Codex R3 P2 #3: Verify TurnEpoch, voice session generation, AND watchdog generation inside _snapshotGate
+        // so a brand-new same-epoch speech onset arriving after releasing promotion is NEVER overwritten to Idle!
         bool keepListening = preserveNewerActiveVoice && voiceSessionLive;
         bool updatedHud = false;
         UpdateSnapshotIf(
-            () => TurnEpoch == resolved.TurnEpoch,
+            () => TurnEpoch == resolved.TurnEpoch &&
+                  Volatile.Read(ref _voiceSessionGeneration) == capturedVoiceGen &&
+                  Volatile.Read(ref _speechStoppedWatchdogGeneration) == capturedWatchdogGen,
             s =>
             {
                 updatedHud = true;

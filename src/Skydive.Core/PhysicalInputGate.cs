@@ -288,47 +288,49 @@ public sealed class PhysicalInputGate
         }
     }
 
+    private void MergeFenceLocked(PhysicalYieldFence old)
+    {
+        _fence = _fence is not { } newer ? old : newer with
+        {
+            Since = old.Since,
+            Scope = old.Scope > newer.Scope ? old.Scope : newer.Scope,
+            ResumeAfter = Math.Max(old.ResumeAfter, newer.ResumeAfter),
+            // PR #173 R1 P2 #8: Preserve the reason of the broader conflicting scope.
+            Reason = old.Scope > newer.Scope
+                ? (!string.IsNullOrEmpty(old.Reason) ? old.Reason : newer.Reason)
+                : (newer.Scope > old.Scope
+                    ? (!string.IsNullOrEmpty(newer.Reason) ? newer.Reason : old.Reason)
+                    : (!string.IsNullOrEmpty(newer.Reason) ? newer.Reason : old.Reason))
+        };
+    }
+
     internal void RestoreRolledBackFence(PhysicalYieldFence old)
     {
         lock (_gate)
-        {
-            _fence = _fence is not { } newer ? old : newer with
-            {
-                Since = old.Since,
-                Scope = old.Scope > newer.Scope ? old.Scope : newer.Scope,
-                ResumeAfter = Math.Max(old.ResumeAfter, newer.ResumeAfter),
-                Reason = old.Scope > newer.Scope
-                    ? (!string.IsNullOrEmpty(old.Reason) ? old.Reason : newer.Reason)
-                    : newer.Reason
-            };
-        }
+            MergeFenceLocked(old);
     }
 
-    internal bool FinishPicture(ulong? generation, bool committed)
+    internal bool FinishPicture(ulong? generation, bool committed) =>
+        FinishPicture(generation, committed, out _);
+
+    internal bool FinishPicture(ulong? generation, bool committed, out PhysicalYieldFence? finishedFence)
     {
         lock (_gate)
         {
             if (_presenting is not { } pending)
+            {
+                finishedFence = null;
                 return true;
+            }
             if (pending.Generation != generation)
+            {
+                finishedFence = null;
                 return false;
+            }
+            finishedFence = pending.Fence;
             _presenting = null;
             if (!committed)
-            {
-                var old = pending.Fence;
-                _fence = _fence is not { } newer ? old : newer with
-                {
-                    Since = old.Since,
-                    Scope = old.Scope > newer.Scope ? old.Scope : newer.Scope,
-                    ResumeAfter = Math.Max(old.ResumeAfter, newer.ResumeAfter),
-                    // PR #173 R1 P2 #8: Preserve the reason of the broader conflicting scope.
-                    Reason = old.Scope > newer.Scope
-                        ? (!string.IsNullOrEmpty(old.Reason) ? old.Reason : newer.Reason)
-                        : (newer.Scope > old.Scope
-                            ? (!string.IsNullOrEmpty(newer.Reason) ? newer.Reason : old.Reason)
-                            : (!string.IsNullOrEmpty(newer.Reason) ? newer.Reason : old.Reason))
-                };
-            }
+                MergeFenceLocked(pending.Fence);
             return true;
         }
     }

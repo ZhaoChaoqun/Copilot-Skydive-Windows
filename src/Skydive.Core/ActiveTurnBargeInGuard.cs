@@ -671,6 +671,16 @@ public sealed class UnactedVoiceFragmentBuffer
         return removed;
     }
 
+    internal int RemoveUtteranceIds(IReadOnlySet<string> consumedIds)
+    {
+        if (consumedIds.Count == 0 || _entries.Count == 0)
+            return 0;
+        int removed = _entries.RemoveAll(entry => entry.UtteranceId is not null && consumedIds.Contains(entry.UtteranceId));
+        if (IsEmpty)
+            _lastActivityAtUtc = null;
+        return removed;
+    }
+
     public void Clear()
     {
         _entries.Clear();
