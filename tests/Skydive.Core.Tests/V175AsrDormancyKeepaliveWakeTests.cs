@@ -248,8 +248,29 @@ internal static class V175AsrDormancyKeepaliveWakeTests
         await client.StopAsync();
         await run;
 
-        check(gen2Untouched && gen2Closed,
-            $"v1.75 #188: DisconnectIfGenerationAsync ignores stale gen {gen1} while gen {gen2} is Ready and closes matching gen {gen2} cleanly");
+        // Codex R2 P1#2: Synchronous DisconnectIfGenerationAsync inside TranscriptionConnected MUST NOT throw ObjectDisposedException!
+        int syncDiscFaults = 0;
+        using (var syncClient = new PersistentVoiceClient(() => new HandshakeVoiceSocket(), connectOnStart: true)
+        {
+            IdleDormancyTimeout = Timeout.InfiniteTimeSpan
+        })
+        {
+            syncClient.Faulted += _ => Interlocked.Increment(ref syncDiscFaults);
+            syncClient.TranscriptionConnected += (_, _) =>
+            {
+                syncClient.DisconnectIfGenerationAsync(syncClient.CurrentConnectionGeneration).GetAwaiter().GetResult();
+            };
+            var ch2 = Channel.CreateUnbounded<byte[]>();
+            using var cts2 = new CancellationTokenSource(TimeSpan.FromSeconds(4));
+            Task run2 = syncClient.RunAsync(ch2.Reader.ReadAllAsync(cts2.Token), cts2.Token);
+            await WaitUntilAsync(() => syncClient.ConnectionState == VoiceConnectionState.Disconnected && syncClient.ConnectCount == 1);
+            ch2.Writer.TryComplete();
+            await syncClient.StopAsync();
+            await run2;
+        }
+
+        check(gen2Untouched && gen2Closed && syncDiscFaults == 0,
+            $"v1.75 #188: DisconnectIfGenerationAsync ignores stale gen {gen1}, closes matching gen {gen2}, and handles synchronous callback disconnect cleanly (faults={syncDiscFaults})");
     }
 
     private static async Task WaitUntilAsync(Func<bool> cond, int timeoutMs = 3000)

@@ -584,9 +584,10 @@ public sealed partial class PersistentVoiceClient : IDisposable
             else
             {
                 Guid wakeId = Guid.NewGuid();
-                // Launch via Task.Run so _proactiveWake is published BEFORE RunProactiveWakeAsync executes
-                // and no _socketGate/event callback ever runs synchronously under _stateLock!
-                Task<bool> created = Task.Run(() => RunProactiveWakeAsync(wakeId, runCts.Token), CancellationToken.None);
+                // Codex R2 P1#1: Capture runCts.Token synchronously under _stateLock BEFORE Task.Run
+                // so a concurrent RunAsync/Dispose disposing runCts can never throw ObjectDisposedException!
+                CancellationToken runToken = runCts.Token;
+                Task<bool> created = Task.Run(() => RunProactiveWakeAsync(wakeId, runToken), CancellationToken.None);
                 _proactiveWake = (wakeId, created);
                 wakeTask = created;
             }
@@ -3124,6 +3125,7 @@ public sealed partial class PersistentVoiceClient : IDisposable
             long generation = 0;
             ulong wsGeneration = 0;
             bool stoppedBeforePublish = false;
+            CancellationToken socketToken = CancellationToken.None;
             List<CancellationTokenSource>? staleReconnectCancels = null;
             lock (_stateLock)
             {
@@ -3138,6 +3140,9 @@ public sealed partial class PersistentVoiceClient : IDisposable
                         CancelStallReconnectLocked(ref staleReconnectCancels);
                     _socket = socket;
                     _socketCts = socketCts;
+                    // Codex R2 P1#2: Capture socketCts.Token BEFORE publishing Ready or invoking external callbacks
+                    // so a synchronous DisconnectIfGenerationAsync inside TranscriptionConnected cannot dispose it first!
+                    socketToken = socketCts.Token;
                     generation = ++_socketGeneration;
                     wsGeneration = AllocateConnectionGenerationLocked();
                 }
@@ -3156,18 +3161,27 @@ public sealed partial class PersistentVoiceClient : IDisposable
             if (Volatile.Read(ref _stopped) == 0 && !ct.IsCancellationRequested)
                 TranscriptionConnected?.Invoke(_speechModel, ActiveVadMode);
             TouchActivity();
-            // Capture socketToken and publish _receiveTask BEFORE arming dormancy/keepalive timers so an
-            // ultra-short timeout can never dispose socketCts before ReceiveLoopAsync reads socketCts.Token!
-            CancellationToken socketToken = socketCts.Token;
-            Task receiveTask = Task.Run(() => ReceiveLoopAsync(socket, generation, wsGeneration, socketToken), CancellationToken.None);
+            bool shouldStartLoops;
             lock (_stateLock)
             {
-                if (_socketGeneration == generation && _activeConnectionGeneration == wsGeneration &&
-                    ReferenceEquals(_socket, socket) && ConnectionState == VoiceConnectionState.Ready)
+                shouldStartLoops = _socketGeneration == generation &&
+                                   _activeConnectionGeneration == wsGeneration &&
+                                   ReferenceEquals(_socket, socket) &&
+                                   ConnectionState == VoiceConnectionState.Ready &&
+                                   !socketToken.IsCancellationRequested;
+            }
+            if (shouldStartLoops)
+            {
+                Task receiveTask = Task.Run(() => ReceiveLoopAsync(socket, generation, wsGeneration, socketToken), CancellationToken.None);
+                lock (_stateLock)
                 {
-                    _receiveTask = receiveTask;
-                    ScheduleSocketDormancyTimerLocked();
-                    StartKeepalivePingLoopLocked(generation, wsGeneration);
+                    if (_socketGeneration == generation && _activeConnectionGeneration == wsGeneration &&
+                        ReferenceEquals(_socket, socket) && ConnectionState == VoiceConnectionState.Ready)
+                    {
+                        _receiveTask = receiveTask;
+                        ScheduleSocketDormancyTimerLocked();
+                        StartKeepalivePingLoopLocked(generation, wsGeneration);
+                    }
                 }
             }
             return socket;
@@ -4383,6 +4397,12 @@ public sealed partial class PersistentVoiceClient : IDisposable
         if (clearTracking)
         {
             ClearCommitTrackingStateLocked(ref toCancel, ref stopDiscards, closeReason);
+            // Codex R2 P1#3: Also revoke any pending outbox pre-roll utterances and pre-roll retry state
+            // atomically under _stateLock on explicit Disconnect so stale pre-roll cannot reconnect and replay!
+            _retryingPreRollUid = null;
+            _retryingPreRollSocketGen = -1;
+            if (_activeOutbox is { } activeBox)
+                DiscardUnsentLocked(activeBox, closeReason, ref stopDiscards);
             _serverVadSpeechActive = false;
             _localAudioLoopSpeaking = false;
             _localAudioLoopTrailingSilenceMs = 0.0;
