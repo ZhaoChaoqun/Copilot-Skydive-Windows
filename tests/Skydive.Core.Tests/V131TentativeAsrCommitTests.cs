@@ -463,16 +463,23 @@ internal static class V131TentativeAsrCommitTests
         for (int i = 0; i < 6; i++) { await client.AppendAudioPcm16Async(speech40); now += 0.04; }
         for (int i = 0; i < 20; i++) { await client.AppendAudioPcm16Async(silence40); now += 0.04; }
 
-        // Next utterance B starts cleanly after A's send failure rolled back only A!
+        // #148: Immediate tail speech after A's tentative commit send failure is suppressed until real silence!
+        for (int i = 0; i < 4; i++) { await client.AppendAudioPcm16Async(speech40); now += 0.04; }
+        for (int i = 0; i < 30; i++) { await client.AppendAudioPcm16Async(silence40); now += 0.04; }
+        bool suppressedTailSentZeroCommits = Volatile.Read(ref commitSendCount) == 1;
+
+        // Next utterance B starts cleanly after real silence completes!
         string? bFinal = null;
         client.CompletedTranscriptReceived += (_, text, _) => bFinal = text;
         for (int i = 0; i < 6; i++) { await client.AppendAudioPcm16Async(speech40); now += 0.04; }
         for (int i = 0; i < 30; i++) { await client.AppendAudioPcm16Async(silence40); now += 0.04; }
+        bool bActuallyCommitted = Volatile.Read(ref commitSendCount) == 2;
         client.HandleServerEventJson("""{"type":"input_audio_buffer.committed","item_id":"item_b1"}""");
         client.HandleServerEventJson("""{"type":"conversation.item.input_audio_transcription.completed","item_id":"item_b1","transcript":"第二句成功"}""");
 
-        check(discards.Count == 1 && discards[0] == SpeechDiscardReason.CommitFailed && bFinal == "第二句成功",
-            "v1.31 PR#125 P1#2: Tentative commit send failure emits single CommitFailed and leaves younger utterance B unharmed");
+        check(discards.Count == 1 && discards[0] == SpeechDiscardReason.CommitFailed &&
+              suppressedTailSentZeroCommits && bActuallyCommitted && bFinal == "第二句成功",
+            "v1.31 PR#125 P1#2: Tentative commit send failure emits single CommitFailed, suppresses interrupted tail until real silence, and lets younger utterance B commit cleanly");
     }
 
     private static async Task TestP1_3AndR2_5CommitSequenceProtectsOlderPromotedAAndBlocksMutedBAsync(Action<bool, string> check)
@@ -551,7 +558,8 @@ internal static class V131TentativeAsrCommitTests
         var errors = new List<string>();
         var finals = new List<string>();
         var discards = new List<SpeechDiscardReason>();
-        using var client = CreateDirectClient(new ConstantPredictor(0.10f), [], new CapturingSink(), () => now);
+        var sentTypes = new List<string>();
+        using var client = CreateDirectClient(new ConstantPredictor(0.10f), sentTypes, new CapturingSink(), () => now);
         client.TranscriptionErrorReceived += (_, msg, _) => errors.Add(msg);
         client.CompletedTranscriptReceived += (_, text, _) => finals.Add(text);
         client.SpeechDiscarded += (_, r) => discards.Add(r);
@@ -570,19 +578,26 @@ internal static class V131TentativeAsrCommitTests
                             errors.Count == 1 &&
                             discards.Contains(SpeechDiscardReason.ServerError);
 
+        // #148: Complete the remaining real silence boundary (400ms -> 1200ms total) so the next independent utterance starts cleanly!
+        int commitsBeforeSilence = sentTypes.Count(t => t == "input_audio_buffer.commit");
+        for (int i = 0; i < 10; i++) { await client.AppendAudioPcm16Async(silence40); now += 0.04; }
+
         // Two-segment continuation where seg 1 succeeds ("open") and seg 2 fails -> MUST NOT emit truncated "open"!
         for (int i = 0; i < 6; i++) { await client.AppendAudioPcm16Async(speech40); now += 0.04; }
         for (int i = 0; i < 20; i++) { await client.AppendAudioPcm16Async(silence40); now += 0.04; }
+        bool seg1ActuallyCommitted = sentTypes.Count(t => t == "input_audio_buffer.commit") == commitsBeforeSilence + 1;
         client.HandleServerEventJson("""{"type":"input_audio_buffer.committed","item_id":"item_ok1"}""");
         client.HandleServerEventJson("""{"type":"conversation.item.input_audio_transcription.completed","item_id":"item_ok1","transcript":"open"}""");
         for (int i = 0; i < 2; i++) { await client.AppendAudioPcm16Async(silence40); now += 0.04; }
         for (int i = 0; i < 6; i++) { await client.AppendAudioPcm16Async(speech40); now += 0.04; }
         for (int i = 0; i < 30; i++) { await client.AppendAudioPcm16Async(silence40); now += 0.04; }
+        bool seg2ActuallyCommitted = sentTypes.Count(t => t == "input_audio_buffer.commit") == commitsBeforeSilence + 2;
         client.HandleServerEventJson("""{"type":"input_audio_buffer.committed","item_id":"item_bad2"}""");
         client.HandleServerEventJson("""{"type":"conversation.item.input_audio_transcription.failed","item_id":"item_bad2","error":{"code":"asr_fail2","message":"seg2 failed"}}""");
 
-        check(abortedGuard && finals.Count == 0 && errors.Count == 2 && !client.HasActiveContinuationStateForTesting,
-            "v1.31 PR#125 Fail-Closed: Sole tentative failure aborts guard immediately and segment-2 failure never emits truncated segment-1 text");
+        check(abortedGuard && seg1ActuallyCommitted && seg2ActuallyCommitted &&
+              finals.Count == 0 && errors.Count == 2 && !client.HasActiveContinuationStateForTesting,
+            "v1.31 PR#125 Fail-Closed: Sole tentative failure aborts guard immediately, enforces real silence boundary, and segment-2 failure never emits truncated segment-1 text");
     }
 
     private static async Task TestLiveRunAsyncWebSocketWithSmartTurnPredictorAsync(Action<bool, string> check)

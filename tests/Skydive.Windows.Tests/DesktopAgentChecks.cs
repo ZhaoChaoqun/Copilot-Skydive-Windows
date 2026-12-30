@@ -4926,10 +4926,14 @@ internal static class DesktopAgentChecks
                    "canvas move id mv_hist 500 200",
                    "undo_shape");
         await Draw("ink eraser down 460,260", "ink eraser up");
+        var hxRenderedStart = canvas.GetRenderedPenStartPointPhysicalPxForTesting("hx", "mv_hist");
         bool r8UndoHistoryMovedSparedOld =
             overlay.InkLayer.Strokes.Count(s => s.Id == "hx") == 1 &&
             !overlay.InkLayer.Strokes.Any(s => s.Id == "hy") &&
-            canvas.GetVisibleShapeIds().SequenceEqual(["hx"]);
+            canvas.GetVisibleShapeIds().SequenceEqual(["hx"]) &&
+            hxRenderedStart is { } hxStart &&
+            Math.Abs(hxStart.X - 550.0) < 0.75 &&
+            Math.Abs(hxStart.Y - 260.0) < 0.75;
         await Draw("ink eraser down 580,260", "ink eraser up");
         bool r8UndoHistoryMovedErasedNew =
             !overlay.InkLayer.Strokes.Any(s => s.Id == "hx") &&

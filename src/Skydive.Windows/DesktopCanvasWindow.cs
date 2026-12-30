@@ -3838,6 +3838,19 @@ public sealed class DesktopCanvasWindow : Window
             .Select(static s => (s.Id, s.Kind, s.CanvasId, (IReadOnlyList<(double X, double Y)>)s.Points.ToArray()))
             .ToArray());
 
+    internal (double X, double Y)? GetRenderedPenStartPointPhysicalPxForTesting(string shapeId, string? canvasId = null) => RunOnUi(() =>
+    {
+        var match = _shapes.LastOrDefault(s =>
+            IsShapeVisibleForActiveDisplay(s) &&
+            string.Equals(s.Id, shapeId, StringComparison.OrdinalIgnoreCase) &&
+            string.Equals(s.CanvasId, canvasId, StringComparison.OrdinalIgnoreCase));
+        if (match is null || !_shapeLayerCache.TryGetElement(match.SemanticKey, out var el) ||
+            el is not WpfPath { Data: PathGeometry { Figures: [{ } fig, ..] } })
+            return ((double X, double Y)?)null;
+        var (m11, m22) = GetDeviceToDipScaleOnUi();
+        return (_surfaceOriginPhysX + fig.StartPoint.X / m11, _surfaceOriginPhysY + fig.StartPoint.Y / m22);
+    });
+
     internal (double CornerRadius, double ClipRadiusX, double ClipRadiusY, bool HasShadow)? GetCanvasVisualMetricsForTesting(string canvasId) => RunOnUi(() =>
     {
         foreach (UIElement child in _canvasLayer.Children)
