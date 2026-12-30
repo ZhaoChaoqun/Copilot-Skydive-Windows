@@ -334,13 +334,33 @@ internal static class V177SingleTrackCorePrimitivesTests
             !compositeWithAnonPlan.Segments[2].IsCompositeNamed &&
             !compositeWithAnonPlan.Segments[2].SpeechConfirmed;
 
+        // R7 P1: Expanding composite ["A","B"] in place also removes any previously appended standalone partial
+        // for B so no duplicate UID or stale unconfirmed partial survives!
+        var compositeDupBPlan = new SingleTrackPlan();
+        compositeDupBPlan.Begin("打开 Teams", turnEpoch: 15, speechConfirmed: false, ["A", "B"]);
+        compositeDupBPlan.ApplyInFlightRun("Sla", speechConfirmed: false, ["B"]);
+        compositeDupBPlan.ApplyInFlightRun(
+            "打开 Slack",
+            speechConfirmed: true,
+            ["A", "B"],
+            [
+                new SingleTrackPlan.GoalSegment("A", "打开", speechConfirmed: true),
+                new SingleTrackPlan.GoalSegment("B", "Slack", speechConfirmed: true)
+            ]);
+        bool compositeNoDupB =
+            compositeDupBPlan.SpeechConfirmed &&
+            compositeDupBPlan.Segments.Count == 2 &&
+            compositeDupBPlan.Segments[0].UtteranceId == "A" &&
+            compositeDupBPlan.Segments[1].UtteranceId == "B" &&
+            compositeDupBPlan.Segments[1].Text == "Slack";
+
         var anonFreezePlan = new SingleTrackPlan();
         anonFreezePlan.Begin("匿名首句", turnEpoch: 10, speechConfirmed: true, []);
         anonFreezePlan.ApplyInFlightRun("后续追问", speechConfirmed: true, ["uNotDispatched"]);
         anonFreezePlan.Complete(executedExternalOrVisual: false, hadHardRefusal: true, now: 250.0);
         bool anonAnchorClean = !anonFreezePlan.ShouldSuppressCompletedFinal("后续追问", ["uNotDispatched"], now: 251.0);
-        check(cleanMultiRev && anonKeptUnconfirmed && compositeReplacedAndConfirmed && compositePerSegReplaced && compositeInPlacePreservesAnonOrder && anonAnchorClean,
-            "v1.77 R2-R6: multi-UID revision replaces prefix, composite & in-place per-UID segments cleanly, preserves true anonymous order/unconfirmed state, and freezes anonymous dispatch snapshot");
+        check(cleanMultiRev && anonKeptUnconfirmed && compositeReplacedAndConfirmed && compositePerSegReplaced && compositeInPlacePreservesAnonOrder && compositeNoDupB && anonAnchorClean,
+            "v1.77 R2-R7: multi-UID revision replaces prefix, composite & in-place per-UID segments cleanly without duplicate UIDs, preserves true anonymous order/unconfirmed state, and freezes anonymous dispatch snapshot");
 
         // (b) Same-text-different-UID bumps Revision; ClearPartial restores committed segment UID & SpeechConfirmed=true;
         //     ConsumeMatching(empty) is a no-op and ConsumeMatching(uid) preserves anonymous segments!

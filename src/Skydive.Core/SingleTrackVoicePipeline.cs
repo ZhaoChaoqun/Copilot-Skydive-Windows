@@ -602,20 +602,39 @@ public sealed class SingleTrackPlan
                     if (_segments[i].CoveredUtteranceIds is { Count: > 0 } covered &&
                         covered.All(u => incomingNamedUids.Contains(u)))
                     {
-                        var replacement = new List<GoalSegment>(covered.Count);
+                        var replacementByUid = new Dictionary<string, GoalSegment>(StringComparer.Ordinal);
+                        var replacementOrder = new List<string>(covered.Count);
                         for (int j = 0; j < validIncomingSegments.Count; j++)
                         {
                             if (!insertedInPlace.Contains(j) &&
                                 validIncomingSegments[j].UtteranceId is { } uid &&
                                 ContainsOrdinal(covered, uid))
                             {
-                                replacement.Add(validIncomingSegments[j]);
+                                if (!replacementByUid.ContainsKey(uid))
+                                    replacementOrder.Add(uid);
+                                replacementByUid[uid] = validIncomingSegments[j];
                                 insertedInPlace.Add(j);
                             }
                         }
+                        var replacement = new List<GoalSegment>(replacementOrder.Count);
+                        for (int k = 0; k < replacementOrder.Count; k++)
+                            replacement.Add(replacementByUid[replacementOrder[k]]);
+
+                        // Atomically remove the composite segment AND any stale standalone segments sharing
+                        // a covered UID (maintaining the strict unique-UID invariant and exact relative order).
+                        int insertIdx = i;
                         _segments.RemoveAt(i);
-                        _segments.InsertRange(i, replacement);
-                        i += Math.Max(0, replacement.Count - 1);
+                        for (int k = _segments.Count - 1; k >= 0; k--)
+                        {
+                            if (_segments[k].UtteranceId is { } existingUid && ContainsOrdinal(covered, existingUid))
+                            {
+                                _segments.RemoveAt(k);
+                                if (k < insertIdx)
+                                    insertIdx--;
+                            }
+                        }
+                        _segments.InsertRange(insertIdx, replacement);
+                        i = insertIdx + Math.Max(0, replacement.Count - 1);
                     }
                 }
             }
