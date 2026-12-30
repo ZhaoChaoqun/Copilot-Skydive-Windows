@@ -128,7 +128,8 @@ public sealed partial class AgentSession
         DecisionPlan? Decision = null,
         long? FrameScreenAccessRevision = null,
         bool ReusedWarmedScreenshot = false,
-        string? SpeculativeHeaderWithFrame = null)
+        string? SpeculativeHeaderWithFrame = null,
+        long ExpectedDisplayTopologyRevision = 0)
     {
         public string Trigger => Decision is null ? SpeculativeTriggerSourceTag : DecisionTrigger;
     }
@@ -3720,7 +3721,8 @@ public sealed partial class AgentSession
                 Decision: resolved.Decision,
                 FrameScreenAccessRevision: resolved.FrameScreenAccessRevision,
                 ReusedWarmedScreenshot: resolved.ReusedWarmedScreenshot,
-                SpeculativeHeaderWithFrame: resolved.SpeculativeHeaderWithFrame);
+                SpeculativeHeaderWithFrame: resolved.SpeculativeHeaderWithFrame,
+                ExpectedDisplayTopologyRevision: resolved.DisplayTopologyRevision);
 
             // Ownership transfers into SubmitTurnCoreAsync (which unconditionally aborts if rejected before adoption).
             resolvedHandleIdForCleanup = null;

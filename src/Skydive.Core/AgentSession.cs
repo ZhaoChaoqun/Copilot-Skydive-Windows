@@ -2078,7 +2078,9 @@ public sealed partial class AgentSession : IDisposable
                 // PR #129 R7 P1 #2: Also abort & re-submit formally if deferred preempted fragments arrived
                 // after B started speculating so the merged A+B request is never lost behind B-only speculation!
                 bool clearOrDeferredDrifted = !hardRejected &&
-                    (earlyContextChanged || CurrentDesktopClearRevision != promotedSpeculative.ExpectedDesktopClearRevision ||
+                    (earlyContextChanged ||
+                     CurrentDesktopClearRevision != promotedSpeculative.ExpectedDesktopClearRevision ||
+                     _desktop.DisplayTopologyRevision != promotedSpeculative.ExpectedDisplayTopologyRevision ||
                      !DecisionPrefixMatchesLocked(promotedSpeculative.Decision?.Proposal, hadDeferredFragments) ||
                      (promotedSpeculative.Decision is { } early &&
                       (early.Onset.AccessRevision != Volatile.Read(ref _decisionAccessRevision) ||

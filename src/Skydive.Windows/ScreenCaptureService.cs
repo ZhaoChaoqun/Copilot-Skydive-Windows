@@ -439,32 +439,10 @@ public sealed class ScreenCaptureService : IDisposable
         if (TelemetryLogger.IsRunningUnderTestHarness)
             return null;
 
-        PixelRect bounds = default;
-        nint resolvedMon = 0;
-        // Codex R3 P2: Match ScreenCaptureService capture priority (pinned targetMonitorHandle -> cursor -> primary)!
-        if (targetMonitorHandle is { } pinned && pinned != 0)
-        {
-            bounds = GetMonitorBounds(pinned);
-            if (bounds.IsValid)
-                resolvedMon = pinned;
-        }
-
-        if (!bounds.IsValid && GetCursorPos(out var cursorPt))
-        {
-            nint cursorMon = MonitorFromPoint(cursorPt, MONITOR_DEFAULTTONEAREST);
-            bounds = GetMonitorBounds(cursorMon);
-            if (bounds.IsValid)
-                resolvedMon = cursorMon;
-        }
-
-        if (!bounds.IsValid)
-        {
-            nint primary = MonitorFromPoint(new NativePoint(0, 0), MONITOR_DEFAULTTOPRIMARY);
-            bounds = GetMonitorBounds(primary);
-            if (bounds.IsValid)
-                resolvedMon = primary;
-        }
-
+        // Codex R3/R4 P2: Reuse GetActiveMonitorHandle (pinned -> foreground window -> cursor -> primary)
+        // so cold-start prediction matches live ScreenCaptureService monitor selection across dual-DPI displays!
+        nint resolvedMon = GetActiveMonitorHandle(targetMonitorHandle, GetForegroundWindow());
+        PixelRect bounds = resolvedMon != 0 ? GetMonitorBounds(resolvedMon) : default;
         if (!bounds.IsValid)
             return null;
 
