@@ -17,6 +17,7 @@ internal static class V172SpeculativeSemanticRescueTests
         await TestGemmaIncompatibleAndTimeoutColdFallbackAsync(check);
         await TestNewSpeechOnsetInterruptionPreservesFinalAndInputDriftForcesFreshCaptureAsync(check);
         await TestMultiSegmentDecisionChainSemanticRescueAsync(check);
+        await TestRound1RegressionsAsync(check);
     }
 
     private static void TestDeterministicPreGateInvariants(Action<bool, string> check)
@@ -76,12 +77,25 @@ internal static class V172SpeculativeSemanticRescueTests
         check(!PartialASRShadowEvaluator.MatchesForSpeculativePromotion("嗯，我们打开 Teams", "打开 Teams"),
             "v1.72 gate: StrictPromotionKey / MatchesForSpeculativePromotion remains strictly unchanged");
 
-        // Multi-segment chain gate rejects cross-fragment dictation payload changes!
+        // Multi-segment chain gate rejects cross-fragment dictation payload drift, prefix entity swap (Grok P1),
+        // mid-sentence pronoun recipient swap (Codex P1#4a), and ALL-CAPS English acronyms UM/UH (Codex P1#4b)!
         var chainDict = SpeculativeSemanticRescueGate.EvaluateChain(
             "嗯 你好", "你好",
             "发消息说 嗯 你好", "发消息说 你好");
-        check(!chainDict.IsEligible && chainDict.Reason == "chain_dictation_mismatch",
-            $"v1.72 gate: EvaluateChain blocks cross-fragment dictation payload drift (reason={chainDict.Reason})");
+        var chainPrefixSwap = SpeculativeSemanticRescueGate.EvaluateChain(
+            "嗯，查天气", "查天气",
+            "给张三发邮件 嗯，查天气", "给李四发邮件 查天气");
+        var chainRecipientSwap = SpeculativeSemanticRescueGate.EvaluateChain(
+            "我发邮件", "我们发邮件",
+            "请给 我发邮件", "请给 我们发邮件");
+        var allCapsAcronym = SpeculativeSemanticRescueGate.Evaluate(
+            "Open the UM admissions page",
+            "Open the UH admissions page");
+        check(!chainDict.IsEligible && chainDict.Reason == "chain_dictation_mismatch" &&
+              !chainPrefixSwap.IsEligible && chainPrefixSwap.Reason == "chain_prefix_mismatch" &&
+              !chainRecipientSwap.IsEligible &&
+              !allCapsAcronym.IsEligible && allCapsAcronym.Reason == "ascii_entity_mismatch",
+            $"v1.72 gate: blocks cross-fragment dictation, prefix swap, mid-sentence recipient swap, and UM/UH acronyms (dict={chainDict.Reason}, pref={chainPrefixSwap.Reason}, recip={chainRecipientSwap.Reason}, acro={allCapsAcronym.Reason})");
     }
 
     private static async Task TestEndToEndLocalActiveRescueAndShadowCloudBypassAsync(Action<bool, string> check)
@@ -117,7 +131,7 @@ internal static class V172SpeculativeSemanticRescueTests
         session.OnVoiceSpeechStarted("u_rescue_1");
         session.OnVoicePartialTranscript("嗯，我们打开 Chrome", "u_rescue_1", Near, identityVerified: true);
         session.OnVoiceSpeechStopped(Near, "u_rescue_1", "嗯，我们打开 Chrome");
-        await WaitUntilAsync(() => Volatile.Read(ref modelRequests) == 1);
+        await WaitUntilAsync(() => Volatile.Read(ref modelRequests) == 1 && session.HasActiveSpeculativeTurnForTesting);
 
         var report = await session.HandleVoiceFinalTranscriptAsync("打开 Chrome", Near, "u_rescue_1")
             .WaitAsync(TimeSpan.FromSeconds(5));
@@ -216,7 +230,7 @@ internal static class V172SpeculativeSemanticRescueTests
             session.OnVoiceSpeechStarted("u_rej");
             session.OnVoicePartialTranscript("嗯，打开设置", "u_rej", Near, identityVerified: true);
             session.OnVoiceSpeechStopped(Near, "u_rej", "嗯，打开设置");
-            await WaitUntilAsync(() => Volatile.Read(ref modelReqs) == 1);
+            await WaitUntilAsync(() => Volatile.Read(ref modelReqs) == 1 && session.HasActiveSpeculativeTurnForTesting);
 
             var rep = await session.HandleVoiceFinalTranscriptAsync("打开设置", Near, "u_rej")
                 .WaitAsync(TimeSpan.FromSeconds(5));
@@ -271,7 +285,7 @@ internal static class V172SpeculativeSemanticRescueTests
         sessionInt.OnVoiceSpeechStarted("u_int_1");
         sessionInt.OnVoicePartialTranscript("嗯，打开设置", "u_int_1", Near, identityVerified: true);
         sessionInt.OnVoiceSpeechStopped(Near, "u_int_1", "嗯，打开设置");
-        await WaitUntilAsync(() => Volatile.Read(ref reqsInt) == 1);
+        await WaitUntilAsync(() => Volatile.Read(ref reqsInt) == 1 && sessionInt.HasActiveSpeculativeTurnForTesting);
 
         Task<AgentTurnReport?> interruptedFinalTask = sessionInt.HandleVoiceFinalTranscriptAsync("打开设置", Near, "u_int_1");
         await enteredVerify.Task.WaitAsync(TimeSpan.FromSeconds(2));
@@ -329,7 +343,7 @@ internal static class V172SpeculativeSemanticRescueTests
         sessionDrift.OnVoiceSpeechStarted("u_dr");
         sessionDrift.OnVoicePartialTranscript("嗯，打开设置", "u_dr", Near, identityVerified: true);
         sessionDrift.OnVoiceSpeechStopped(Near, "u_dr", "嗯，打开设置");
-        await WaitUntilAsync(() => Volatile.Read(ref driftReqs) == 1);
+        await WaitUntilAsync(() => Volatile.Read(ref driftReqs) == 1 && sessionDrift.HasActiveSpeculativeTurnForTesting);
         int capturesBeforeFinal = desktopDrift.CaptureCount;
         var driftRep = await sessionDrift.HandleVoiceFinalTranscriptAsync("打开设置", Near, "u_dr")
             .WaitAsync(TimeSpan.FromSeconds(5));
@@ -386,19 +400,178 @@ internal static class V172SpeculativeSemanticRescueTests
         session.OnVoiceSpeechStarted("seg_b");
         now = 400;
         await session.HandleVoiceFinalTranscriptAsync("打开 Chrome", Near, "seg_a");
-        session.OnVoicePartialTranscript("嗯，帮我查天气", "seg_b", Near, identityVerified: true);
+        session.OnVoicePartialTranscript("嗯，查天气", "seg_b", Near, identityVerified: true);
         await sidecar.WhenIdle.WaitAsync(TimeSpan.FromSeconds(2));
-        await WaitUntilAsync(() => Volatile.Read(ref reqs) == 1 && session.HasPendingSpeculativeTurnForTesting);
+        await WaitUntilAsync(() => Volatile.Read(ref reqs) == 1 && session.HasActiveSpeculativeTurnForTesting);
 
-        session.OnVoiceSpeechStopped(Near, "seg_b", "嗯，帮我查天气");
+        session.OnVoiceSpeechStopped(Near, "seg_b", "嗯，查天气");
         var rep = await session.HandleVoiceFinalTranscriptAsync("查天气", Near, "seg_b")
             .WaitAsync(TimeSpan.FromSeconds(5));
 
         check(rep is { Completed: true, FinalSay: "multi_seg_rescued" } &&
               Volatile.Read(ref reqs) == 1 &&
-              seenEarly is not null && seenEarly.Contains("打开 Chrome", StringComparison.Ordinal) && seenEarly.Contains("嗯，帮我查天气", StringComparison.Ordinal) &&
+              seenEarly is not null && seenEarly.Contains("打开 Chrome", StringComparison.Ordinal) && seenEarly.Contains("嗯，查天气", StringComparison.Ordinal) &&
               seenFinal is not null && seenFinal.Contains("打开 Chrome", StringComparison.Ordinal) && seenFinal.Contains("查天气", StringComparison.Ordinal),
             $"v1.72 E2E: multi-segment Decision chain passes full joined early/final text to Gemma and promotes cleanly (reqs={reqs}, early='{seenEarly}', final='{seenFinal}')");
+    }
+
+    private static async Task TestRound1RegressionsAsync(Action<bool, string> check)
+    {
+        // 1. Repaired transcript (TranscriptRepaired=true) MUST bypass semantic rescue completely (Codex P1#5).
+        var telRep = new RecordingTelemetry();
+        var stubRep = new ControlledLocalPredictor();
+        using var sidecarRep = CloudDecisionSidecar.Create(
+            () => throw new InvalidOperationException("No Azure"),
+            telRep, () => "TestApp",
+            k => k switch
+            {
+                SkydiveEnvConfig.DecisionBackendEnvVar => "local",
+                "SKYDIVE_CLOUD_DECISION_MODE" => "active",
+                _ => null
+            },
+            nowMs: () => 0, localPredictor: stubRep)!;
+        int repReqs = 0;
+        using var terraRep = CreateTerra(() => { Interlocked.Increment(ref repReqs); return CompletedReply("repaired_cold"); });
+        using var sessRep = CreateSession(terraRep, new ControllableDesktop(), telRep, sidecarRep);
+        sessRep.OnVoiceSessionStarted();
+        sessRep.OnVoiceSpeechStarted("u_rep");
+        sessRep.OnVoicePartialTranscript("嗯，打开设置", "u_rep", Near, identityVerified: true);
+        sessRep.OnVoiceSpeechStopped(Near, "u_rep", "嗯，打开设置");
+        await WaitUntilAsync(() => Volatile.Read(ref repReqs) == 1);
+        var repairedMetrics = Near with { TranscriptRepaired = true };
+        var repOutcome = await sessRep.HandleVoiceFinalTranscriptAsync("打开设置", repairedMetrics, "u_rep").WaitAsync(TimeSpan.FromSeconds(5));
+        check(stubRep.HandoffCalls == 0 && Volatile.Read(ref repReqs) == 2 && repOutcome is { Completed: true, FinalSay: "repaired_cold" },
+            $"v1.72 R1 P1#5: TranscriptRepaired=true skips Gemma semantic rescue and runs full Final cold fallback (handoff={stubRep.HandoffCalls}, reqs={repReqs})");
+
+        // 2. ClearDesktopAnnotations during semantic verify wakes verify and runs ONE fresh-capture cold fallback instead of swallowing Final (Codex P1#2)!
+        var enteredClear = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var stubClear = new ControlledLocalPredictor
+        {
+            HandoffVerdictFactory = async (_, _, ct) =>
+            {
+                enteredClear.TrySetResult();
+                await Task.Delay(5000, ct);
+                return LocalHandoffVerdict.Compatible(0.95);
+            }
+        };
+        var telClear = new RecordingTelemetry();
+        using var sidecarClear = CloudDecisionSidecar.Create(
+            () => throw new InvalidOperationException("No Azure"),
+            telClear, () => "TestApp",
+            k => k switch
+            {
+                SkydiveEnvConfig.DecisionBackendEnvVar => "local",
+                "SKYDIVE_CLOUD_DECISION_MODE" => "active",
+                _ => null
+            },
+            nowMs: () => 0, localPredictor: stubClear)!;
+        var deskClear = new ControllableDesktop();
+        int clearReqs = 0;
+        using var terraClear = CreateTerra(() => { int n = Interlocked.Increment(ref clearReqs); return CompletedReply(n == 1 ? "spec_stale" : "fresh_after_clear"); });
+        using var sessClear = CreateSession(terraClear, deskClear, telClear, sidecarClear);
+        sessClear.OnVoiceSessionStarted();
+        sessClear.OnVoiceSpeechStarted("u_clr");
+        sessClear.OnVoicePartialTranscript("嗯，打开设置", "u_clr", Near, identityVerified: true);
+        sessClear.OnVoiceSpeechStopped(Near, "u_clr", "嗯，打开设置");
+        await WaitUntilAsync(() => Volatile.Read(ref clearReqs) == 1 && sessClear.HasActiveSpeculativeTurnForTesting);
+        int capsBeforeClear = deskClear.CaptureCount;
+        Task<AgentTurnReport?> clrTask = sessClear.HandleVoiceFinalTranscriptAsync("打开设置", Near, "u_clr");
+        await enteredClear.Task.WaitAsync(TimeSpan.FromSeconds(2));
+        sessClear.ClearDesktopAnnotationsByUser();
+        var clrRep = await clrTask.WaitAsync(TimeSpan.FromSeconds(5));
+        check(clrRep is { Completed: true, FinalSay: "fresh_after_clear" } &&
+              Volatile.Read(ref clearReqs) == 2 &&
+              deskClear.CaptureCount > capsBeforeClear,
+            $"v1.72 R1 P1#2: clearing annotations during semantic verify wakes verify and runs fresh-capture cold fallback instead of swallowing Final (say={clrRep?.FinalSay}, reqs={clearReqs})");
+
+        // 3. Atomic handoff during synchronous voice.speculative_semantic_verify telemetry + latency_ms in ms (Codex P1#1 & P2#7)!
+        double monoSec = 10.0;
+        bool firedOnsetDuringTelemetry = false;
+        AgentSession? sessRef = null;
+        var telHook = new RecordingTelemetry
+        {
+            OnEvent = (name, _) =>
+            {
+                if (name == "voice.speculative_semantic_verify" && !firedOnsetDuringTelemetry)
+                {
+                    firedOnsetDuringTelemetry = true;
+                    // Intervening speech onset during telemetry callback MUST see _isPromotingSpeculative=true (turnBusy),
+                    // NEVER silently drop A!
+                    sessRef?.OnVoiceSpeechStarted("u_intervene_b");
+                }
+            }
+        };
+        var stubUnit = new ControlledLocalPredictor
+        {
+            HandoffVerdictFactory = (_, _, _) =>
+            {
+                monoSec += 0.125; // 125 ms in seconds!
+                return Task.FromResult(LocalHandoffVerdict.Compatible(0.95));
+            }
+        };
+        using var sidecarUnit = CloudDecisionSidecar.Create(
+            () => throw new InvalidOperationException("No Azure"),
+            telHook, () => "TestApp",
+            k => k switch
+            {
+                SkydiveEnvConfig.DecisionBackendEnvVar => "local",
+                "SKYDIVE_CLOUD_DECISION_MODE" => "active",
+                _ => null
+            },
+            nowMs: () => monoSec * 1000.0, localPredictor: stubUnit)!;
+        int unitReqs = 0;
+        using var terraUnit = CreateTerra(() => { Interlocked.Increment(ref unitReqs); return CompletedReply("atomic_handoff_ok"); });
+        using var sessUnit = new AgentSession(
+            terraUnit, SkydiveWireProtocol.Default, new ControllableDesktop(), new NullOverlay(),
+            telHook, new NullArchive(), new NullMemory(),
+            new AgentSessionOptions { EnableInterCommandPacing = false, SpeculativePartialAsrEnabled = true, VoiceHoldEnabled = false, VadMinUtterancePeakRms = 0.015 },
+            monotonicNowProvider: () => monoSec, cloudDecision: sidecarUnit);
+        sessUnit.DesktopControlEnabled = true;
+        sessUnit.ScreenAccessEnabled = true;
+        sessRef = sessUnit;
+        sessUnit.OnVoiceSessionStarted();
+        sessUnit.OnVoiceSpeechStarted("u_atomic_a");
+        sessUnit.OnVoicePartialTranscript("嗯，打开设置", "u_atomic_a", Near, identityVerified: true);
+        sessUnit.OnVoiceSpeechStopped(Near, "u_atomic_a", "嗯，打开设置");
+        await WaitUntilAsync(() => Volatile.Read(ref unitReqs) == 1 && sessUnit.HasActiveSpeculativeTurnForTesting);
+        var atomicRep = await sessUnit.HandleVoiceFinalTranscriptAsync("打开设置", Near, "u_atomic_a").WaitAsync(TimeSpan.FromSeconds(5));
+        var unitEvt = telHook.Events.FirstOrDefault(e => e.Name == "voice.speculative_semantic_verify");
+        double reportedLatencyMs = unitEvt.Fields is not null && unitEvt.Fields.TryGetValue("latency_ms", out var lm) && lm is double d ? d : -1.0;
+        check(firedOnsetDuringTelemetry &&
+              atomicRep is { Completed: true, FinalSay: "atomic_handoff_ok" } &&
+              Math.Abs(reportedLatencyMs - 125.0) < 0.5,
+            $"v1.72 R1 P1#1 & P2#7: atomic handoff prevents A loss during telemetry onset & reports latency_ms in ms (fired={firedOnsetDuringTelemetry}, say={atomicRep?.FinalSay}, latencyMs={reportedLatencyMs})");
+
+        // 4. Concurrent CloudDecisionSidecar.Dispose during VerifyEarlyHandoffCompatibilityAsync never throws ObjectDisposedException (Codex P2#6)!
+        var enteredDisp = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var stubDisp = new ControlledLocalPredictor
+        {
+            HandoffVerdictFactory = async (_, _, ct) =>
+            {
+                enteredDisp.TrySetResult();
+                await Task.Delay(5000, ct);
+                return LocalHandoffVerdict.Compatible(0.95);
+            }
+        };
+        var sidecarDisp = CloudDecisionSidecar.Create(
+            () => throw new InvalidOperationException("No Azure"),
+            new RecordingTelemetry(), () => "TestApp",
+            k => k switch
+            {
+                SkydiveEnvConfig.DecisionBackendEnvVar => "local",
+                "SKYDIVE_CLOUD_DECISION_MODE" => "active",
+                _ => null
+            },
+            nowMs: () => 0, localPredictor: stubDisp)!;
+        Task<LocalHandoffVerdict> dispTask = sidecarDisp.VerifyEarlyHandoffCompatibilityAsync("嗯，打开设置", "打开设置");
+        await enteredDisp.Task.WaitAsync(TimeSpan.FromSeconds(2));
+        sidecarDisp.Dispose();
+        LocalHandoffVerdict dispVerdict = await dispTask.WaitAsync(TimeSpan.FromSeconds(2));
+        LocalHandoffVerdict afterDispVerdict = await sidecarDisp.VerifyEarlyHandoffCompatibilityAsync("嗯，打开设置", "打开设置");
+        check(dispVerdict.Kind == LocalHandoffVerdictKind.Abstain &&
+              afterDispVerdict.Kind == LocalHandoffVerdictKind.Abstain &&
+              afterDispVerdict.AbstainReason == "unsupported",
+            $"v1.72 R1 P2#6: concurrent & post-Dispose VerifyEarlyHandoffCompatibilityAsync abstain cleanly with zero ObjectDisposedException (during={dispVerdict.AbstainReason}, after={afterDispVerdict.AbstainReason})");
     }
 
     private static TerraResponsesClient CreateTerra(Func<HttpResponseMessage> reply) =>
@@ -552,6 +725,7 @@ internal static class V172SpeculativeSemanticRescueTests
     private sealed class RecordingTelemetry : ITelemetrySink
     {
         private int _seq;
+        public Action<string, IReadOnlyDictionary<string, object?>?>? OnEvent { get; set; }
         public ConcurrentQueue<(string Name, int TurnId, Dictionary<string, object?> Fields)> Events { get; } = new();
         public string TelemetryDirectory => string.Empty;
         public int AllocateTurnId() => Interlocked.Increment(ref _seq);
@@ -565,6 +739,7 @@ internal static class V172SpeculativeSemanticRescueTests
                 foreach (var kv in fields)
                     copy[kv.Key] = kv.Value;
             Events.Enqueue((eventName, turnId, copy));
+            OnEvent?.Invoke(eventName, copy);
         }
     }
 }

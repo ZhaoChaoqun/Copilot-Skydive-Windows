@@ -2082,6 +2082,10 @@ public sealed partial class AgentSession : IDisposable
                      CurrentDesktopClearRevision != promotedSpeculative.ExpectedDesktopClearRevision ||
                      _desktop.DisplayTopologyRevision != promotedSpeculative.ExpectedDisplayTopologyRevision ||
                      !DecisionPrefixMatchesLocked(promotedSpeculative.Decision?.Proposal, hadDeferredFragments) ||
+                     (promotedSpeculative.ExpectedInputTick is { } expectedInputTick &&
+                      (_desktop.GetLastInputTick() != expectedInputTick || _desktop.HeldInputs.Count != 0)) ||
+                     (promotedSpeculative.ExpectedDecisionAccessRevision is { } expectedAccessRev &&
+                      expectedAccessRev != Volatile.Read(ref _decisionAccessRevision)) ||
                      (promotedSpeculative.Decision is { } early &&
                       (early.Onset.AccessRevision != Volatile.Read(ref _decisionAccessRevision) ||
                        early.Onset.VoiceGeneration != Volatile.Read(ref _voiceSessionGeneration))));
@@ -2555,10 +2559,18 @@ public sealed partial class AgentSession : IDisposable
             }
             // The user may have taken over while the promoted turn waited for
             // execution ownership. Never recapture that input as a clean baseline.
-            uint lastKnownInputTick = promotedSpeculative?.Decision?.Onset.InputTick ?? _desktop.GetLastInputTick();
-            if (promotedSpeculative?.Decision is { } decision &&
+            uint lastKnownInputTick = promotedSpeculative?.Decision?.Onset.InputTick
+                ?? promotedSpeculative?.ExpectedInputTick
+                ?? _desktop.GetLastInputTick();
+            bool semanticRescuedTakeover = promotedSpeculative?.ExpectedInputTick is { } rescuedTick &&
                 (inputObservationStarted == false || _desktop.HasExternalInput ||
-                 !DecisionDesktopCurrent(decision.Onset, decision.Proposal)))
+                 _desktop.HeldInputs.Count != 0 || _desktop.GetLastInputTick() != rescuedTick ||
+                 (promotedSpeculative.ExpectedDecisionAccessRevision is { } rescuedAccessRev &&
+                  rescuedAccessRev != Volatile.Read(ref _decisionAccessRevision)));
+            if (semanticRescuedTakeover ||
+                (promotedSpeculative?.Decision is { } decision &&
+                 (inputObservationStarted == false || _desktop.HasExternalInput ||
+                  !DecisionDesktopCurrent(decision.Onset, decision.Proposal))))
             {
                 BlockForPhysicalTakeover(currentTurn);
                 _captureCoordinator.InvalidatePrewarmedFrames();

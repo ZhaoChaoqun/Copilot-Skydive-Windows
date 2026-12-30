@@ -51,16 +51,17 @@ public static class SpeculativeSemanticRescueGate
         RegexOptions.Compiled | RegexOptions.CultureInvariant);
 
     private static readonly Regex LeadingFillerRegex = new(
-        @"^(?:(?:嗯+|呃+|额+|啊+|哦+|诶+|唉+|那个|就是说|就是)[，,、。…\s]+|(?:um+|uh+|erm+|hmm+|well)\b[,\s]+)",
-        RegexOptions.IgnoreCase | RegexOptions.Compiled | RegexOptions.CultureInvariant);
+        @"^(?:(?:嗯+|呃+|额+|啊+|哦+|诶+|唉+|那个|就是说|就是)[，,、。…\s]+|(?:[Uu]m+|[Uu]h+|[Ee]rm+|[Hh]mm+|[Ww]ell)\b[,\s]+)",
+        RegexOptions.Compiled | RegexOptions.CultureInvariant);
 
     private static readonly Regex InlineZhFillerRegex = new(
         @"[，,、\s]+(?:嗯+|呃+|额+|啊+|哦+|诶+)[，,、\s]+",
         RegexOptions.Compiled | RegexOptions.CultureInvariant);
 
+    // Strictly lowercase English vocal fillers ONLY so ALL-CAPS acronyms like "UM" or "UH" are NEVER stripped!
     private static readonly Regex InlineEnFillerRegex = new(
         @"(?:^|[,\s]+)(?:um+|uh+|erm+|hmm+)(?:[,\s]+|$)",
-        RegexOptions.IgnoreCase | RegexOptions.Compiled | RegexOptions.CultureInvariant);
+        RegexOptions.Compiled | RegexOptions.CultureInvariant);
 
     private static readonly Regex AsciiWordRegex = new(
         @"[A-Za-z]{2,}",
@@ -110,10 +111,13 @@ public static class SpeculativeSemanticRescueGate
     }
 
     /// <summary>
-    /// Evaluates a multi-segment Decision chain: the latest utterance segment must pass full
-    /// <see cref="Evaluate"/> equivalence (including filler/lead-in stripping at the start of the
-    /// latest utterance), AND the full joined chain must independently pass all cross-fragment
-    /// safety invariants (zero cross-fragment dictation/quote/digit/symbol/entity/connector/override drift).
+    /// Evaluates a multi-segment Decision chain:
+    /// 1. When single-segment, delegates directly to <see cref="Evaluate"/>.
+    /// 2. When multi-segment (non-empty prefix), strictly requires exact ordinal prefix identity
+    ///    between <paramref name="fullEarly"/> and <paramref name="fullFinal"/>, runs full
+    ///    cross-fragment safety validation, and ONLY strips pure non-syntactic vocal fillers
+    ///    (never stripping mid-sentence personal pronouns like 我/我们/帮我/请 so recipient swaps
+    ///    such as "请给" + "我发邮件" vs "我们发邮件" ALWAYS fail closed!).
     /// </summary>
     public static SpeculativeSemanticRescueDecision EvaluateChain(
         string? latestPartial,
@@ -121,25 +125,55 @@ public static class SpeculativeSemanticRescueGate
         string? fullEarly,
         string? fullFinal)
     {
-        SpeculativeSemanticRescueDecision latestDecision = Evaluate(latestPartial, latestFinal);
-        if (!latestDecision.IsEligible)
-            return latestDecision;
-
+        string trimmedLatestP = (latestPartial ?? string.Empty).Trim();
+        string trimmedLatestF = (latestFinal ?? string.Empty).Trim();
         string trimmedFullEarly = (fullEarly ?? string.Empty).Trim();
         string trimmedFullFinal = (fullFinal ?? string.Empty).Trim();
-        if (string.Equals(latestPartial?.Trim(), trimmedFullEarly, StringComparison.Ordinal) &&
-            string.Equals(latestFinal?.Trim(), trimmedFullFinal, StringComparison.Ordinal))
+        if (trimmedLatestP.Length == 0 || trimmedLatestF.Length == 0 ||
+            trimmedFullEarly.Length == 0 || trimmedFullFinal.Length == 0)
         {
-            return latestDecision;
+            return new(null, "empty_input");
         }
 
-        if (trimmedFullEarly.Length == 0 || trimmedFullFinal.Length == 0)
-            return new(null, "chain_empty_input");
+        if (string.Equals(trimmedLatestP, trimmedFullEarly, StringComparison.Ordinal) &&
+            string.Equals(trimmedLatestF, trimmedFullFinal, StringComparison.Ordinal))
+        {
+            return Evaluate(trimmedLatestP, trimmedLatestF);
+        }
+
+        // Verify fullEarly and fullFinal strictly preserve an IDENTICAL non-empty prefix before latest segment!
+        if (!trimmedFullEarly.EndsWith(trimmedLatestP, StringComparison.Ordinal) ||
+            !trimmedFullFinal.EndsWith(trimmedLatestF, StringComparison.Ordinal))
+        {
+            return new(null, "chain_prefix_mismatch");
+        }
+
+        string prefixEarly = trimmedFullEarly[..^trimmedLatestP.Length].Trim();
+        string prefixFinal = trimmedFullFinal[..^trimmedLatestF.Length].Trim();
+        if (!string.Equals(prefixEarly, prefixFinal, StringComparison.Ordinal))
+            return new(null, "chain_prefix_mismatch");
+
+        if (PartialASRShadowEvaluator.MatchesForSpeculativePromotion(trimmedFullEarly, trimmedFullFinal))
+            return new(null, "already_strict_match");
+
+        if (ValidateSafetyInvariants(trimmedLatestP, trimmedLatestF) is { } latestSafetyFailure)
+            return new(null, latestSafetyFailure);
 
         if (ValidateSafetyInvariants(trimmedFullEarly, trimmedFullFinal) is { } chainSafetyFailure)
             return new(null, $"chain_{chainSafetyFailure}");
 
-        return latestDecision;
+        // For multi-segment continuations, strip ONLY pure vocal fillers (never mid-sentence pronouns/lead-ins)
+        // on the latest segment (the ONLY segment allowed to vary, since prefixEarly == prefixFinal is already
+        // proven Ordinal-equal above AND ValidateSafetyInvariants verified the full joined chain!).
+        string cleanLatestP = PartialASRShadowEvaluator.StrictPromotionKey(StripBenignSpokenFillers(trimmedLatestP));
+        string cleanLatestF = PartialASRShadowEvaluator.StrictPromotionKey(StripBenignSpokenFillers(trimmedLatestF));
+        if (cleanLatestP.Length == 0 || cleanLatestF.Length == 0 ||
+            !string.Equals(cleanLatestP, cleanLatestF, StringComparison.Ordinal))
+        {
+            return new(null, "chain_not_equivalent");
+        }
+
+        return new(SpeculativeSemanticRescueKind.Equivalent, "chain_filler_equivalent");
     }
 
     private static string? ValidateSafetyInvariants(string trimmedPartial, string trimmedFinal)
@@ -301,11 +335,14 @@ public static class SpeculativeSemanticRescueGate
         List<string>? tokens = null;
         for (int i = 0; i < matches.Count; i++)
         {
-            string lower = matches[i].Value.ToLowerInvariant();
-            if (IgnoredAsciiStopWords.Contains(lower))
+            string raw = matches[i].Value;
+            // Preserve ALL-CAPS acronyms (e.g. "UM", "UH", "WELL") as entities — never drop them as fillers!
+            bool isAllCaps = raw.All(char.IsUpper);
+            string lower = raw.ToLowerInvariant();
+            if (!isAllCaps && IgnoredAsciiStopWords.Contains(lower))
                 continue;
             tokens ??= [];
-            tokens.Add(lower);
+            tokens.Add(isAllCaps ? raw : lower);
         }
         return tokens is null ? [] : tokens.ToArray();
     }

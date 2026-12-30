@@ -260,49 +260,58 @@ public sealed class CloudDecisionSidecar : IDisposable
         string finalTranscript,
         CancellationToken ct = default)
     {
+        const double budgetMs = LlamaGemmaDecisionClient.DefaultHandoffTimeoutSeconds * 1000.0;
         ILocalDecisionPredictor? predictor;
+        CancellationTokenSource? verifyCts = null;
         lock (_gate)
         {
             if (_disposed || _backend != DecisionBackend.Local || !IsActive || _localPredictor is null)
                 return LocalHandoffVerdict.Abstain("unsupported");
             predictor = _localPredictor;
+            // Create the linked CTS under _gate while !_disposed so concurrent Dispose() cannot
+            // race _shutdown.Dispose() between checking _disposed and reading _shutdown.Token!
+            verifyCts = CancellationTokenSource.CreateLinkedTokenSource(ct, _shutdown.Token);
         }
 
-        const double budgetMs = LlamaGemmaDecisionClient.DefaultHandoffTimeoutSeconds * 1000.0;
-        double deadlineMs = _nowMs() + budgetMs;
-        using var verifyCts = CancellationTokenSource.CreateLinkedTokenSource(ct, _shutdown.Token);
-        verifyCts.CancelAfter(TimeSpan.FromMilliseconds(budgetMs));
-
-        try
+        using (verifyCts)
         {
-            Task<LocalHandoffVerdict> flight = predictor.VerifyEarlyHandoffCompatibilityAsync(
-                dispatchedPartial, finalTranscript, verifyCts.Token);
-            LocalHandoffVerdict verdict = await flight.WaitAsync(TimeSpan.FromMilliseconds(budgetMs), verifyCts.Token)
-                .ConfigureAwait(false);
-            if (_nowMs() >= deadlineMs)
+            double deadlineMs = _nowMs() + budgetMs;
+            verifyCts.CancelAfter(TimeSpan.FromMilliseconds(budgetMs));
+
+            try
+            {
+                Task<LocalHandoffVerdict> flight = predictor.VerifyEarlyHandoffCompatibilityAsync(
+                    dispatchedPartial, finalTranscript, verifyCts.Token);
+                _ = flight.ContinueWith(
+                    static t => _ = t.Exception,
+                    TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously);
+                LocalHandoffVerdict verdict = await flight.WaitAsync(TimeSpan.FromMilliseconds(budgetMs), verifyCts.Token)
+                    .ConfigureAwait(false);
+                if (_nowMs() >= deadlineMs)
+                    return LocalHandoffVerdict.Abstain("timeout");
+                return verdict;
+            }
+            catch (TimeoutException)
+            {
+                try { verifyCts.Cancel(); } catch { }
                 return LocalHandoffVerdict.Abstain("timeout");
-            return verdict;
-        }
-        catch (TimeoutException)
-        {
-            try { verifyCts.Cancel(); } catch { }
-            return LocalHandoffVerdict.Abstain("timeout");
-        }
-        catch (OperationCanceledException) when (ct.IsCancellationRequested || _shutdown.IsCancellationRequested)
-        {
-            return LocalHandoffVerdict.Abstain("cancelled");
-        }
-        catch (OperationCanceledException)
-        {
-            return LocalHandoffVerdict.Abstain("timeout");
-        }
-        catch (ObjectDisposedException)
-        {
-            return LocalHandoffVerdict.Abstain("cancelled");
-        }
-        catch
-        {
-            return LocalHandoffVerdict.Abstain("local_server_unreachable");
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested || _shutdown.IsCancellationRequested)
+            {
+                return LocalHandoffVerdict.Abstain("cancelled");
+            }
+            catch (OperationCanceledException)
+            {
+                return LocalHandoffVerdict.Abstain("timeout");
+            }
+            catch (ObjectDisposedException)
+            {
+                return LocalHandoffVerdict.Abstain("cancelled");
+            }
+            catch
+            {
+                return LocalHandoffVerdict.Abstain("local_server_unreachable");
+            }
         }
     }
 

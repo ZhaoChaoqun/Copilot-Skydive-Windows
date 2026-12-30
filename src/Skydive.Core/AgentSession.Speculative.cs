@@ -129,7 +129,9 @@ public sealed partial class AgentSession
         long? FrameScreenAccessRevision = null,
         bool ReusedWarmedScreenshot = false,
         string? SpeculativeHeaderWithFrame = null,
-        long ExpectedDisplayTopologyRevision = 0)
+        long ExpectedDisplayTopologyRevision = 0,
+        uint? ExpectedInputTick = null,
+        long? ExpectedDecisionAccessRevision = null)
     {
         public string Trigger => Decision is null ? SpeculativeTriggerSourceTag : DecisionTrigger;
     }
@@ -241,12 +243,20 @@ public sealed partial class AgentSession
     private CancellationTokenSource? _speechStoppedWatchdogCts;
     private ulong _speechStoppedWatchdogGeneration;
 
-    private sealed record PendingSemanticVerifyState(
-        ulong Generation,
-        PendingSpeculativeTurn Pending,
-        string FinalPrompt,
-        string? UtteranceId,
-        CancellationTokenSource Cts);
+    private sealed class PendingSemanticVerifyState(
+        ulong generation,
+        PendingSpeculativeTurn pending,
+        string finalPrompt,
+        string? utteranceId,
+        CancellationTokenSource cts)
+    {
+        public ulong Generation { get; } = generation;
+        public PendingSpeculativeTurn Pending { get; } = pending;
+        public string FinalPrompt { get; } = finalPrompt;
+        public string? UtteranceId { get; } = utteranceId;
+        public CancellationTokenSource Cts { get; } = cts;
+        public bool InvalidatedSpeculativeOnly { get; set; }
+    }
 
     private PendingSpeculativeTurn? _pendingSpeculativeTurn;
     private readonly VoiceUtteranceLedger _voiceUtteranceLedger = new();
@@ -259,6 +269,7 @@ public sealed partial class AgentSession
     private ulong _speculativeSemanticVerifyGeneration;
 
     internal bool HasPendingSpeculativeTurnForTesting { get { lock (_speculativeGate) return _pendingSpeculativeTurn is not null; } }
+    internal bool HasActiveSpeculativeTurnForTesting { get { lock (_speculativeGate) return _pendingSpeculativeTurn?.LaunchStatus == SpeculativeLaunchStatus.Active; } }
     internal bool IsVerifyingSpeculativeSemanticForTesting { get { lock (_speculativeGate) return _pendingSemanticVerify is not null; } }
     internal bool IsSpeechStoppedWatchdogArmedForTesting { get { lock (_voiceStateGate) return _speechStoppedWatchdogCts is not null; } }
     internal int SpeculativeMismatchStreakForTesting { get { lock (_speculativeGate) return _speculativeMismatchStreak; } }
@@ -844,7 +855,12 @@ public sealed partial class AgentSession
                             _pendingSemanticVerify = null;
                             interruptedSemanticCts = sv.Cts;
                             interruptedSemanticVerify = true;
-                            if (!string.IsNullOrWhiteSpace(sv.FinalPrompt) &&
+                            // Codex R1 #8: Only re-buffer an interrupted Final if it still belongs to the
+                            // current live TurnEpoch and was NOT already revoked/cancelled (e.g. by EmergencyStop)!
+                            if (!_disposed &&
+                                sv.Pending.TurnEpoch == TurnEpoch &&
+                                !sv.Cts.IsCancellationRequested &&
+                                !string.IsNullOrWhiteSpace(sv.FinalPrompt) &&
                                 !ActiveTurnBargeInGuard.IsExplicitCancelOrStopUtterance(sv.FinalPrompt) &&
                                 !VoiceBargeInPolicy.ShouldDropNoiseFinalTranscript(sv.FinalPrompt, hasActiveTurn: false))
                             {
@@ -2942,9 +2958,19 @@ public sealed partial class AgentSession
             handleId = pending?.HandleId;
             if (_pendingSemanticVerify is { } sv && (pending is null || ReferenceEquals(sv.Pending, pending)))
             {
-                unchecked { _speculativeSemanticVerifyGeneration++; }
                 semanticCtsToCancel = sv.Cts;
-                _pendingSemanticVerify = null;
+                if (reason is "user_cleared_annotations" or "annotations_cleared")
+                {
+                    // Codex R1 P1 #2: Clearing desktop annotations invalidates ONLY the speculative screenshot,
+                    // NOT the user's Final! Keep ownership intact so the verify task wakes and submits a clean
+                    // fresh-capture cold fallback instead of swallowing the Final.
+                    sv.InvalidatedSpeculativeOnly = true;
+                }
+                else
+                {
+                    unchecked { _speculativeSemanticVerifyGeneration++; }
+                    _pendingSemanticVerify = null;
+                }
             }
         }
         TryCancel(semanticCtsToCancel);
@@ -3573,6 +3599,14 @@ public sealed partial class AgentSession
             return await SubmitTurnCoreAsync(finalPrompt, fromVoice: true, ct, promotedSpeculative: null, forceFreshCapture: true, voiceUtteranceId: voiceUtteranceId, entryStillValid: entryStillValid, expectedEpochForFallback: pending.TurnEpoch).ConfigureAwait(false);
         }
 
+        // Freeze Final arrival timestamp BEFORE any optional local Gemma semantic verification so head_start_ms
+        // never double-counts semantic verification latency (Codex R1 P2 #7).
+        double finalArrivedAtMonotonic = _monotonicNowProvider();
+        CancellationTokenSource? preRegisteredPromoCts = null;
+        ulong? preRegisteredPromoId = null;
+        uint? semanticRescueInputTick = null;
+        long? semanticRescueAccessRev = null;
+
         if (!PartialASRShadowEvaluator.MatchesForSpeculativePromotion(pending.PartialText, finalPrompt))
         {
             PartialASRStrictDiffKind mismatchKind = pending.Decision is not null
@@ -3581,9 +3615,13 @@ public sealed partial class AgentSession
 
             // macOS PR #169/#172 Windows-native alignment (v1.72.0):
             // Strictly post-Final, Equivalent-only local Gemma semantic rescue when explicitly enabled
-            // (SKYDIVE_DECISION_BACKEND=local + SKYDIVE_CLOUD_DECISION_MODE=active). Zero change for
-            // cloud, shadow, or off backends; never relaxes StrictPromotionKey.
-            if (initialStatus != SpeculativeLaunchStatus.Failed &&
+            // (SKYDIVE_DECISION_BACKEND=local + SKYDIVE_CLOUD_DECISION_MODE=active).
+            // Require already-dispatched Active handle + verified non-repaired Final identity (Codex R1 P1 #2/#5)
+            // so Launching->Skipped and anonymous/repaired transcripts never enter the async verify path.
+            if (initialStatus == SpeculativeLaunchStatus.Active &&
+                decisionFinalVerified &&
+                pending.Attempt.WasDispatched &&
+                !pending.Attempt.IsCancelled &&
                 _cloudDecision is { SupportsSemanticHandoffVerification: true } semanticSidecar)
             {
                 (string earlyText, string finalText, int priorCount, bool prefixValid) = BuildSemanticVerificationPair(pending, finalPrompt);
@@ -3609,9 +3647,10 @@ public sealed partial class AgentSession
                 }
 
                 uint preVerifyInputTick = _desktop.GetLastInputTick();
+                long preVerifyAccessRev = Volatile.Read(ref _decisionAccessRevision);
                 using var verifyCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
                 ulong verifyGen = 0;
-                bool registeredVerify = false;
+                PendingSemanticVerifyState? verifyState = null;
                 lock (_voiceStateGate)
                 {
                     lock (_turnControlGate)
@@ -3626,66 +3665,161 @@ public sealed partial class AgentSession
                                                _activeTurn is null &&
                                                !_isPromotingSpeculative &&
                                                _pendingSemanticVerify is null &&
-                                               ReferenceEquals(_pendingSpeculativeTurn, pending);
+                                               ReferenceEquals(_pendingSpeculativeTurn, pending) &&
+                                               pending.LaunchStatus == SpeculativeLaunchStatus.Active;
                             if (canRegister)
                             {
                                 unchecked { _speculativeSemanticVerifyGeneration++; }
                                 verifyGen = _speculativeSemanticVerifyGeneration;
-                                _pendingSemanticVerify = new PendingSemanticVerifyState(
+                                verifyState = new PendingSemanticVerifyState(
                                     verifyGen, pending, finalPrompt, effectiveUid, verifyCts);
-                                registeredVerify = true;
+                                _pendingSemanticVerify = verifyState;
                             }
                         }
                     }
                 }
 
-                if (!registeredVerify)
+                if (verifyState is null)
                     return null;
 
-                double verifyStartMs = _monotonicNowProvider();
-                LocalHandoffVerdict semanticVerdict = await semanticSidecar
-                    .VerifyEarlyHandoffCompatibilityAsync(earlyText, finalText, verifyCts.Token)
-                    .ConfigureAwait(false);
-                double verifyElapsedMs = Math.Max(0.0, _monotonicNowProvider() - verifyStartMs);
+                double verifyStartSec = _monotonicNowProvider();
+                LocalHandoffVerdict semanticVerdict;
+                try
+                {
+                    semanticVerdict = await semanticSidecar
+                        .VerifyEarlyHandoffCompatibilityAsync(earlyText, finalText, verifyCts.Token)
+                        .ConfigureAwait(false);
+                }
+                catch
+                {
+                    lock (_speculativeGate)
+                    {
+                        if (ReferenceEquals(_pendingSemanticVerify, verifyState))
+                            _pendingSemanticVerify = null;
+                    }
+                    throw;
+                }
+                double verifyElapsedMs = Math.Max(0.0, (_monotonicNowProvider() - verifyStartSec) * 1000.0);
 
-                bool stillOwnsTurn;
-                bool postPrefixValid = false;
-                SpeculativeLaunchStatus postVerifyStatus;
+                // Off-lock desktop / focus / input probes performed BEFORE atomically transferring _pendingSemanticVerify
+                // ownership so an intervening OnVoiceSpeechStarted still sees _pendingSemanticVerify and preserves A!
+                string? postContextMiss = VerifySpeculativeContextInvariants(pending);
+                bool inputOrPermissionDrifted =
+                    _desktop.GetLastInputTick() != preVerifyInputTick ||
+                    _desktop.HeldInputs.Count != 0 ||
+                    !ScreenAccessEnabled ||
+                    !DesktopControlEnabled ||
+                    preVerifyAccessRev != Volatile.Read(ref _decisionAccessRevision) ||
+                    (pending.Decision is not null && (!decisionFinalVerified || !pending.Attempt.WasDispatched || pending.Attempt.IsCancelled));
+
+                // Atomic handoff inside canonical _voiceStateGate -> _turnControlGate -> _speculativeGate:
+                // either transfer directly into _isPromotingSpeculative (Compatible) OR claim a unique
+                // fallback ownedPromotionTaskId (Incompatible/Abstain/Drifted/AnnotationsCleared) OR exit on lost ownership!
+                bool stillOwnsFinal;
+                bool handoffPromote = false;
+                bool handoffFallback = false;
+                bool fallbackForceFreshCapture = false;
+                string? fallbackDiscardReason = null;
+                PartialASRStrictDiffKind? fallbackMismatchKind = null;
+                PendingSpeculativeTurn? detachedForFallback = null;
+                SpeculativeLaunchStatus detachedStatus = SpeculativeLaunchStatus.Skipped;
+                Guid? detachedHandleId = null;
+                CancellationTokenSource? fallbackCts = null;
+                ulong fallbackPromoId = 0;
+                CancellationTokenSource? previousPromoCtsToCancelFromVerify = null;
+
                 lock (_voiceStateGate)
                 {
                     lock (_turnControlGate)
                     {
                         lock (_speculativeGate)
                         {
-                            bool ownsRegistration = _pendingSemanticVerify is { } activeVerify &&
-                                                    activeVerify.Generation == verifyGen &&
-                                                    ReferenceEquals(activeVerify.Pending, pending);
-                            if (ownsRegistration)
+                            bool ownsVerify = ReferenceEquals(_pendingSemanticVerify, verifyState) &&
+                                              _speculativeSemanticVerifyGeneration == verifyGen;
+                            if (ownsVerify)
                                 _pendingSemanticVerify = null;
 
-                            stillOwnsTurn = ownsRegistration &&
-                                            !_disposed &&
-                                            _voiceSessionActive &&
-                                            !_voiceMuted &&
-                                            !verifyCts.IsCancellationRequested &&
-                                            !ct.IsCancellationRequested &&
-                                            (entryStillValid is null || entryStillValid()) &&
-                                            TurnEpoch == pending.TurnEpoch &&
-                                            _activeTurn is null &&
-                                            !_isPromotingSpeculative &&
-                                            ReferenceEquals(_pendingSpeculativeTurn, pending);
-                            postVerifyStatus = pending.LaunchStatus;
-                        }
+                            stillOwnsFinal = ownsVerify &&
+                                             !_disposed &&
+                                             _voiceSessionActive &&
+                                             !_voiceMuted &&
+                                             !ct.IsCancellationRequested &&
+                                             (entryStillValid is null || entryStillValid()) &&
+                                             TurnEpoch == pending.TurnEpoch &&
+                                             _activeTurn is null &&
+                                             !_isPromotingSpeculative &&
+                                             !_voiceUtteranceActive &&
+                                             !_awaitingVoiceUtteranceFinal;
 
-                        if (stillOwnsTurn)
-                        {
-                            bool hasDeferred = HasLiveDeferredFragmentsLocked(_voiceClock());
-                            postPrefixValid = pending.Decision is { } earlyPlan
-                                ? DecisionPrefixMatchesLocked(earlyPlan.Proposal, hasDeferred)
-                                : !hasDeferred;
+                            if (stillOwnsFinal)
+                            {
+                                bool hasDeferred = HasLiveDeferredFragmentsLocked(_voiceClock());
+                                bool postPrefixValid = pending.Decision is { } earlyPlan
+                                    ? DecisionPrefixMatchesLocked(earlyPlan.Proposal, hasDeferred)
+                                    : !hasDeferred;
+                                bool pendingIntact = ReferenceEquals(_pendingSpeculativeTurn, pending) &&
+                                                     pending.LaunchStatus == SpeculativeLaunchStatus.Active;
+                                bool canPromote = !verifyState.InvalidatedSpeculativeOnly &&
+                                                  !verifyCts.IsCancellationRequested &&
+                                                  semanticVerdict.Kind == LocalHandoffVerdictKind.Compatible &&
+                                                  pendingIntact &&
+                                                  postPrefixValid &&
+                                                  postContextMiss is null &&
+                                                  !inputOrPermissionDrifted;
+
+                                if (canPromote)
+                                {
+                                    preRegisteredPromoCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                                    unchecked { _speculativePromotionTaskId++; }
+                                    preRegisteredPromoId = _speculativePromotionTaskId;
+                                    previousPromoCtsToCancelFromVerify = _speculativePromotionCts;
+                                    _speculativePromotionCts = preRegisteredPromoCts;
+                                    _isPromotingSpeculative = true;
+                                    semanticRescueInputTick = preVerifyInputTick;
+                                    semanticRescueAccessRev = preVerifyAccessRev;
+                                    handoffPromote = true;
+                                }
+                                else
+                                {
+                                    fallbackCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                                    unchecked { _speculativePromotionTaskId++; }
+                                    fallbackPromoId = _speculativePromotionTaskId;
+                                    previousPromoCtsToCancelFromVerify = _speculativePromotionCts;
+                                    _speculativePromotionCts = fallbackCts;
+                                    _isPromotingSpeculative = true;
+                                    handoffFallback = true;
+
+                                    if (ReferenceEquals(_pendingSpeculativeTurn, pending))
+                                    {
+                                        detachedForFallback = pending;
+                                        detachedStatus = pending.LaunchStatus;
+                                        detachedHandleId = pending.HandleId;
+                                        _pendingSpeculativeTurn = null;
+                                    }
+
+                                    if (verifyState.InvalidatedSpeculativeOnly || !postPrefixValid || postContextMiss is not null || inputOrPermissionDrifted || !pendingIntact)
+                                    {
+                                        fallbackForceFreshCapture = true;
+                                        fallbackDiscardReason = verifyState.InvalidatedSpeculativeOnly
+                                            ? "annotations_cleared"
+                                            : !pendingIntact
+                                                ? (pending.FailureReason ?? "speculative_failed")
+                                                : !postPrefixValid
+                                                    ? "decision_context_changed"
+                                                    : postContextMiss ?? "context_changed";
+                                    }
+                                    else
+                                    {
+                                        fallbackForceFreshCapture = false;
+                                        fallbackDiscardReason = "text_mismatch";
+                                        fallbackMismatchKind = mismatchKind;
+                                    }
+                                }
+                            }
                         }
                     }
                 }
+                TryCancel(previousPromoCtsToCancelFromVerify);
 
                 RecordSemanticVerifyTelemetry(
                     pending,
@@ -3696,7 +3830,9 @@ public sealed partial class AgentSession
                         LocalHandoffVerdictKind.Incompatible => "incompatible",
                         _ => "abstain"
                     },
-                    reason: stillOwnsTurn ? (semanticVerdict.AbstainReason ?? "ok") : "ownership_lost",
+                    reason: stillOwnsFinal
+                        ? (verifyState.InvalidatedSpeculativeOnly ? "annotations_cleared" : (semanticVerdict.AbstainReason ?? "ok"))
+                        : "ownership_lost",
                     probability: semanticVerdict.Kind == LocalHandoffVerdictKind.Abstain ? null : Math.Round(semanticVerdict.Probability, 4),
                     latencyMs: Math.Round(verifyElapsedMs, 1),
                     priorCount: priorCount,
@@ -3705,62 +3841,66 @@ public sealed partial class AgentSession
 
                 // Outcome 1: Lost ownership (new speech onset, mute, stop, lock, epoch advance, dispose) ->
                 // NEVER double-submit or borrow a newer pending!
-                if (!stillOwnsTurn)
+                if (!stillOwnsFinal)
                 {
                     DiscardPendingSpeculative(reason: "cancelled", utteranceId: effectiveUid, onlyIfSameInstance: pending);
                     return null;
                 }
 
-                // Outcome 2: Still owns original Final, but runtime/desktop/prefix/permission invariants drifted during verify ->
-                // fail closed with a fresh capture cold fallback.
-                string? postContextMiss = VerifySpeculativeContextInvariants(pending);
-                bool inputOrPermissionDrifted =
-                    _desktop.GetLastInputTick() != preVerifyInputTick ||
-                    _desktop.HeldInputs.Count != 0 ||
-                    !ScreenAccessEnabled ||
-                    !DesktopControlEnabled ||
-                    (pending.Decision is not null && (!decisionFinalVerified || !pending.Attempt.WasDispatched || pending.Attempt.IsCancelled));
-
-                if (postVerifyStatus == SpeculativeLaunchStatus.Skipped)
+                // Outcome 2: Still owns Final, falling back cleanly under atomic fallbackPromoId ownership!
+                if (handoffFallback)
                 {
-                    lock (_speculativeGate)
+                    try
                     {
-                        if (ReferenceEquals(_pendingSpeculativeTurn, pending))
-                            _pendingSpeculativeTurn = null;
+                        if (detachedForFallback is not null)
+                        {
+                            bool dispatched = detachedForFallback.Attempt.CancelAndQueryDispatched();
+                            TryCancel(detachedForFallback.LaunchCts);
+                            if (detachedStatus == SpeculativeLaunchStatus.Active && detachedHandleId is { } detId)
+                                _ = _model.DiscardSpeculativeResponseAsync(detId);
+                            if (fallbackDiscardReason is not null && detachedStatus != SpeculativeLaunchStatus.Skipped)
+                            {
+                                RecordSpeculativeMiss(fallbackDiscardReason, effectiveUid, dispatched, detachedForFallback.TurnEpoch,
+                                    fallbackMismatchKind, detachedForFallback.Attempt.TriggerSource);
+                            }
+                        }
+                        if (fallbackForceFreshCapture)
+                            ClearPrefetchedFrame();
+
+                        bool fallbackStillEligible;
+                        lock (_speculativeGate)
+                            fallbackStillEligible = _isPromotingSpeculative && _speculativePromotionTaskId == fallbackPromoId && !fallbackCts!.IsCancellationRequested;
+                        if (!fallbackStillEligible)
+                            return null;
+
+                        return await SubmitTurnCoreAsync(
+                            finalPrompt,
+                            fromVoice: true,
+                            fallbackCts!.Token,
+                            promotedSpeculative: null,
+                            forceFreshCapture: fallbackForceFreshCapture,
+                            voiceUtteranceId: voiceUtteranceId,
+                            entryStillValid: entryStillValid,
+                            expectedEpochForFallback: pending.TurnEpoch,
+                            ownedPromotionTaskId: fallbackPromoId).ConfigureAwait(false);
                     }
-                    return await SubmitTurnCoreAsync(finalPrompt, fromVoice: true, ct, promotedSpeculative: null,
-                        forceFreshCapture: postContextMiss is not null || inputOrPermissionDrifted,
-                        voiceUtteranceId: voiceUtteranceId, entryStillValid: entryStillValid,
-                        expectedEpochForFallback: pending.TurnEpoch).ConfigureAwait(false);
+                    finally
+                    {
+                        lock (_speculativeGate)
+                        {
+                            if (_speculativePromotionTaskId == fallbackPromoId)
+                            {
+                                _isPromotingSpeculative = false;
+                                _speculativePromotionCts = null;
+                            }
+                        }
+                        fallbackCts?.Dispose();
+                    }
                 }
 
-                if (postVerifyStatus == SpeculativeLaunchStatus.Failed || !postPrefixValid || postContextMiss is not null || inputOrPermissionDrifted)
-                {
-                    string driftReason = postVerifyStatus == SpeculativeLaunchStatus.Failed
-                        ? (pending.FailureReason ?? "speculative_failed")
-                        : !postPrefixValid
-                            ? "decision_context_changed"
-                            : postContextMiss ?? "context_changed";
-                    DiscardPendingSpeculative(reason: driftReason, utteranceId: effectiveUid, onlyIfSameInstance: pending);
-                    ClearPrefetchedFrame();
-                    return await SubmitTurnCoreAsync(finalPrompt, fromVoice: true, ct, promotedSpeculative: null,
-                        forceFreshCapture: true, voiceUtteranceId: voiceUtteranceId,
-                        entryStillValid: entryStillValid, expectedEpochForFallback: pending.TurnEpoch).ConfigureAwait(false);
-                }
-
-                // Outcome 3: Still owns original Final, Gemma rejected / abstained / timed out ->
-                // discard pending with original mismatchKind and run full Final cold fallback once.
-                if (semanticVerdict.Kind != LocalHandoffVerdictKind.Compatible)
-                {
-                    DiscardPendingSpeculative(reason: "text_mismatch", utteranceId: effectiveUid, onlyIfSameInstance: pending,
-                        mismatchKind: mismatchKind);
-                    return await SubmitTurnCoreAsync(finalPrompt, fromVoice: true, ct, promotedSpeculative: null,
-                        forceFreshCapture: false, voiceUtteranceId: voiceUtteranceId,
-                        entryStillValid: entryStillValid, expectedEpochForFallback: pending.TurnEpoch).ConfigureAwait(false);
-                }
-
-                // Outcome 4: Compatible (>= 0.80) AND all invariants verified -> fall through to existing two-phase promotion!
-                initialStatus = postVerifyStatus;
+                // Outcome 3: Compatible (>= 0.80) + all invariants verified + promotion ALREADY atomically registered!
+                if (!handoffPromote)
+                    return null;
             }
             else
             {
@@ -3776,15 +3916,14 @@ public sealed partial class AgentSession
             return await SubmitTurnCoreAsync(finalPrompt, fromVoice: true, ct, promotedSpeculative: null, forceFreshCapture: false, voiceUtteranceId: voiceUtteranceId, entryStillValid: entryStillValid, expectedEpochForFallback: pending.TurnEpoch).ConfigureAwait(false);
         }
 
-        double finalArrivedAtMonotonic = _monotonicNowProvider();
         // PR #111 Round-2 P1 #1: Anchor verifyEpoch strictly to pending.TurnEpoch (never re-sample after foreground queries!).
         long verifyEpoch = pending.TurnEpoch;
-        if (verifyEpoch != TurnEpoch)
+        if (preRegisteredPromoId is null && verifyEpoch != TurnEpoch)
         {
             DiscardPendingSpeculative(reason: "cancelled", utteranceId: effectiveUid, onlyIfSameInstance: pending);
             return null;
         }
-        var promotionCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        var promotionCts = preRegisteredPromoCts ?? CancellationTokenSource.CreateLinkedTokenSource(ct);
         ulong promotionTaskId;
         Task? launchTaskToAwait;
         Guid? resolvedHandleIdForCleanup = null;
@@ -3793,38 +3932,47 @@ public sealed partial class AgentSession
         bool registeredPromotion;
         bool clearedBeforePromotionRegistration = false;
         CancellationTokenSource? previousPromoCtsToCancel = null;
-        // PR #129 R7 P1 #1: Acquire strictly in canonical lock order _turnControlGate -> _speculativeGate
-        // (NEVER calling HasActiveTurn inside _speculativeGate, which caused lock-order inversion with OnVoiceFaulted!).
-        lock (_turnControlGate)
+        if (preRegisteredPromoId is { } ownedPromoId)
         {
-            lock (_speculativeGate)
+            promotionTaskId = ownedPromoId;
+            launchTaskToAwait = null;
+            registeredPromotion = true;
+        }
+        else
+        {
+            // PR #129 R7 P1 #1: Acquire strictly in canonical lock order _turnControlGate -> _speculativeGate
+            // (NEVER calling HasActiveTurn inside _speculativeGate, which caused lock-order inversion with OnVoiceFaulted!).
+            lock (_turnControlGate)
             {
-                bool stillValidVoice = (entryStillValid is null || entryStillValid()) &&
-                                       verifyEpoch == TurnEpoch &&
-                                       _activeTurn is null &&
-                                       !IsVoiceMutedNow;
-                if (!stillValidVoice || !ReferenceEquals(_pendingSpeculativeTurn, pending))
+                lock (_speculativeGate)
                 {
-                    registeredPromotion = false;
-                    promotionTaskId = 0;
-                    launchTaskToAwait = null;
-                    clearedBeforePromotionRegistration = stillValidVoice &&
-                        _pendingSpeculativeTurn is null &&
-                        CurrentDesktopClearRevision != pending.DesktopClearRevision;
-                }
-                else
-                {
-                    unchecked { _speculativePromotionTaskId++; }
-                    promotionTaskId = _speculativePromotionTaskId;
-                    previousPromoCtsToCancel = _speculativePromotionCts;
-                    _speculativePromotionCts = promotionCts;
-                    _isPromotingSpeculative = true;
-                    launchTaskToAwait = pending.LaunchStatus == SpeculativeLaunchStatus.Launching ? pending.LaunchTask : null;
-                    registeredPromotion = true;
+                    bool stillValidVoice = (entryStillValid is null || entryStillValid()) &&
+                                           verifyEpoch == TurnEpoch &&
+                                           _activeTurn is null &&
+                                           !IsVoiceMutedNow;
+                    if (!stillValidVoice || !ReferenceEquals(_pendingSpeculativeTurn, pending))
+                    {
+                        registeredPromotion = false;
+                        promotionTaskId = 0;
+                        launchTaskToAwait = null;
+                        clearedBeforePromotionRegistration = stillValidVoice &&
+                            _pendingSpeculativeTurn is null &&
+                            CurrentDesktopClearRevision != pending.DesktopClearRevision;
+                    }
+                    else
+                    {
+                        unchecked { _speculativePromotionTaskId++; }
+                        promotionTaskId = _speculativePromotionTaskId;
+                        previousPromoCtsToCancel = _speculativePromotionCts;
+                        _speculativePromotionCts = promotionCts;
+                        _isPromotingSpeculative = true;
+                        launchTaskToAwait = pending.LaunchStatus == SpeculativeLaunchStatus.Launching ? pending.LaunchTask : null;
+                        registeredPromotion = true;
+                    }
                 }
             }
+            TryCancel(previousPromoCtsToCancel);
         }
-        TryCancel(previousPromoCtsToCancel);
         if (!registeredPromotion)
         {
             promotionCts.Dispose();
@@ -3966,10 +4114,19 @@ public sealed partial class AgentSession
                 return await SubmitTurnCoreAsync(finalPrompt, fromVoice: true, promotionCts.Token, promotedSpeculative: null, forceFreshCapture: contextDrifted, voiceUtteranceId: voiceUtteranceId, entryStillValid: entryStillValid, expectedEpochForFallback: verifyEpoch, ownedPromotionTaskId: promotionTaskId).ConfigureAwait(false);
             }
 
-            // PR #111 + PR #179 R3: Fail-closed post-await context re-verification AFTER PromoteSpeculativeResponseAsync
-            // BEFORE confirming formal adoption; atomically abort AND read terminal metadata under the SAME lock so a hard
-            // stop settling in the window can NEVER fall through to a duplicate formal POST!
-            if (VerifySpeculativeContextInvariants(resolved) is { } postPromoteContextMiss)
+            // PR #111 + PR #179 R3 + v1.72 R1 P1 #3: Fail-closed post-await context & physical input re-verification
+            // AFTER PromoteSpeculativeResponseAsync BEFORE confirming formal adoption; atomically abort AND read
+            // terminal metadata under the SAME lock so a hard stop settling in the window can NEVER fall through to a duplicate POST!
+            string? postPromoteContextMiss = VerifySpeculativeContextInvariants(resolved);
+            if (postPromoteContextMiss is null &&
+                ((semanticRescueInputTick is { } postPromoteTick &&
+                  (_desktop.GetLastInputTick() != postPromoteTick || _desktop.HeldInputs.Count != 0)) ||
+                 (semanticRescueAccessRev is { } postPromoteAccessRev &&
+                  postPromoteAccessRev != Volatile.Read(ref _decisionAccessRevision))))
+            {
+                postPromoteContextMiss = "context_changed";
+            }
+            if (postPromoteContextMiss is not null)
             {
                 bool dispatched = resolved.Attempt.CancelAndQueryDispatched() ||
                                   snapshot.ReceivedResponseCreated ||
@@ -4017,7 +4174,9 @@ public sealed partial class AgentSession
                 FrameScreenAccessRevision: resolved.FrameScreenAccessRevision,
                 ReusedWarmedScreenshot: resolved.ReusedWarmedScreenshot,
                 SpeculativeHeaderWithFrame: resolved.SpeculativeHeaderWithFrame,
-                ExpectedDisplayTopologyRevision: resolved.DisplayTopologyRevision);
+                ExpectedDisplayTopologyRevision: resolved.DisplayTopologyRevision,
+                ExpectedInputTick: semanticRescueInputTick,
+                ExpectedDecisionAccessRevision: semanticRescueAccessRev);
 
             // Ownership transfers into SubmitTurnCoreAsync (which unconditionally aborts if rejected before adoption).
             resolvedHandleIdForCleanup = null;
