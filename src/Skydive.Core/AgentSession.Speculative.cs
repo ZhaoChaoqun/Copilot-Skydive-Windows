@@ -68,6 +68,33 @@ public sealed partial class AgentSession
             foreach (string uid in _order)
                 _entries[uid] = (VoiceUtteranceFlags.Resolved, null);
         }
+
+        /// <summary>
+        /// P0 #5: When an unconfirmed PTT active partial starts a new turn (advancing TurnEpoch from
+        /// <paramref name="fromEpoch"/> to <paramref name="toEpoch"/>), atomically migrate that exact UID's
+        /// held onset to <paramref name="toEpoch"/> so its authoritative Final / empty Final / brake remain owned!
+        /// </summary>
+        public void MigrateHeldOnsetEpoch(string? id, long fromEpoch, long toEpoch)
+        {
+            if (string.IsNullOrEmpty(id))
+                return;
+            foreach (string uid in _order)
+            {
+                if (!_entries.TryGetValue(uid, out var entry) || entry.Onset is not { } onset)
+                    continue;
+                if ((entry.Flags & VoiceUtteranceFlags.Resolved) != 0)
+                    continue;
+                if (string.Equals(uid, id, StringComparison.Ordinal))
+                {
+                    if (onset.Held && onset.Epoch == fromEpoch)
+                        _entries[uid] = (entry.Flags, new PushToTalkOnset(true, toEpoch, null));
+                }
+                else if (onset.Epoch <= fromEpoch)
+                {
+                    _entries[uid] = (entry.Flags | VoiceUtteranceFlags.Resolved, null);
+                }
+            }
+        }
     }
 
     private readonly object _voiceStateGate = new();
@@ -362,6 +389,9 @@ public sealed partial class AgentSession
 
         if (isMuted)
         {
+            // P0 #1: Revoke/interrupt any still-unconfirmed partial turn BEFORE clearing coordinator state
+            // (confirmed active turns continue unaffected!).
+            CancelUnconfirmedActiveTurnOnVoiceEnd("voice_muted_unconfirmed");
             ResetVoiceAdmissionState(resetSessionClusters: false);
             ClearAllPartialBrakes(markResolved: true);
             ReleaseVoiceHolds(discard: true);
@@ -378,6 +408,8 @@ public sealed partial class AgentSession
     {
         _ = reason;
         InvalidateVoiceSessionGeneration(markSessionInactive: true);
+        // P0 #1: Revoke/interrupt any still-unconfirmed partial turn BEFORE clearing coordinator state.
+        CancelUnconfirmedActiveTurnOnVoiceEnd("voice_disconnected_unconfirmed");
         ResetVoiceAdmissionState(resetSessionClusters: true);
         ClearAllPartialBrakes(markResolved: true);
         ReleaseVoiceHolds(discard: true);
@@ -405,6 +437,8 @@ public sealed partial class AgentSession
         _ = message;
         string? normalizedItemId = string.IsNullOrWhiteSpace(itemId) ? null : itemId.Trim();
         _cloudDecision?.Reset(normalizedItemId);
+        if (normalizedItemId is not null)
+            _voiceCoordinator.RetireUtterance(normalizedItemId);
         bool belongsToActive = false;
         bool activeVoice = false;
         bool muted = false;
@@ -954,18 +988,11 @@ public sealed partial class AgentSession
         if (trimmed.Length == 0)
             return;
 
-        // Post-speechStopped partial revision (e.g. `Alice -> speechStopped -> Bob`) for the active utterance:
-        // update TranscriptFeed and bump revision without premature dispatch so stale pre-stop `.run` is rejected!
+        bool alreadyStopped = false;
         if (normalizedItemId is not null)
         {
-            bool alreadyStopped;
             lock (_speculativeGate)
                 alreadyStopped = _voiceUtteranceLedger.Contains(normalizedItemId, VoiceUtteranceFlags.Stopped);
-            if (alreadyStopped)
-            {
-                _ = _voiceCoordinator.UpdatePostStopPartialRevision(trimmed, normalizedItemId);
-                return;
-            }
         }
 
         bool activeAndUnmuted;
@@ -980,7 +1007,8 @@ public sealed partial class AgentSession
         if (!activeAndUnmuted)
             return;
 
-        // Confirm Gate active: partial may ONLY cancel at 0ms — NEVER approve!
+        // P1 #4: Run 0ms emergency brake / Confirm Gate cancel BEFORE post-speechStopped revision early return!
+        // A late post-speechStopped partial revision such as "别发" MUST still revoke ExecutionPermit synchronously!
         PendingActionReview? visibleReview;
         long currentEpoch;
         lock (_turnControlGate)
@@ -1036,6 +1064,12 @@ public sealed partial class AgentSession
         if (HasActiveTurn)
         {
             CheckPartialBrake(trimmed, utteranceMetrics, uid: normalizedItemId, itemId: normalizedItemId);
+            if (alreadyStopped)
+            {
+                if (!MatchPartialBrake(normalizedItemId, normalizedItemId, consume: false))
+                    _ = _voiceCoordinator.UpdatePostStopPartialRevision(trimmed, normalizedItemId!);
+                return;
+            }
             if (!MatchPartialBrake(normalizedItemId, normalizedItemId, consume: false) &&
                 CreateVoiceRouter().Policy.AllowsBasePeak(utteranceMetrics?.PeakRms) &&
                 IsSemanticVoiceRouterActive)
@@ -1049,6 +1083,14 @@ public sealed partial class AgentSession
                     PreflightTurnEpoch: currentEpoch);
                 _voiceCoordinator.IngestPartial(trimmed, effectiveUid, partialTrigger);
             }
+            return;
+        }
+
+        // Post-speechStopped partial revision when Idle (e.g. `Alice -> speechStopped -> Bob`):
+        // update TranscriptFeed and bump revision without premature dispatch so stale pre-stop `.run` is rejected!
+        if (alreadyStopped && normalizedItemId is not null)
+        {
+            _ = _voiceCoordinator.UpdatePostStopPartialRevision(trimmed, normalizedItemId);
             return;
         }
 
@@ -1534,7 +1576,12 @@ public sealed partial class AgentSession
         ulong capturedGen = 0;
 
         if (normUtt is not null)
+        {
             MarkUtteranceResolved(normUtt);
+            _voiceCoordinator.RetireUtterance(normUtt);
+        }
+        if (normItem is not null && !string.Equals(normItem, normUtt, StringComparison.Ordinal))
+            _voiceCoordinator.RetireUtterance(normItem);
         _ = MatchPartialBrake(normUtt, normItem, consume: true);
 
         if (normUtt is not null && HasVoiceHold(normUtt))
@@ -1899,6 +1946,8 @@ public sealed partial class AgentSession
                 }
 
                 ReleaseVoiceHold(normalizedItemId);
+                if (normalizedItemId is not null)
+                    _voiceCoordinator.RetireUtterance(normalizedItemId);
                 if (ownsForegroundWatchdog && !HasActiveTurn &&
                     Volatile.Read(ref _speechStoppedWatchdogGeneration) == postDetachWatchdogGen)
                 {

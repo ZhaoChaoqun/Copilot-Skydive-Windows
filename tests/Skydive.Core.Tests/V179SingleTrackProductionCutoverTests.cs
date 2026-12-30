@@ -13,6 +13,7 @@ internal static class V179SingleTrackProductionCutoverTests
         await TestPartialRedirectLocalCancelAndRetainedLedgerAsync(check).ConfigureAwait(false);
         await TestPostStopRevisionEmptyFinalOwnershipAndDoubleEscapeAsync(check).ConfigureAwait(false);
         await TestPostAwaitBystanderDowngradeAnonymousStopAndCompletedAnchorAsync(check).ConfigureAwait(false);
+        await TestRound1P0AndP1HardeningRegressionsAsync(check).ConfigureAwait(false);
     }
 
     private static async Task TestLivePartialTier2IsolationAndIrreversibleActionGateAsync(Action<bool, string> check)
@@ -72,19 +73,32 @@ internal static class V179SingleTrackProductionCutoverTests
                                                ev.TurnId == partialRep.TurnId &&
                                                textRep.Completed;
 
-        // Browser address-bar exemption vs browser webmail rejection:
+        // Browser address-bar exemption vs browser webmail / deceptive window-title rejection (P0 #4):
         var enterCmd = new WireCommand(0, "press return", "press", new PressKeysAction("return", 1));
+        var holdEnterCmd = new WireCommand(0, "hold return", "hold", new HoldAction("return"));
+        var altSendCmd = new WireCommand(0, "hotkey alt+s", "hotkey", new HotkeyAction("alt+s"));
         var edgeFrame = new CapturedFrame(1, DateTimeOffset.UtcNow, [0xFF, 0xD8, 0xFF, 0xD9], 1000, 1000, new PixelRect(0, 0, 1000, 1000), 1, 1, "msedge", "New Tab - Microsoft Edge", true);
-        bool urlBarAllowed = !session.IsBlockedForUnconfirmedPartialTurn(enterCmd, edgeFrame, "Edit \"Address and search bar\"", out _);
-        bool webmailBlocked = session.IsBlockedForUnconfirmedPartialTurn(enterCmd, edgeFrame, "Document \"Compose email body\"", out _);
+        bool urlBarAllowed = !session.IsBlockedForUnconfirmedPartialTurn(
+            enterCmd, edgeFrame, "App: msedge | Window: New Tab - Microsoft Edge\nFocused: Edit \"Address and search bar\" @(120,42,800x32)", out _);
+        bool webmailBlocked = session.IsBlockedForUnconfirmedPartialTurn(
+            enterCmd, edgeFrame, "App: msedge | Window: Outlook\nFocused: Document \"Compose email body\"", out _);
+        bool deceptiveTitleBlocked = session.IsBlockedForUnconfirmedPartialTurn(
+            enterCmd, edgeFrame, "App: msedge | Window: Address book - Webmail\nFocused: Edit \"Message compose box\"\nControls: Edit \"Address\"", out _);
+        bool holdReturnBlocked = session.IsBlockedForUnconfirmedPartialTurn(
+            holdEnterCmd, edgeFrame, "App: Teams | Window: Chat\nFocused: Edit \"Message compose box\"", out _);
+        bool altSendBlocked = session.IsBlockedForUnconfirmedPartialTurn(
+            altSendCmd, edgeFrame, "App: Outlook | Window: Compose\nFocused: Edit \"Body\"", out _);
 
         check(hasTier2PartialHeader &&
               tier1ByteIdentical &&
               allIrreversibleBlocked &&
               voiceEventFiredOnceOnlyForVoice &&
               urlBarAllowed &&
-              webmailBlocked,
-            $"v1.79 #184/#185/#190: LivePartialTier2Header isolated to Tier-2 ({hasTier2PartialHeader}/{tier1ByteIdentical}), irreversible actions blocked ({allIrreversibleBlocked}), Edge URL bar exempt ({urlBarAllowed}), webmail blocked ({webmailBlocked}), VoiceTurnCompleted once ({voiceCompletedEvents.Count})");
+              webmailBlocked &&
+              deceptiveTitleBlocked &&
+              holdReturnBlocked &&
+              altSendBlocked,
+            $"v1.79 #184/#185/#190: Tier2={hasTier2PartialHeader}/{tier1ByteIdentical}, blocked={allIrreversibleBlocked}, urlBar={urlBarAllowed}, webmail={webmailBlocked}, deceptiveTitle={deceptiveTitleBlocked}, holdReturn={holdReturnBlocked}, altS={altSendBlocked}");
     }
 
     private static async Task TestInFlightRunNonPreemptiveAndPicturelessFailClosedAsync(Action<bool, string> check)
@@ -406,6 +420,208 @@ internal static class V179SingleTrackProductionCutoverTests
             $"v1.79 P0/P1: post-await bystander downgraded ({bystanderBlocked}), anonymous Stop preserves younger ({anonYoungerPreserved}), completed anchor suppresses identical ({identicalSuppressed}) and runs case revision ({caseRevisionExecuted})");
     }
 
+    private static async Task TestRound1P0AndP1HardeningRegressionsAsync(Action<bool, string> check)
+    {
+        // 1. P0 #1: Muting during an unconfirmed partial turn revokes/interrupts it (never fails open!);
+        //    muting during a confirmed turn leaves the confirmed turn running!
+        var muteEnter = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var muteRelease = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var muteCancelled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var muteTools = new ConcurrentQueue<string>();
+        var muteModel = new ScriptedModel(async (_, ct) =>
+        {
+            muteEnter.TrySetResult();
+            try { await muteRelease.Task.WaitAsync(ct).ConfigureAwait(false); }
+            catch (OperationCanceledException) { muteCancelled.TrySetResult(); throw; }
+            return "press return\ndone\n";
+        });
+        using var muteSession = CreateSession(muteModel, new ConfigurableDesktop(muteTools));
+        muteSession.VoiceRouterOverrideForTesting = (inp, _, _) => Task.FromResult(
+            new VoiceRouterVerdict(
+                inp.State == VoiceRouterState.Idle ? SemanticVoiceRouteDecision.Run : SemanticVoiceRouteDecision.Wait,
+                new Dictionary<SemanticVoiceRouteDecision, double>(),
+                0.0));
+        muteSession.OnVoiceSessionStarted();
+        muteSession.OnVoiceSpeechStarted("u-mute-unconf");
+        muteSession.OnVoicePartialTranscript("发消息给张三", "u-mute-unconf", Near, identityVerified: true);
+        await muteEnter.Task.WaitAsync(TimeSpan.FromSeconds(3)).ConfigureAwait(false);
+        muteSession.OnVoiceMutedChanged(true);
+        await muteCancelled.Task.WaitAsync(TimeSpan.FromSeconds(3)).ConfigureAwait(false);
+        muteRelease.TrySetResult();
+        bool muteCancelledUnconfirmed = !muteSession.HasActiveTurn && muteTools.IsEmpty;
+
+        // 2. P0 #3: Revised Final ("发100" -> "发1000") while old partial step is streaming keeps #184 blocking
+        //    the OLD step's `press return`, and allows `press return` ONLY once the revised dirty step runs!
+        var revStep1Enter = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var revStep1Release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var revTurnDone = new TaskCompletionSource<AgentTurnReport>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var revTools = new ConcurrentQueue<string>();
+        int revStepCount = 0;
+        int pressCountWhenStep2Started = -1;
+        var revModel = new ScriptedModel(async (req, ct) =>
+        {
+            int c = Interlocked.Increment(ref revStepCount);
+            if (c == 1)
+            {
+                revStep1Enter.TrySetResult();
+                await revStep1Release.Task.WaitAsync(ct).ConfigureAwait(false);
+                return "move 100,200\nclick\npress return\ndone\n";
+            }
+            if (c == 2)
+            {
+                pressCountWhenStep2Started = revTools.Count(static t => string.Equals(t, "press", StringComparison.Ordinal));
+                return "move 100,200\nclick\npress return\n";
+            }
+            return "say \"Sent 1000\"\ndone\n";
+        });
+        var revTel = new RecordingTelemetry();
+        var revDesktop = new ConfigurableDesktop(revTools)
+        {
+            AppName = "Teams",
+            WindowTitle = "Chat with Alice",
+            FocusedUiSummary = "App: Teams | Window: Chat with Alice\nFocused: Edit \"Message compose box\""
+        };
+        using var revSession = CreateSession(revModel, revDesktop, revTel);
+        revSession.VoiceTurnCompleted += rep => revTurnDone.TrySetResult(rep);
+        revSession.VoiceRouterOverrideForTesting = (_, _, _) => Task.FromResult(
+            new VoiceRouterVerdict(SemanticVoiceRouteDecision.Run, new Dictionary<SemanticVoiceRouteDecision, double>(), 0.0));
+        revSession.OnVoiceSessionStarted();
+        revSession.OnVoiceSpeechStarted("u-rev-100");
+        revSession.OnVoicePartialTranscript("给 Alice 发 100", "u-rev-100", Near, identityVerified: true);
+        await revStep1Enter.Task.WaitAsync(TimeSpan.FromSeconds(3)).ConfigureAwait(false);
+        // Revised confirmed Final arrives BEFORE step 1 finishes streaming!
+        _ = await revSession.HandleVoiceFinalTranscriptAsync("给 Alice 发 1000", Near, "u-rev-100").ConfigureAwait(false);
+        revStep1Release.TrySetResult();
+        AgentTurnReport revRep = await revTurnDone.Task.WaitAsync(TimeSpan.FromSeconds(3)).ConfigureAwait(false);
+        // Old step's `press return` MUST be blocked by #184 (pressCountWhenStep2Started == 0),
+        // and ONLY step 2 (confirmed revised goal!) executes `press` once!
+        int pressExecCount = revTools.Count(static t => string.Equals(t, "press", StringComparison.Ordinal));
+        bool revisedOldStepBlockedAndNewAllowed =
+            revRep.Completed &&
+            Volatile.Read(ref revStepCount) == 3 &&
+            pressCountWhenStep2Started == 0 &&
+            pressExecCount == 1 &&
+            revDesktop.CaptureAfterInputCalls >= 1 &&
+            string.Equals(revRep.EffectiveUserInput, "给 Alice 发 1000", StringComparison.Ordinal);
+        string revDiag = $"comp={revRep.Completed},steps={revStepCount},s1Press={pressCountWhenStep2Started},totalPress={pressExecCount},caps={revDesktop.CaptureAfterInputCalls},eff='{revRep.EffectiveUserInput}'";
+
+        // 3. P0 #2 + P1 #1 + P1 #2 + P1 #6 + P1 #8: Coordinator & Plan invariants:
+        //    - Stale epoch NotifyActiveTurnCompleted does NOT clear Turn B's active plan
+        //    - Empty Final with surviving Wait text does NOT wedge single-flight drain
+        //    - Frozen PreflightTurnEpoch mismatch does NOT pollute Turn B's plan
+        //    - AcceptingFollowUp == false defers follow-up B cleanly until NotifyActiveTurnCompleted
+        //    - AcknowledgeDirtyDispatched rejects stale revision without corrupting LastDispatchedGoal
+        var plan = new SingleTrackPlan();
+        plan.Begin("goal 1", turnEpoch: 2, speechConfirmed: false, ["u1"]);
+        plan.Complete(executedExternalOrVisual: true, hadHardRefusal: false, now: 10.0, expectedTurnEpoch: 1); // Stale epoch 1!
+        bool staleEpochIgnored = plan.IsActive && !plan.SpeechConfirmed && plan.TurnEpoch == 2;
+        plan.ApplyInFlightRun("goal 2", speechConfirmed: true, ["u1"]);
+        bool staleAckRejected = !plan.AcknowledgeDirtyDispatched(expectedPlanRevision: plan.Revision - 1, dispatchedGoal: "stale") &&
+                                plan.IsDirty &&
+                                string.Equals(plan.LastDispatchedGoal, "goal 1", StringComparison.Ordinal);
+
+        var coordHost = new SimpleFakeHost { State = VoiceRouterState.Running, TurnEpoch = 5, AcceptingFollowUp = false };
+        var deferredRuns = new ConcurrentQueue<string>();
+        coordHost.OnRunGoal = g => deferredRuns.Enqueue(g);
+        using var coord = new SingleTrackVoiceCoordinator(
+            coordHost,
+            (_, _, _) => Task.FromResult(new VoiceRouterVerdict(SemanticVoiceRouteDecision.Run, new Dictionary<SemanticVoiceRouteDecision, double>(), 0.0)));
+        coord.BindActiveTurnPlan("turn A", 5, speechConfirmed: true, ["u-a"]);
+        // Stale Final with frozen PreflightTurnEpoch=4 MUST NOT pollute Turn 5's plan!
+        _ = await coord.IngestFinalAndAwaitRouteAsync(
+            "stale from turn 4", "u-stale4", new VoiceRouteTriggerContext("u-stale4", IsAuthoritativeFinal: true, PreflightTurnEpoch: 4)).ConfigureAwait(false);
+        bool staleEpochNotPolluting = string.Equals(coord.ActivePlanGoal, "turn A", StringComparison.Ordinal);
+        // Follow-up B while AcceptingFollowUp == false stays buffered, then drains cleanly on NotifyActiveTurnCompleted!
+        coord.IngestFinal("follow up B", "u-b");
+        await coord.WhenIdle.WaitAsync(TimeSpan.FromSeconds(3)).ConfigureAwait(false);
+        bool bufferedWhileClosing = deferredRuns.IsEmpty && coord.PendingFeedText.Contains("follow up B", StringComparison.Ordinal);
+        coordHost.State = VoiceRouterState.Idle;
+        coordHost.AcceptingFollowUp = true;
+        coord.NotifyActiveTurnCompleted(executedExternalOrVisual: true, hadHardRefusal: false, completedTurnEpoch: 5);
+        await coord.WhenIdle.WaitAsync(TimeSpan.FromSeconds(3)).ConfigureAwait(false);
+        bool drainedCleanlyAfterComplete = deferredRuns.Contains("follow up B", StringComparer.Ordinal);
+
+        // Empty Final cancelling unconfirmed turn MUST NOT wedge subsequent drain!
+        coordHost.State = VoiceRouterState.Running;
+        coordHost.TurnEpoch = 6;
+        coord.BindActiveTurnPlan("unconf 6", 6, speechConfirmed: false, ["u-unconf6"]);
+        _ = await coord.IngestFinalAndAwaitRouteAsync(
+            "", "u-unconf6", new VoiceRouteTriggerContext("u-unconf6", IsAuthoritativeFinal: true, PreflightTurnEpoch: 6)).ConfigureAwait(false);
+        coordHost.State = VoiceRouterState.Idle;
+        _ = await coord.IngestFinalAndAwaitRouteAsync(
+            "after empty final", "u-after-empty", new VoiceRouteTriggerContext("u-after-empty", IsAuthoritativeFinal: true, PreflightTurnEpoch: 6)).ConfigureAwait(false);
+        bool emptyFinalNotWedged = deferredRuns.Contains("after empty final", StringComparer.Ordinal);
+
+        // 4. P0 #5: PTT unconfirmed partial starts turn (epoch E -> E+1), migrates held onset, accepts own Final!
+        var pttEnter = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var pttRelease = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var pttDone = new TaskCompletionSource<AgentTurnReport>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var pttModel = new ScriptedModel(async (_, ct) =>
+        {
+            pttEnter.TrySetResult();
+            await pttRelease.Task.WaitAsync(ct).ConfigureAwait(false);
+            return "say \"PTT OK\"\ndone\n";
+        });
+        using var pttSession = new AgentSession(
+            pttModel, SkydiveWireProtocol.Default, new ConfigurableDesktop(new ConcurrentQueue<string>()),
+            new StubOverlay(), NullTelemetrySink.Instance, new StubArchive(), new StubMemory(),
+            new AgentSessionOptions { EnableInterCommandPacing = false, VoiceHoldEnabled = false, PushToTalkEnabled = true });
+        pttSession.VoiceTurnCompleted += rep => pttDone.TrySetResult(rep);
+        pttSession.VoiceRouterOverrideForTesting = (_, _, _) => Task.FromResult(
+            new VoiceRouterVerdict(SemanticVoiceRouteDecision.Run, new Dictionary<SemanticVoiceRouteDecision, double>(), 0.0));
+        pttSession.OnVoiceSessionStarted();
+        pttSession.OnVoiceSpeechStarted("u-ptt1", pushToTalkHeld: true);
+        pttSession.OnVoicePartialTranscript("打开备忘录", "u-ptt1", Near, identityVerified: true);
+        await pttEnter.Task.WaitAsync(TimeSpan.FromSeconds(3)).ConfigureAwait(false);
+        _ = await pttSession.HandleVoiceFinalTranscriptAsync("打开备忘录", Near, "u-ptt1").ConfigureAwait(false);
+        bool pttConfirmedOwnFinal = pttSession.VoiceCoordinatorForTesting.IsPlanSpeechConfirmed;
+        pttRelease.TrySetResult();
+        _ = await pttDone.Task.WaitAsync(TimeSpan.FromSeconds(3)).ConfigureAwait(false);
+
+        // 5. P1 #3 + P1 #4: TranscriptionError retires pending partial from Feed; post-speechStopped partial "别发" still brakes!
+        using var errSession = CreateSession(new ScriptedModel(_ => Task.FromResult("say \"OK\"\ndone\n")), new ConfigurableDesktop(new ConcurrentQueue<string>()));
+        errSession.VoiceRouterOverrideForTesting = (_, _, _) => Task.FromResult(
+            new VoiceRouterVerdict(SemanticVoiceRouteDecision.Wait, new Dictionary<SemanticVoiceRouteDecision, double>(), 0.0));
+        errSession.OnVoiceSessionStarted();
+        errSession.OnVoiceSpeechStarted("u-err1");
+        errSession.OnVoicePartialTranscript("打开微信", "u-err1", Near, identityVerified: true);
+        await errSession.VoiceCoordinatorForTesting.WhenIdle.WaitAsync(TimeSpan.FromSeconds(3)).ConfigureAwait(false);
+        errSession.OnVoiceTranscriptionError("asr failed", "u-err1");
+        bool errorRetiredFeed = string.IsNullOrEmpty(errSession.VoiceCoordinatorForTesting.PendingFeedText);
+
+        var psEnter = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var psRelease = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var psModel = new ScriptedModel(async (_, ct) =>
+        {
+            psEnter.TrySetResult();
+            await psRelease.Task.WaitAsync(ct).ConfigureAwait(false);
+            return "say \"Done\"\ndone\n";
+        });
+        using var psSession = CreateSession(psModel, new ConfigurableDesktop(new ConcurrentQueue<string>()));
+        psSession.OnVoiceSessionStarted();
+        Task<AgentTurnReport> psTurn = psSession.SubmitTurnAsync("发消息", fromVoice: false);
+        await psEnter.Task.WaitAsync(TimeSpan.FromSeconds(3)).ConfigureAwait(false);
+        psSession.OnVoiceSpeechStarted("u-ps-brake");
+        psSession.OnVoiceSpeechStopped(Near, "u-ps-brake", "别");
+        psSession.OnVoicePartialTranscript("别发", "u-ps-brake", Near, identityVerified: true);
+        psRelease.TrySetResult();
+        AgentTurnReport psRep = await psTurn.WaitAsync(TimeSpan.FromSeconds(3)).ConfigureAwait(false);
+        bool postStopPartialBraked = psRep.Interrupted;
+
+        check(muteCancelledUnconfirmed &&
+              revisedOldStepBlockedAndNewAllowed &&
+              staleEpochIgnored &&
+              staleAckRejected &&
+              staleEpochNotPolluting &&
+              bufferedWhileClosing &&
+              drainedCleanlyAfterComplete &&
+              emptyFinalNotWedged &&
+              pttConfirmedOwnFinal &&
+              errorRetiredFeed &&
+              postStopPartialBraked,
+            $"v1.79 R1 hardening: muteUnconf={muteCancelledUnconfirmed}, revBlockOld={revisedOldStepBlockedAndNewAllowed}({revDiag}), staleEpoch={staleEpochIgnored}, staleAck={staleAckRejected}, frozenEpoch={staleEpochNotPolluting}, closingDefer={bufferedWhileClosing}/{drainedCleanlyAfterComplete}, emptyNotWedged={emptyFinalNotWedged}, pttMigrated={pttConfirmedOwnFinal}, errRetire={errorRetiredFeed}, postStopBrake={postStopPartialBraked}");
+    }
+
     private static AgentSession CreateSession(IAgentModelClient model, IDesktopEnvironment desktop, ITelemetrySink? telemetry = null) =>
         new(
             model,
@@ -439,6 +655,7 @@ internal static class V179SingleTrackProductionCutoverTests
         public string WindowTitle { get; set; } = "TestWin";
         public string? FocusedUiSummary { get; set; }
         public bool FailNextCapture { get; set; }
+        public int CaptureAfterInputCalls;
         public TaskCompletionSource? OnClickEntered { get; set; }
         public TaskCompletionSource? ReleaseClick { get; set; }
 
@@ -449,6 +666,11 @@ internal static class V179SingleTrackProductionCutoverTests
         public uint GetLastInputTick() => 1;
         public Task<bool> RestoreExternalFocusAsync(CancellationToken ct) => Task.FromResult(true);
         public Task<string> InspectFocusedUiAsync(CancellationToken ct) => Task.FromResult(FocusedUiSummary ?? string.Empty);
+        public Task<CapturedFrame> CaptureAfterInputAsync(CancellationToken ct)
+        {
+            Interlocked.Increment(ref CaptureAfterInputCalls);
+            return CaptureScreenAsync(highDetail: false, roiOnFullImage: null, ct);
+        }
         public Task<CapturedFrame> CaptureScreenAsync(bool highDetail, PixelRect? roiOnFullImage, CancellationToken ct)
         {
             if (FailNextCapture)
@@ -514,11 +736,12 @@ internal static class V179SingleTrackProductionCutoverTests
     {
         public VoiceRouterState State { get; set; } = VoiceRouterState.Idle;
         public long TurnEpoch { get; set; } = 1;
+        public bool AcceptingFollowUp { get; set; } = true;
         public bool SpeakerAdmissionActive { get; set; }
         public Dictionary<string, LiveSpeakerHint> Speakers { get; } = new(StringComparer.Ordinal);
         public Action? OnRun { get; set; }
         public Action<string>? OnRunGoal { get; set; }
-        public SingleTrackHostState CaptureState() => new(State, TurnEpoch, null, null, false, SpeakerAdmissionActive, "Desktop");
+        public SingleTrackHostState CaptureState() => new(State, TurnEpoch, null, null, false, SpeakerAdmissionActive, "Desktop", AcceptingFollowUp: AcceptingFollowUp);
         public LiveSpeakerHint GetLiveSpeakerHint(string? uid) => uid is not null && Speakers.TryGetValue(uid, out var h) ? h : LiveSpeakerHint.Unknown;
         public Task OnRunFromIdleAsync(string goal, IReadOnlyList<string> utteranceIds, bool speechConfirmed, long preAwaitEpoch, CancellationToken ct)
         {

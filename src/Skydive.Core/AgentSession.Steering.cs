@@ -1479,17 +1479,18 @@ public sealed partial class AgentSession
                 return;
 
             string? delivered;
+            string? deliveredUid = null;
             // PR #120 Round-2: Require positive generation match whenever yieldingResponseGeneration
             // or SteeringInbox.InFlightGeneration is versioned (never let untagged null ack versioned steering!).
             if (responseGeneration is { } gen)
             {
                 if (turn.YieldingResponseGeneration == gen)
                     turn.YieldingResponseGeneration = null;
-                delivered = turn.SteeringInbox.Acknowledge(forGeneration: gen);
+                delivered = turn.SteeringInbox.Acknowledge(forGeneration: gen, out deliveredUid);
             }
             else if (turn.YieldingResponseGeneration is null && turn.SteeringInbox.InFlightGeneration is null)
             {
-                delivered = turn.SteeringInbox.Acknowledge(forGeneration: null);
+                delivered = turn.SteeringInbox.Acknowledge(forGeneration: null, out deliveredUid);
             }
             else
             {
@@ -1498,6 +1499,11 @@ public sealed partial class AgentSession
 
             if (!string.IsNullOrEmpty(delivered))
             {
+                // P1 #9: Keep turn EffectiveUserInput / EffectiveUtteranceId synchronized with committed steering
+                // so DesktopAgentHost VoiceTurnCompleted pairs the actual steered question with its reply!
+                turn.EffectiveUserInput = delivered;
+                if (!string.IsNullOrEmpty(deliveredUid))
+                    turn.EffectiveUtteranceId = deliveredUid;
                 lock (_memoryGate)
                     _activeTurnUserPrompt = delivered;
             }
@@ -1680,7 +1686,12 @@ public sealed partial class AgentSession
 
         _ = MatchPartialBrake(incomingUid, itemId: null, consume: true);
         if (resolvedUid is not null)
+        {
             MarkUtteranceResolved(resolvedUid);
+            _voiceCoordinator.RetireUtterance(resolvedUid);
+        }
+        if (incomingUid is not null && !string.Equals(incomingUid, resolvedUid, StringComparison.Ordinal))
+            _voiceCoordinator.RetireUtterance(incomingUid);
 
         if (reason.AllowsCommitRelease())
         {

@@ -2627,10 +2627,10 @@ internal static class V129VoiceSteeringAndCommitBarrierTests
             await session.HandleVoiceFinalTranscriptAsync("open calculator", new SpeechUtteranceMetrics(0.030, 0.018, 300, 15), "uFollowCoalesce");
             var rep = await turnTask.WaitAsync(TimeSpan.FromSeconds(3));
 
-            // Captures: 1 initial + 1 single_track_drain fresh = 2 (NO wasted post-action settle capture!)
+            // Captures: 1 initial (CaptureScreenAsync) + 1 single_track_drain fresh (CaptureAfterInputAsync) = 2 (NO wasted post-action settle capture!)
             bool coalescedOk = rep.Completed && modelCalls == 2 && round2SawSteerText &&
                                holdEndOutcome is "coalesced_into_steering" or "coalesced_single_track_update" &&
-                               desktop.Captures == 2;
+                               desktop.Captures + desktop.HandoffCaptures == 2 && desktop.HandoffCaptures == 1;
             check(coalescedOk,
                 $"v1.58 #170: active follow-up speech holds continuation before settle and coalesces into ONE steering round with ONE fresh screenshot (calls={modelCalls}, caps={desktop.Captures}, outcome={holdEndOutcome}, steer={round2SawSteerText})");
         }

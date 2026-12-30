@@ -421,8 +421,12 @@ public sealed class SteeringInbox
     /// Acknowledges <see cref="InFlight"/> steering strictly when <paramref name="forGeneration"/>
     /// matches <see cref="InFlightGeneration"/> (rejecting untagged <c>null</c> acks when versioned).
     /// </summary>
-    public string? Acknowledge(ulong? forGeneration = null)
+    public string? Acknowledge(ulong? forGeneration = null) =>
+        Acknowledge(forGeneration, out _);
+
+    public string? Acknowledge(ulong? forGeneration, out string? lastUtteranceId)
     {
+        lastUtteranceId = null;
         if (_inFlight.Count == 0)
             return null;
         if (InFlightGeneration is { } expected)
@@ -432,6 +436,14 @@ public sealed class SteeringInbox
         }
 
         string joined = string.Join("\n", _inFlight.Select(static i => i.Text));
+        for (int i = _inFlight.Count - 1; i >= 0; i--)
+        {
+            if (!string.IsNullOrEmpty(_inFlight[i].Id))
+            {
+                lastUtteranceId = _inFlight[i].Id;
+                break;
+            }
+        }
         _inFlight.Clear();
         InFlightGeneration = null;
         return joined;

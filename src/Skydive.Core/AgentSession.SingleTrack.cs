@@ -64,6 +64,7 @@ public sealed partial class AgentSession : ISingleTrackVoiceHost
         long epoch;
         Guid? activeReviewId = null;
         string? reviewOnsetUid = null;
+        bool acceptingFollowUp = true;
         lock (_turnControlGate)
         {
             epoch = TurnEpoch;
@@ -72,10 +73,12 @@ public sealed partial class AgentSession : ISingleTrackVoiceHost
                 routerState = VoiceRouterState.ConfirmPending;
                 activeReviewId = visibleReview.Prompt.Id;
                 reviewOnsetUid = visibleReview.VoiceUid;
+                acceptingFollowUp = _activeTurn.AcceptingSteering;
             }
             else if (_activeTurn is not null)
             {
                 routerState = VoiceRouterState.Running;
+                acceptingFollowUp = _activeTurn.AcceptingSteering;
             }
             else
             {
@@ -93,7 +96,8 @@ public sealed partial class AgentSession : ISingleTrackVoiceHost
             FrontmostApp: _desktop.ActiveAppName ?? string.Empty,
             SemanticRouterActive: IsSemanticVoiceRouterActive,
             ActiveForegroundUtteranceId: foregroundUid,
-            IsTextComposing: false);
+            IsTextComposing: false,
+            AcceptingFollowUp: acceptingFollowUp);
     }
 
     private LiveSpeakerHint ResolveLiveSpeakerHintForTelemetry(string? utteranceId)
@@ -138,14 +142,20 @@ public sealed partial class AgentSession : ISingleTrackVoiceHost
         VoiceRouteTriggerContext? trigger,
         CancellationToken ct)
     {
-        if (!IsTriggerStillValid(trigger))
-            return null;
-        if (trigger?.PreflightTurnEpoch is { } frozenIdleEpoch && frozenIdleEpoch != preAwaitEpoch)
-            return null;
-
         string? primaryUid = trigger?.TriggerUid ?? (utteranceIds.Count > 0 ? utteranceIds[^1] : null);
-        if (speechConfirmed && !string.IsNullOrEmpty(primaryUid))
-            ReleaseVoiceHold(primaryUid);
+        bool blockedByRetirement = speechConfirmed
+            ? IsUtteranceCancelled(primaryUid)
+            : IsUtteranceRetiredOrCancelled(primaryUid);
+        if (!IsTriggerStillValid(trigger) ||
+            blockedByRetirement ||
+            (trigger?.PreflightTurnEpoch is { } frozenIdleEpoch && frozenIdleEpoch != preAwaitEpoch))
+        {
+            ReleaseVoiceHoldsForUtterances(utteranceIds, primaryUid);
+            return null;
+        }
+
+        if (speechConfirmed)
+            ReleaseVoiceHoldsForUtterances(utteranceIds, primaryUid);
 
         long expectedSubmitEpoch = trigger?.PreflightTurnEpoch ?? preAwaitEpoch;
         var adoptedSignal = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -193,9 +203,11 @@ public sealed partial class AgentSession : ISingleTrackVoiceHost
         string? primaryUid = trigger?.TriggerUid ?? (utteranceIds.Count > 0 ? utteranceIds[^1] : null);
         Func<bool> effectiveValid = BuildEffectiveEntryGuard(trigger);
         long targetEpoch = trigger?.PreflightTurnEpoch ?? preAwaitEpoch;
-        if (trigger?.PreflightTurnEpoch is { } frozenRedirectEpoch && frozenRedirectEpoch != preAwaitEpoch)
+        if (!IsTriggerStillValid(trigger) ||
+            IsUtteranceCancelled(primaryUid) ||
+            (trigger?.PreflightTurnEpoch is { } frozenRedirectEpoch && frozenRedirectEpoch != preAwaitEpoch))
         {
-            ReleaseVoiceHold(primaryUid);
+            ReleaseVoiceHoldsForUtterances(utteranceIds, primaryUid);
             return null;
         }
 
@@ -214,7 +226,7 @@ public sealed partial class AgentSession : ISingleTrackVoiceHost
         List<string> redirectSegments = ActiveTurnBargeInGuard.NormalizeSegments(replacementGoal);
         if (isFallbackVerdict && unactedAndIdleExec && !ActiveTurnBargeInGuard.StartsWithBrakeClause(replacementGoal, redirectSegments))
         {
-            ReleaseVoiceHold(primaryUid, wakeContinuationHold: false);
+            ReleaseVoiceHoldsForUtterances(utteranceIds, primaryUid, wakeContinuationHold: false);
             var mergeAdopted = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
             Task<AgentTurnReport> mergeTask = SubmitTurnCoreAsync(
                 replacementGoal,
@@ -250,10 +262,12 @@ public sealed partial class AgentSession : ISingleTrackVoiceHost
             ephemeralAmbientProvider: steerAmbientProvider);
         if (!steered && TryRevokePreflightSteeringBrake(primaryUid, callerClaimedAdmission: true) is { } failedSteerRevoked)
             await InterruptInternalAsync("voice_brake", discardSpeechHolds: false, expectedTurnEpoch: failedSteerRevoked).ConfigureAwait(false);
-        ReleaseVoiceHold(primaryUid);
+        ReleaseVoiceHoldsForUtterances(utteranceIds, primaryUid);
         if (steered)
         {
             ClearPendingVoiceAdmissionForUid(primaryUid);
+            // Update active SingleTrackPlan to reflect the accepted replacement goal strictly on targetEpoch.
+            _voiceCoordinator.BindActiveTurnPlan(replacementGoal, targetEpoch, speechConfirmed: true, utteranceIds, segments);
             return null;
         }
         if (!effectiveValid())
@@ -407,6 +421,14 @@ public sealed partial class AgentSession : ISingleTrackVoiceHost
         VoiceRouteTriggerContext? trigger,
         CancellationToken ct)
     {
+        string? primaryUid = trigger?.TriggerUid ?? (utteranceIds.Count > 0 ? utteranceIds[^1] : null);
+        // Far-field RMS guard: never let faint background chatter invalidate a visible Confirm Gate card!
+        if (!CreateVoiceRouter().Policy.AllowsBasePeak(trigger?.UtteranceMetrics?.PeakRms))
+        {
+            ReleaseVoiceHoldsForUtterances(utteranceIds, primaryUid);
+            return null;
+        }
+
         lock (_turnControlGate)
         {
             if (_activeTurn is { } turn &&
@@ -428,6 +450,7 @@ public sealed partial class AgentSession : ISingleTrackVoiceHost
         long turnEpoch,
         string updatedGoal,
         bool speechConfirmed,
+        bool isDirty,
         IReadOnlyList<string> utteranceIds,
         VoiceRouteTriggerContext? trigger)
     {
@@ -436,20 +459,44 @@ public sealed partial class AgentSession : ISingleTrackVoiceHost
         {
             if (_activeTurn is { } cur && cur.Epoch == turnEpoch)
             {
-                cur.EffectiveUserInput = updatedGoal;
-                if (!string.IsNullOrEmpty(uid))
-                    cur.EffectiveUtteranceId = uid;
+                // P0 #3: ONLY flip SpeechConfirmedForDispatchedGoal when the confirmed Final literally matches
+                // the ALREADY-dispatched goal (!isDirty). If the confirmed Final revised the goal (isDirty == true,
+                // e.g. "发100" -> "发1000"), keep SpeechConfirmedForDispatchedGoal == false for the old step so
+                // old SSE irreversible actions stay blocked until the revised dirty continuation actually runs!
+                // P1 #6: Do NOT eagerly overwrite EffectiveUserInput while isDirty == true (Wait for actual dirty commit).
+                if (!isDirty)
+                {
+                    if (speechConfirmed)
+                        cur.SpeechConfirmedForDispatchedGoal = true;
+                    cur.EffectiveUserInput = updatedGoal;
+                    if (!string.IsNullOrEmpty(uid))
+                        cur.EffectiveUtteranceId = uid;
+                }
             }
         }
         if (speechConfirmed)
         {
-            ReleaseVoiceHold(uid);
+            ReleaseVoiceHoldsForUtterances(utteranceIds, uid);
             UpdateSnapshotIf(
-                () => TurnEpoch == turnEpoch && HasActiveTurn,
+                () => TurnEpoch == turnEpoch,
                 s => s with { LiveTranscript = updatedGoal });
         }
         WakeContinuationSpeechHoldWaiter();
     }
+
+    Task ISingleTrackVoiceHost.OnConfirmedWaitHoldReleaseAsync(
+        IReadOnlyList<string> utteranceIds,
+        VoiceRouteTriggerContext? trigger,
+        CancellationToken ct)
+    {
+        ReleaseVoiceHoldsForUtterances(utteranceIds, trigger?.TriggerUid);
+        return Task.CompletedTask;
+    }
+
+    void ISingleTrackVoiceHost.OnStaleTriggerDiscarded(
+        IReadOnlyList<string> utteranceIds,
+        VoiceRouteTriggerContext? trigger) =>
+        ReleaseVoiceHoldsForUtterances(utteranceIds, trigger?.TriggerUid);
 
     Task ISingleTrackVoiceHost.OnCompletedFinalSuppressedAsync(
         string goal,
@@ -457,8 +504,7 @@ public sealed partial class AgentSession : ISingleTrackVoiceHost
         VoiceRouteTriggerContext? trigger,
         CancellationToken ct)
     {
-        string? uid = trigger?.TriggerUid ?? (utteranceIds.Count > 0 ? utteranceIds[^1] : null);
-        ReleaseVoiceHold(uid);
+        ReleaseVoiceHoldsForUtterances(utteranceIds, trigger?.TriggerUid);
         RestoreIdleListeningHudIfInactive();
         return Task.CompletedTask;
     }
@@ -470,8 +516,7 @@ public sealed partial class AgentSession : ISingleTrackVoiceHost
         VoiceRouteTriggerContext? trigger,
         CancellationToken ct)
     {
-        string? uid = trigger?.TriggerUid;
-        ReleaseVoiceHold(uid);
+        ReleaseVoiceHoldsForUtterances(null, trigger?.TriggerUid);
         if (speechConfirmed)
             RestoreIdleListeningHudIfInactive();
         return Task.CompletedTask;
@@ -482,6 +527,66 @@ public sealed partial class AgentSession : ISingleTrackVoiceHost
         long? revoked = RevokePermitAndDetachBrakingHold(null, expectedTurnEpoch: preAwaitEpoch);
         if (revoked is { } validEpoch)
             await InterruptInternalAsync("empty_final_cancel_unconfirmed", discardSpeechHolds: false, expectedTurnEpoch: validEpoch).ConfigureAwait(false);
+    }
+
+    private void ReleaseVoiceHoldsForUtterances(
+        IReadOnlyList<string>? utteranceIds,
+        string? primaryUid = null,
+        bool wakeContinuationHold = true)
+    {
+        bool releasedPrimary = false;
+        if (utteranceIds is not null)
+        {
+            for (int i = 0; i < utteranceIds.Count; i++)
+            {
+                string uid = utteranceIds[i];
+                if (string.IsNullOrEmpty(uid))
+                    continue;
+                if (string.Equals(uid, primaryUid, StringComparison.Ordinal))
+                    releasedPrimary = true;
+                ReleaseVoiceHold(uid, wakeContinuationHold: wakeContinuationHold);
+            }
+        }
+        if (!releasedPrimary && !string.IsNullOrEmpty(primaryUid))
+            ReleaseVoiceHold(primaryUid, wakeContinuationHold: wakeContinuationHold);
+    }
+
+    private bool IsUtteranceCancelled(string? uid)
+    {
+        if (string.IsNullOrEmpty(uid))
+            return false;
+        lock (_voiceStateGate)
+            return _cancelledUtteranceIds.Contains(uid);
+    }
+
+    private bool IsUtteranceRetiredOrCancelled(string? uid)
+    {
+        if (string.IsNullOrEmpty(uid))
+            return false;
+        if (IsUtteranceResolved(uid))
+            return true;
+        lock (_voiceStateGate)
+        {
+            return _cancelledUtteranceIds.Contains(uid) || _stoppedOrSupersededUtteranceIds.Contains(uid);
+        }
+    }
+
+    private void CancelUnconfirmedActiveTurnOnVoiceEnd(string reason)
+    {
+        long? unconfirmedEpoch = null;
+        List<TaskCompletionSource<bool>>? waiters = null;
+        lock (_turnControlGate)
+        {
+            if (_activeTurn is { SpeechConfirmedForDispatchedGoal: false } turn)
+            {
+                unconfirmedEpoch = turn.Epoch;
+                turn.AcceptingSteering = false;
+                waiters = turn.Permit.RevokeDetachingWaiters();
+            }
+        }
+        ExecutionPermit.ResumeWaiters(waiters);
+        if (unconfirmedEpoch is { } ep)
+            _ = InterruptInternalAsync(reason, discardSpeechHolds: false, expectedTurnEpoch: ep);
     }
 
     private void RestoreIdleListeningHudIfInactive()
@@ -541,6 +646,10 @@ public sealed partial class AgentSession : ISingleTrackVoiceHost
         out string reason)
     {
         reason = string.Empty;
+        IReadOnlyCollection<string> held = _desktop.HeldInputs;
+        bool altHeld = HasHeldModifier(held, "alt", "lalt", "ralt", "menu");
+        bool ctrlHeld = HasHeldModifier(held, "ctrl", "control", "lctrl", "rctrl", "lcontrol", "rcontrol");
+
         switch (command.Action)
         {
             case TextAction textAction:
@@ -553,32 +662,42 @@ public sealed partial class AgentSession : ISingleTrackVoiceHost
                 return false;
 
             case PressKeysAction press:
-            {
-                string k = (press.Key ?? string.Empty).Trim().ToLowerInvariant();
-                if (k is "return" or "enter" or "numpadenter")
-                {
-                    if (IsVerifiedBrowserAddressBarContext(activeFrame, focusedUiSummary))
-                        return false;
-                    reason = "Enter/Return submission is deferred while live speech is still unconfirmed.";
-                    return true;
-                }
-                if (k is "delete" or "del")
-                {
-                    reason = "Delete key action is deferred while live speech is still unconfirmed.";
-                    return true;
-                }
-                return false;
-            }
+                return IsIrreversibleSingleKey(press.Key, altHeld, ctrlHeld, activeFrame, focusedUiSummary, out reason);
+
+            case HoldAction hold:
+                // P0 #4: HoldAction on Return/Enter/Delete/irreversible chord keys must be gated identically to PressKeysAction!
+                return IsIrreversibleSingleKey(hold.Target, altHeld, ctrlHeld, activeFrame, focusedUiSummary, out reason);
 
             case HotkeyAction hotkey:
             {
-                string chord = (hotkey.Chord ?? string.Empty).Trim().ToLowerInvariant();
-                if (chord.Contains("return", StringComparison.Ordinal) ||
-                    chord.Contains("enter", StringComparison.Ordinal) ||
-                    chord.Contains("delete", StringComparison.Ordinal) ||
-                    chord is "alt+f4" or "ctrl+w" or "ctrl+f4" or "shift+delete" or "ctrl+d")
+                string rawChord = (hotkey.Chord ?? string.Empty).Trim().ToLowerInvariant();
+                if (rawChord.Length == 0)
+                    return false;
+                string[] parts = rawChord.Split('+', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+                bool hasAlt = altHeld;
+                bool hasCtrl = ctrlHeld;
+                bool hasShift = HasHeldModifier(held, "shift", "lshift", "rshift");
+                string? mainKey = null;
+                for (int i = 0; i < parts.Length; i++)
                 {
-                    reason = $"Irreversible shortcut ({chord}) is deferred while live speech is still unconfirmed.";
+                    string tok = NormalizeKeyToken(parts[i]);
+                    if (tok == "alt") hasAlt = true;
+                    else if (tok == "ctrl") hasCtrl = true;
+                    else if (tok == "shift") hasShift = true;
+                    else if (tok is not ("win" or "meta" or "cmd" or "super")) mainKey = tok;
+                }
+
+                if (mainKey is "return" or "delete")
+                {
+                    reason = $"Irreversible shortcut ({rawChord}) is deferred while live speech is still unconfirmed.";
+                    return true;
+                }
+                // Outlook Send (Alt+S), Close window/tab (Alt+F4, Ctrl+W, Ctrl+F4), Delete/Trash (Ctrl+D, Shift+Delete):
+                if ((hasAlt && mainKey is "s" or "f4") ||
+                    (hasCtrl && mainKey is "w" or "f4" or "d") ||
+                    (hasShift && mainKey is "delete"))
+                {
+                    reason = $"Irreversible shortcut ({rawChord}) is deferred while live speech is still unconfirmed.";
                     return true;
                 }
                 return false;
@@ -586,6 +705,94 @@ public sealed partial class AgentSession : ISingleTrackVoiceHost
 
             default:
                 return false;
+        }
+    }
+
+    private bool IsIrreversibleSingleKey(
+        string? rawKey,
+        bool altHeld,
+        bool ctrlHeld,
+        CapturedFrame? activeFrame,
+        string? focusedUiSummary,
+        out string reason)
+    {
+        reason = string.Empty;
+        string k = NormalizeKeyToken(rawKey);
+        if (k == "return")
+        {
+            if (!altHeld && !ctrlHeld && IsVerifiedBrowserAddressBarContext(activeFrame, focusedUiSummary))
+                return false;
+            reason = "Enter/Return submission is deferred while live speech is still unconfirmed.";
+            return true;
+        }
+        if (k == "delete")
+        {
+            reason = "Delete key action is deferred while live speech is still unconfirmed.";
+            return true;
+        }
+        if ((altHeld && k is "s" or "f4") || (ctrlHeld && k is "w" or "f4" or "d"))
+        {
+            reason = $"Irreversible modified key ({k}) is deferred while live speech is still unconfirmed.";
+            return true;
+        }
+        return false;
+    }
+
+    private static string NormalizeKeyToken(string? raw)
+    {
+        string k = (raw ?? string.Empty).Trim().ToLowerInvariant();
+        return k switch
+        {
+            "enter" or "return" or "numpadenter" or "kp_enter" or "kpenter" => "return",
+            "del" or "delete" or "kp_delete" => "delete",
+            "alt" or "lalt" or "ralt" or "menu" or "lmenu" or "rmenu" or "option" => "alt",
+            "ctrl" or "control" or "lctrl" or "rctrl" or "lcontrol" or "rcontrol" => "ctrl",
+            "shift" or "lshift" or "rshift" => "shift",
+            _ => k
+        };
+    }
+
+    private static bool HasHeldModifier(IReadOnlyCollection<string> held, params string[] names)
+    {
+        if (held is null || held.Count == 0)
+            return false;
+        foreach (string item in held)
+        {
+            string norm = (item ?? string.Empty).Trim().ToLowerInvariant();
+            for (int i = 0; i < names.Length; i++)
+            {
+                if (string.Equals(norm, names[i], StringComparison.Ordinal))
+                    return true;
+            }
+        }
+        return false;
+    }
+
+    private async Task<string?> CaptureLiveFocusedUiForUnconfirmedGateAsync(
+        WireCommand cmd,
+        string? fallbackFocusedUi,
+        CancellationToken ct)
+    {
+        bool mayExemptBrowserReturn = cmd.Action switch
+        {
+            PressKeysAction p => NormalizeKeyToken(p.Key) == "return",
+            HoldAction h => NormalizeKeyToken(h.Target) == "return",
+            _ => false
+        };
+        if (!mayExemptBrowserReturn)
+            return fallbackFocusedUi;
+        if (!ScreenAccessEnabled)
+            return null;
+        try
+        {
+            // P0 #4: Always inspect LIVE focus right before Return/Enter on an unconfirmed partial turn!
+            return await _desktop.InspectFocusedUiAsync(ct).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) { throw; }
+        catch
+        {
+            // Fail closed when live focus cannot be verified!
+            return null;
         }
     }
 
@@ -601,12 +808,39 @@ public sealed partial class AgentSession : ISingleTrackVoiceHost
         if (!isBrowser || string.IsNullOrWhiteSpace(focusedUiSummary))
             return false;
 
-        // Require verified UIA address/URL bar focus (never exempt generic browser webmail/chat/form inputs!).
-        string lower = focusedUiSummary.ToLowerInvariant();
-        return lower.Contains("address", StringComparison.Ordinal) ||
-               lower.Contains("地址", StringComparison.Ordinal) ||
-               lower.Contains("omnibox", StringComparison.Ordinal) ||
-               lower.Contains("url", StringComparison.Ordinal);
+        // P0 #4: Strictly parse ONLY the live `Focused: <Role> "<Name>"` line (NEVER match Window title like
+        // "Address book" or background Controls list!). Require Edit/ComboBox role + known browser address-bar name.
+        string? focusedLine = null;
+        foreach (string rawLine in focusedUiSummary.Split('\n'))
+        {
+            string line = rawLine.Trim();
+            if (line.StartsWith("Focused:", StringComparison.OrdinalIgnoreCase))
+            {
+                focusedLine = line["Focused:".Length..].Trim();
+                break;
+            }
+        }
+        if (focusedLine is null)
+            return false;
+
+        bool isEditableRole =
+            focusedLine.StartsWith("Edit ", StringComparison.OrdinalIgnoreCase) ||
+            focusedLine.StartsWith("ComboBox ", StringComparison.OrdinalIgnoreCase);
+        if (!isEditableRole)
+            return false;
+
+        int firstQuote = focusedLine.IndexOf('"');
+        int secondQuote = firstQuote >= 0 ? focusedLine.IndexOf('"', firstQuote + 1) : -1;
+        if (firstQuote < 0 || secondQuote <= firstQuote + 1)
+            return false;
+
+        string controlName = focusedLine[(firstQuote + 1)..secondQuote].Trim().ToLowerInvariant();
+        return controlName is "address and search bar" or "address bar" or "omnibox"
+                   or "search or enter address" or "search or enter web address"
+                   or "地址和搜索栏" or "地址栏"
+               || controlName.Contains("address and search bar", StringComparison.Ordinal)
+               || controlName.Contains("search with", StringComparison.Ordinal) && controlName.Contains("enter address", StringComparison.Ordinal)
+               || controlName.Contains("地址和搜索栏", StringComparison.Ordinal);
     }
 
     private void MarkUtterancesResolved(IReadOnlyList<string> utteranceIds)

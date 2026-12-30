@@ -872,7 +872,7 @@ public sealed class SingleTrackPlan
     /// </summary>
     public bool AcknowledgeDirtyDispatched(long expectedPlanRevision, string dispatchedGoal, IReadOnlyList<string>? dispatchedUids = null)
     {
-        if (!IsActive || string.IsNullOrEmpty(dispatchedGoal))
+        if (!IsActive || Revision != expectedPlanRevision || string.IsNullOrEmpty(dispatchedGoal))
             return false;
         LastDispatchedGoal = dispatchedGoal;
         _lastDispatchedUtteranceIds.Clear();
@@ -889,7 +889,7 @@ public sealed class SingleTrackPlan
             _lastDispatchedUtteranceIds.AddRange(UtteranceIds);
         }
         _hasFrozenDispatchedSnapshot = true;
-        return Revision == expectedPlanRevision;
+        return true;
     }
 
     /// <summary>Explicitly retires a pending textless utterance ID (e.g. when its empty Final arrives).</summary>
@@ -907,8 +907,11 @@ public sealed class SingleTrackPlan
         return snap.Goal;
     }
 
-    public void Complete(bool executedExternalOrVisual, bool hadHardRefusal, double now)
+    public void Complete(bool executedExternalOrVisual, bool hadHardRefusal, double now, ulong? expectedTurnEpoch = null)
     {
+        if (expectedTurnEpoch.HasValue && (!IsActive || TurnEpoch != expectedTurnEpoch.Value))
+            return;
+
         string goalSource = LastDispatchedGoal.Length > 0 ? LastDispatchedGoal : ActiveGoal;
         string norm = NormalizeForDedup(goalSource);
         var uidSet = new HashSet<string>(StringComparer.Ordinal);
