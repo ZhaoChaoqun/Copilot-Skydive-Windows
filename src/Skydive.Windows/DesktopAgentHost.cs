@@ -777,8 +777,9 @@ public sealed class DesktopAgentHost : IDisposable
             }
             catch (Exception ex) when (AudioCaptureEngine.IsMicrophoneAccessDenied(ex))
             {
-                if (_voiceForwardingGate.IsCurrent(generation))
-                    _accessCheck.MarkMicrophoneDenied();
+                if (!_voiceForwardingGate.IsCurrent(generation))
+                    return;
+                _accessCheck.MarkMicrophoneDenied();
                 throw new AssistantException(LocalAccessCheck.MicrophoneDeniedMessage);
             }
         }
@@ -1180,6 +1181,7 @@ public sealed class DesktopAgentHost : IDisposable
 
     internal long BeginVoiceStartForTesting() => _voiceForwardingGate.BeginStart();
     internal long CurrentVoiceGenerationForTesting => _voiceForwardingGate.CurrentGeneration;
+    internal Task CurrentStopVoiceTaskForTesting { get { lock (_sync) return _stopVoiceTask; } }
 
     internal void HandleVoiceFault(long generation, Exception ex, AgentSession? session)
     {
@@ -1266,6 +1268,7 @@ public sealed class DesktopAgentHost : IDisposable
         CancellationTokenSource? cts;
         Task previousStop;
         bool wasVoiceActive;
+        var syncTeardownBarrier = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         lock (_sync)
         {
             if (expectedPostDisableGen is { } lockGen && _voiceForwardingGate.CurrentGeneration != lockGen)
@@ -1291,61 +1294,70 @@ public sealed class DesktopAgentHost : IDisposable
                 if (playCue && !_disposed)
                     _voiceCuePlayer.Play(VoiceCueKind.StopListening);
             }
-        }
-        if (audioToDetach is not null)
-            audioToDetach.PcmChunkTap = null;
 
-        try { cts?.Cancel(); } catch { }
-
-        Task stopOp = Task.Run(async () =>
-        {
-            try { await previousStop.ConfigureAwait(false); } catch { }
-            if (voice != null)
+            // Codex R2 P1: Publish the stop barrier ATOMICALLY inside the SAME lock that detaches the
+            // client and clears _voiceActive, holding _stopVoiceTask open until ALL synchronous stop
+            // teardown (including OnVoiceSessionStopped and SnapshotChanged) completes!
+            _stopVoiceTask = Task.Run(async () =>
             {
-                _telemetry?.RecordEvent("voice_session_stopped", _session?.Snapshot.TurnId ?? 0, new Dictionary<string, object?>
+                await syncTeardownBarrier.Task.ConfigureAwait(false);
+                try { await previousStop.ConfigureAwait(false); } catch { }
+                if (voice != null)
                 {
-                    ["reason"] = stopReason
-                });
-                try { await voice.StopVoiceTranscriptionAsync().ConfigureAwait(false); } catch { }
-                voice.Dispose();
-            }
-            cts?.Dispose();
-        });
-
-        lock (_sync)
-            _stopVoiceTask = stopOp;
-
-        _audioMeterDispatchGate.Reset();
-        _partialTranscriptTracker.Reset(clearSpeechActive: true);
-        AudioLevelChanged?.Invoke(0.0, 0.0);
-        VoiceDormancyChanged?.Invoke(false);
-
-        // PR #129: User-initiated idle voice stop clears all desktop annotations (preserving floating Canvases)
-        // via canonical ClearDesktopAnnotationsByUser(); error disconnects, minimize, dispose, and busy interrupts
-        // pass clearDesktopAnnotations=false so user annotations stay readable and no bogus notice is injected.
-        if (clearDesktopAnnotations && wasVoiceActive && !_disposed && !(_session?.HasActiveWorkForStop ?? false))
-        {
-            try
-            {
-                bool cleared = _session is not null
-                    ? _session.ClearDesktopAnnotationsByUser()
-                    : (_overlay?.ClearDesktopAnnotationsPreservingCanvases().Changed ?? false);
-                if (cleared)
-                    InterruptNarration(NarrationInterruptReason.ClearCommand);
-            }
-            catch { }
+                    _telemetry?.RecordEvent("voice_session_stopped", _session?.Snapshot.TurnId ?? 0, new Dictionary<string, object?>
+                    {
+                        ["reason"] = stopReason
+                    });
+                    try { await voice.StopVoiceTranscriptionAsync().ConfigureAwait(false); } catch { }
+                    voice.Dispose();
+                }
+                cts?.Dispose();
+            });
         }
 
-        // PR #45 + #47: clear un-acted voice fragments and allow substantive wrap-up memory consolidation.
-        try { _session?.OnVoiceSessionStopped(triggerConsolidation: !_disposed && !keepRefreshPending); } catch { }
+        try
+        {
+            if (audioToDetach is not null)
+                audioToDetach.PcmChunkTap = null;
 
-        // PR #138 + Codex R1 P2 #5: Derive post-stop HUD snapshot from ONE single AgentHudSnapshot so
-        // standalone voice stop/revocation flips VoiceActive=false without clobbering an active text turn!
-        SnapshotChanged?.Invoke(ResolveSnapshotAfterVoiceStop(
-            _session?.Snapshot,
-            _session?.HasActiveTurn == true,
-            _desktopControlEnabled,
-            _screenAccessEnabled));
+            try { cts?.Cancel(); } catch { }
+
+            _audioMeterDispatchGate.Reset();
+            _partialTranscriptTracker.Reset(clearSpeechActive: true);
+            AudioLevelChanged?.Invoke(0.0, 0.0);
+            VoiceDormancyChanged?.Invoke(false);
+
+            // PR #129: User-initiated idle voice stop clears all desktop annotations (preserving floating Canvases)
+            // via canonical ClearDesktopAnnotationsByUser(); error disconnects, minimize, dispose, and busy interrupts
+            // pass clearDesktopAnnotations=false so user annotations stay readable and no bogus notice is injected.
+            if (clearDesktopAnnotations && wasVoiceActive && !_disposed && !(_session?.HasActiveWorkForStop ?? false))
+            {
+                try
+                {
+                    bool cleared = _session is not null
+                        ? _session.ClearDesktopAnnotationsByUser()
+                        : (_overlay?.ClearDesktopAnnotationsPreservingCanvases().Changed ?? false);
+                    if (cleared)
+                        InterruptNarration(NarrationInterruptReason.ClearCommand);
+                }
+                catch { }
+            }
+
+            // PR #45 + #47: clear un-acted voice fragments and allow substantive wrap-up memory consolidation.
+            try { _session?.OnVoiceSessionStopped(triggerConsolidation: !_disposed && !keepRefreshPending); } catch { }
+
+            // PR #138 + Codex R1 P2 #5: Derive post-stop HUD snapshot from ONE single AgentHudSnapshot so
+            // standalone voice stop/revocation flips VoiceActive=false without clobbering an active text turn!
+            SnapshotChanged?.Invoke(ResolveSnapshotAfterVoiceStop(
+                _session?.Snapshot,
+                _session?.HasActiveTurn == true,
+                _desktopControlEnabled,
+                _screenAccessEnabled));
+        }
+        finally
+        {
+            syncTeardownBarrier.TrySetResult();
+        }
         return disabledGen;
     }
 

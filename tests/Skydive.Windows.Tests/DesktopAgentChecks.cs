@@ -5261,9 +5261,20 @@ internal static class DesktopAgentChecks
         host.HandleVoiceFault(gen2, AudioCaptureEngine.DeviceError(unchecked((int)0x80070005)), session: null);
         bool staleIgnored = host.CurrentVoiceGenerationForTesting == reentrantNewGen && errors.Count == 2;
 
+        // Verify stop barrier stays incomplete during SnapshotChanged (published atomically under _sync before teardown finishes)!
+        bool stopBarrierHeldDuringSnapshot = false;
+        host.SnapshotChanged += _ =>
+        {
+            if (!host.CurrentStopVoiceTaskForTesting.IsCompleted)
+                stopBarrierHeldDuringSnapshot = true;
+        };
+        long gen3 = host.BeginVoiceStartForTesting();
+        host.HandleVoiceFault(gen3, AudioCaptureEngine.DeviceError(unchecked((int)0x80070005)), session: null);
+        await host.CurrentStopVoiceTaskForTesting.WaitAsync(TimeSpan.FromSeconds(2));
+
         Check(hrDeniedOk && micDeniedSet && micHonestPendingVerify && micClearedOk && statusOk &&
-              nonDeviceNotMarked && reentrantPreserved && staleIgnored,
-            $"v1.73 #138: WASAPI 0x80070005 device classification, MicrophoneDenied isolation, reentrant/stale HandleVoiceFault, and single-snapshot HUD preservation verified (hr={hrDeniedOk}, nonDev={nonDeviceNotMarked}, reent={reentrantPreserved}, stale={staleIgnored}, status={statusOk})");
+              nonDeviceNotMarked && reentrantPreserved && staleIgnored && stopBarrierHeldDuringSnapshot,
+            $"v1.73 #138: WASAPI 0x80070005 device classification, MicrophoneDenied isolation, reentrant/stale HandleVoiceFault, atomic stop barrier, and single-snapshot HUD preservation verified (hr={hrDeniedOk}, nonDev={nonDeviceNotMarked}, reent={reentrantPreserved}, stale={staleIgnored}, barrier={stopBarrierHeldDuringSnapshot}, status={statusOk})");
     }
 
     private static void Check(bool condition, string name)
