@@ -559,8 +559,9 @@ public static class PartialASRShadowEvaluator
     internal static bool IsCorrectionTail(string tail)
     {
         // A quoted example or a search object mentioning "don't open" is not a directive.
-        // Pad with a leading space so conjunctions right at start of tail ("and cancel that") split cleanly!
-        string instructions = " " + QuotedSpeech.Replace(tail, " ");
+        // Pad with a leading space and lowercase ONLY the correction-check copy so uppercase English conjunctions
+        // ("AND cancel that", "BUT forget it") split cleanly without relaxing prefix body casing (Codex R2 P2 #2)!
+        string instructions = (" " + QuotedSpeech.Replace(tail, " ")).ToLowerInvariant();
         foreach (string clause in instructions.Split(CorrectionClauses, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
         {
             var segments = ActiveTurnBargeInGuard.NormalizeSegments(clause);

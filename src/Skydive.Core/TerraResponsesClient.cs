@@ -1146,7 +1146,8 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
     public static (int Width, int Height, double DisplayPointsPerPixel)? PredictPictureGeometry(
         double displayWidth,
         double displayHeight,
-        int captureMaxWidth)
+        int captureMaxWidth,
+        double dpiScale = 1.0)
     {
         if (!double.IsFinite(displayWidth) || !double.IsFinite(displayHeight) ||
             displayWidth < 320.0 || displayHeight < 180.0)
@@ -1158,7 +1159,8 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
         double scale = Math.Min(1.0, clampedMaxW / Math.Max(displayWidth, displayHeight));
         int w = Math.Max(1, (int)Math.Round(displayWidth * scale));
         int h = Math.Max(1, (int)Math.Round(displayHeight * scale));
-        double ppp = Math.Round((displayWidth / w) * 100.0) / 100.0;
+        double effectiveDpi = double.IsFinite(dpiScale) && dpiScale >= 0.75 ? dpiScale : 1.0;
+        double ppp = Math.Round(((displayWidth / effectiveDpi) / w) * 100.0) / 100.0;
         return (w, h, Math.Max(0.05, ppp));
     }
 

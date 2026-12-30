@@ -440,26 +440,36 @@ public sealed class ScreenCaptureService : IDisposable
             return null;
 
         PixelRect bounds = default;
+        nint resolvedMon = 0;
         if (GetCursorPos(out var cursorPt))
         {
             nint cursorMon = MonitorFromPoint(cursorPt, MONITOR_DEFAULTTONEAREST);
             bounds = GetMonitorBounds(cursorMon);
+            if (bounds.IsValid)
+                resolvedMon = cursorMon;
         }
 
         if (!bounds.IsValid && targetMonitorHandle is { } pinned && pinned != 0)
+        {
             bounds = GetMonitorBounds(pinned);
+            if (bounds.IsValid)
+                resolvedMon = pinned;
+        }
 
         if (!bounds.IsValid)
         {
             nint primary = MonitorFromPoint(new NativePoint(0, 0), MONITOR_DEFAULTTOPRIMARY);
             bounds = GetMonitorBounds(primary);
+            if (bounds.IsValid)
+                resolvedMon = primary;
         }
 
         if (!bounds.IsValid)
             return null;
 
         int maxW = captureMaxWidth ?? SkydiveEnvConfig.ResolveCaptureMaxWidth();
-        return TerraResponsesClient.PredictPictureGeometry(bounds.Width, bounds.Height, maxW);
+        double dpiScale = resolvedMon != 0 ? TryGetMonitorDpiScale(resolvedMon) : 1.0;
+        return TerraResponsesClient.PredictPictureGeometry(bounds.Width, bounds.Height, maxW, dpiScale);
     }
 
     public static bool ExcludeWindowFromCapture(nint hwnd) =>

@@ -173,9 +173,11 @@ internal static class V170PromptCacheAndDecisionTests
             IsZoomed: true, ZoomRegionInFullImage: new PixelRect(0, 0, 960, 540), FullImageWidth: 1920, FullImageHeight: 1080, DpiScale: 1.0);
         double? zoomedPpp = AgentSession.ResolveDisplayPointsPerPixelForTier2(zoomedFrame);
         bool zoomedDipOk = zoomedPpp is { } zp && Math.Abs(zp - 1.0) < 0.001;
+        var pred150 = TerraResponsesClient.PredictPictureGeometry(1920, 1080, 1056, dpiScale: 1.5);
+        bool pred150Ok = pred150 is { Width: 1056, DisplayPointsPerPixel: 1.21 };
 
-        check(e2eTier2Ok && expiredCopyOk && zoomedDipOk,
-            $"v1.70 #185: AgentSession routes mixed-DPI/zoom points_per_pixel & default_text1_px, non-default Cursor speed, and overlays strictly to Tier-2, and ActionReview expired copy is fail-closed (e2e={e2eTier2Ok}, rev={expiredCopyOk}, zoomPpp={zoomedPpp})");
+        check(e2eTier2Ok && expiredCopyOk && zoomedDipOk && pred150Ok,
+            $"v1.70 #185: AgentSession routes mixed-DPI/zoom points_per_pixel & default_text1_px, cold-start PredictPictureGeometry uses DIP, and ActionReview expired copy is fail-closed (e2e={e2eTier2Ok}, rev={expiredCopyOk}, zoomPpp={zoomedPpp}, pred150={pred150})");
     }
 
     private static void TestEffectLedgerConfirmedVsUnknownAndOverflow(Action<bool, string> check)
@@ -244,6 +246,7 @@ internal static class V170PromptCacheAndDecisionTests
             PartialASRShadowEvaluator.ClassifyEarlyPlannerMismatch("我们打开 Teams", "打开 teams 给玉玲发消息") == PartialASRStrictDiffKind.LexicalRewrite &&
             PartialASRShadowEvaluator.ClassifyEarlyPlannerMismatch("我们打开 teams", "打开 teams 算了别开了") == PartialASRStrictDiffKind.LexicalRewrite &&
             PartialASRShadowEvaluator.ClassifyEarlyPlannerMismatch("please open Mail", "open Mail and cancel that") == PartialASRStrictDiffKind.LexicalRewrite &&
+            PartialASRShadowEvaluator.ClassifyEarlyPlannerMismatch("open Mail", "open Mail AND cancel that") == PartialASRStrictDiffKind.LexicalRewrite &&
             PartialASRShadowEvaluator.ClassifyEarlyPlannerMismatch("open Ann", "open Anna") == PartialASRStrictDiffKind.LexicalRewrite &&
             PartialASRShadowEvaluator.ClassifyEarlyPlannerMismatch("type 1", "type 1.5") == PartialASRStrictDiffKind.LexicalRewrite &&
             PartialASRShadowEvaluator.ClassifyEarlyPlannerMismatch("open Teams", "open teams now") == PartialASRStrictDiffKind.LexicalRewrite &&

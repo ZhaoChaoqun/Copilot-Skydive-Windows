@@ -2709,6 +2709,11 @@ public sealed partial class AgentSession
         double rawPpp = ResolveDisplayPointsPerPixelForTier2(frame) ?? (frame.DesktopBounds.Width / (double)w);
         double ppp = Math.Round(rawPpp * 100.0) / 100.0;
         CursorSpeedPreset speed = _desktop.CursorSpeed;
+        // Codex R2 P1: ALWAYS verify against the live model client so external SyncPictureGeometry updates
+        // (e.g. DesktopAgentHost display resolution change) can never be masked by a stale local cache!
+        if (!_model.MatchesSyncedPictureGeometry(w, h, ppp, speed))
+            return false;
+
         if (_lastSyncedPictureWidth > 0 &&
             _lastSyncedPictureHeight > 0 &&
             _lastSyncedPointsPerPixel is { } syncedPpp &&
@@ -2720,7 +2725,7 @@ public sealed partial class AgentSession
                    syncedSpeed == speed;
         }
 
-        return _model.MatchesSyncedPictureGeometry(w, h, ppp, speed);
+        return true;
     }
 
     private void CancelSpeculativePromotionInFlight()
@@ -3341,6 +3346,8 @@ public sealed partial class AgentSession
     {
         if (pending.Decision is { } plan && !DecisionDesktopCurrent(plan.Onset, plan.Proposal))
             return "decision_context_changed";
+        if (_desktop.IsInUnstableDisplayTransition)
+            return "display_transition";
         if (pending.Frame is not null && !ScreenAccessEnabled)
             return "screen_access_changed";
         // Codex R1 P1 #1: Re-verify cursor speed preset & picture geometry at promotion time now that
