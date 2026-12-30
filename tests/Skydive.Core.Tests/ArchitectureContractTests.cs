@@ -361,32 +361,23 @@ public static class ArchitectureContractTests
                         {
                             string invokeBody = code[invokeIdx..nextMethodIdx];
                             int openBraceIdx = invokeBody.IndexOf('{');
-                            int tagDeclIdx = invokeBody.IndexOf("PhysicalMouseTakeoverTracker.SkydiveInjectedExtraInfoTag", StringComparison.Ordinal);
-                            int loopIdx = invokeBody.IndexOf("for (int i = 0; i < inputs.Length; i++)", StringComparison.Ordinal);
                             int testHookIdx = invokeBody.IndexOf("if (SendInputInvokerForTesting", StringComparison.Ordinal);
                             int prodCallIdx = invokeBody.IndexOf("return SendInput(", StringComparison.Ordinal);
 
-                            // No `if` or early `return` may appear before the tagging loop, and the loop body itself
-                            // must consist strictly of unconditional INPUT_MOUSE/INPUT_KEYBOARD ExtraInfo = tag assignments!
-                            string preamble = openBraceIdx >= 0 && loopIdx > openBraceIdx ? invokeBody[openBraceIdx..loopIdx] : string.Empty;
-                            string loopSection = loopIdx >= 0 && testHookIdx > loopIdx ? invokeBody[loopIdx..testHookIdx] : string.Empty;
-                            string normalizedLoop = Regex.Replace(loopSection, @"\s+", " ").Trim();
-                            const string expectedTagLoop =
+                            // The entire prefix from `{` to `if (SendInputInvokerForTesting` must be strictly the
+                            // unconditional constant tag initialization + unconditional per-element ExtraInfo stamping loop!
+                            string prefixSection = openBraceIdx >= 0 && testHookIdx > openBraceIdx
+                                ? invokeBody[(openBraceIdx + 1)..testHookIdx]
+                                : string.Empty;
+                            string normalizedPrefix = Regex.Replace(prefixSection, @"\s+", " ").Trim();
+                            const string expectedTagBlock =
+                                "nuint tag = unchecked((nuint)PhysicalMouseTakeoverTracker.SkydiveInjectedExtraInfoTag); " +
                                 "for (int i = 0; i < inputs.Length; i++) { " +
                                 "if (inputs[i].Type == INPUT_MOUSE) inputs[i].Union.Mouse.ExtraInfo = tag; " +
                                 "else if (inputs[i].Type == INPUT_KEYBOARD) inputs[i].Union.Keyboard.ExtraInfo = tag; }";
 
-                            bool preambleUnconditional =
-                                preamble.Length > 0 &&
-                                !preamble.Contains("if (", StringComparison.Ordinal) &&
-                                !preamble.Contains("if(", StringComparison.Ordinal) &&
-                                !preamble.Contains("return", StringComparison.Ordinal);
-
                             invokeStampsUnconditionally =
-                                preambleUnconditional &&
-                                tagDeclIdx > openBraceIdx &&
-                                loopIdx > tagDeclIdx &&
-                                string.Equals(normalizedLoop, expectedTagLoop, StringComparison.Ordinal) &&
+                                string.Equals(normalizedPrefix, expectedTagBlock, StringComparison.Ordinal) &&
                                 prodCallIdx > testHookIdx &&
                                 sendInputRegex.Matches(invokeBody).Count == 1;
                         }

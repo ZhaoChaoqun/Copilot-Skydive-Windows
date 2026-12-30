@@ -4711,6 +4711,91 @@ internal static class DesktopAgentChecks
               r3OneShotPenErased && r3UndoRestoredPenErased &&
               r3UndoKeptLivePreviewAndSealed && r3EraserPinnedOwnerAtDown,
             $"v1.66 R3 regressions: clear-prev={r3ClearLegacyTerminatedPreview}, clear-id-prev={r3ClearIdRepaintedPreview}, one-shot-erase={r3OneShotPenErased}, undo-erase={r3UndoRestoredPenErased}, undo-seal={r3UndoKeptLivePreviewAndSealed}, pin-eraser={r3EraserPinnedOwnerAtDown}");
+
+        // 7. v1.66 R4 Codex P1 #1-#4 & P2 #1-#2 regressions:
+        //    (a) R4 P1 #1: `rect x -> far pen x -> undo_shape`: engine drops undone pen; erasing old pen pos spares rect x, erasing rect x removes rect x!
+        await Draw("clear all");
+        Switch(101, 6101);
+        await Draw("rect 100,100,200,200 red id x", "ink pen down id=x 600,400 680,400", "ink pen up", "undo_shape");
+        await Draw("ink eraser down 640,400", "ink eraser up");
+        bool r4OldPenPosSparedRect = canvas.GetVisibleShapeSummariesForTesting().Any(s => s.Id == "x" && s.Kind == "rect");
+        await Draw("ink eraser down 150,100", "ink eraser up");
+        bool r4ErasingRectRemovedIt = !canvas.GetVisibleShapeIds().Contains("x");
+
+        //    (b) R4 P1 #2: Relative-coordinate eraser (`down 400,300 -> move +100,+100`) erases (450,350)-(550,450), NOT (100,100)!
+        await Draw("clear all");
+        Switch(101, 6101);
+        await Draw("ink pen red 3 100,100 180,100 id keep_100",
+                   "ink pen blue 3 450,350 550,450 id hit_500",
+                   "ink eraser down 400,300", "ink eraser move +100,+100", "ink eraser up");
+        bool r4RelativeEraserExact =
+            canvas.GetVisibleShapeIds().SequenceEqual(["keep_100"]);
+
+        //    (c) R4 P1 #3: Committed `id=x group=old` + preview `id=x group=new` + `clear old` spares new preview so `pen up` commits cleanly!
+        await Draw("clear all");
+        Switch(101, 6101);
+        await Draw("ink pen down id=x group=old 100,100 180,100", "ink pen up",
+                   "ink pen down id=x group=new 220,220 280,220",
+                   "clear old", "ink pen up");
+        bool r4ClearOldSparedNewPreview =
+            overlay.InkLayer.Strokes.Count(s => s.Id == "x" && s.Group == "new") == 1 &&
+            canvas.GetVisibleShapeIds().SequenceEqual(["x"]) &&
+            canvas.ActivePreviewShapeCountForTesting == 0;
+
+        //    (d) R4 P1 #4: Closing a canvas cancels any eraser gesture pinned to that canvas so reopening + late `move` cannot erase new content!
+        await Draw("clear all");
+        Switch(101, 6101);
+        await Draw("canvas open id=b_close title=\"B\" 700 300 360 220",
+                   "ink eraser down 740,360",
+                   "canvas close id b_close",
+                   "canvas open id=b_close title=\"B2\" 700 300 360 220",
+                   "ink pen down canvas=b_close id=fresh 740,360 800,360", "ink pen up");
+        bool lateEraserRejected = false;
+        try { await Draw("ink eraser move 760,360"); }
+        catch (AssistantException) { lateEraserRejected = true; }
+        bool r4CanvasCloseCancelledEraser =
+            lateEraserRejected &&
+            overlay.InkLayer.Strokes.Count(s => s.Id == "fresh" && s.CanvasId == "b_close") == 1 &&
+            canvas.GetVisibleShapeIds().Contains("fresh");
+
+        //    (e) R4 P2 #1: Crossing eraser segment (`140,50 -> 140,150`) erases horizontal stroke (`100,100 -> 180,100`) in BOTH stores!
+        await Draw("clear all");
+        Switch(101, 6101);
+        await Draw("ink pen down id=cross 100,100 180,100", "ink pen up",
+                   "ink eraser down 140,50 140,150", "ink eraser up");
+        bool r4CrossingSegmentErased =
+            !overlay.InkLayer.Strokes.Any(s => s.Id == "cross") &&
+            !canvas.GetVisibleShapeIds().Contains("cross");
+
+        //    (f) R4 P2 #2: Compiled PE ImplMap metadata check on Skydive.Windows.dll + Skydive.Core.dll (catches constant-concatenated aliases!):
+        var compiledInputImports = new List<string>();
+        foreach (var asm in new[] { typeof(DesktopActions).Assembly, typeof(SkydiveWireProtocol).Assembly })
+        {
+            using var peStream = File.OpenRead(asm.Location);
+            using var peReader = new System.Reflection.PortableExecutable.PEReader(peStream);
+            var md = System.Reflection.Metadata.PEReaderExtensions.GetMetadataReader(peReader);
+            foreach (var mh in md.MethodDefinitions)
+            {
+                var method = md.GetMethodDefinition(mh);
+                var import = method.GetImport();
+                if (import.Name.IsNil)
+                    continue;
+                string exportName = md.GetString(import.Name);
+                if (exportName is "SendInput" or "keybd_event" or "mouse_event")
+                {
+                    var declaringType = md.GetTypeDefinition(method.GetDeclaringType());
+                    string typeName = md.GetString(declaringType.Name);
+                    string methodName = md.GetString(method.Name);
+                    compiledInputImports.Add($"{typeName}.{methodName}->{exportName}");
+                }
+            }
+        }
+        bool r4CompiledImplMapFenceOk = compiledInputImports.SequenceEqual(["DesktopActions.SendInput->SendInput"]);
+
+        Check(r4OldPenPosSparedRect && r4ErasingRectRemovedIt && r4RelativeEraserExact &&
+              r4ClearOldSparedNewPreview && r4CanvasCloseCancelledEraser && r4CrossingSegmentErased &&
+              r4CompiledImplMapFenceOk,
+            $"v1.66 R4 regressions: undo-sync={r4OldPenPosSparedRect}/{r4ErasingRectRemovedIt}, rel-erase={r4RelativeEraserExact}, group-clear={r4ClearOldSparedNewPreview}, close-eraser={r4CanvasCloseCancelledEraser}, cross-seg={r4CrossingSegmentErased}, pe-implmap={r4CompiledImplMapFenceOk} ({string.Join(',', compiledInputImports)})");
     }
 
     private static async Task CheckReviewHudAsync()

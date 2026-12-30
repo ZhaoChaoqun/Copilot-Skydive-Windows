@@ -1520,9 +1520,9 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
                         if (_canvas?.RemoveShapeGroup(idSet) == true)
                             removedCount += ids.Count;
                     }
-                    if (eraser.Points.Count > 0)
+                    if (outcome.ResolvedEraserPoints is { Count: > 0 } resolvedPts)
                     {
-                        var mappedEraserPts = eraser.Points.Select(p => MapPoint(p.X, p.Y, map)).ToList();
+                        var mappedEraserPts = resolvedPts.Select(p => MapPoint(p.X, p.Y, map)).ToList();
                         double mappedW = MapScalarLength(eraser.Width, map);
                         // Skip only strokes actively managed by InkLayerEngine (already tested above);
                         // one-shot WPF pen shapes and undo_shape-restored strokes remain erasable in pinned scope.
@@ -1752,6 +1752,8 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
             case UndoShapeAction:
             {
                 bool undone = _canvas?.UndoShape() ?? false;
+                if (undone && _canvas is { } c)
+                    _inkLayer.SyncCommittedStrokesWithScene(c.GetCommittedPenStrokeKeysSnapshot());
                 return ToolExecutionResult.Success(JsonSerializer.Serialize(new { ok = true, tool = "undo_shape", undone }));
             }
 

@@ -119,7 +119,8 @@ public sealed record InkExecutionOutcome(
     string? BackgroundColor = null,
     IReadOnlyList<DrawnShapeSemanticKey>? ErasedStrokeKeys = null,
     string? ResolvedEraserCanvasId = null,
-    int? ResolvedEraserOwnerPid = null);
+    int? ResolvedEraserOwnerPid = null,
+    IReadOnlyList<(double X, double Y)>? ResolvedEraserPoints = null);
 
 public sealed record InkCancelToolsOutcome(
     bool HadActiveGesture,
@@ -770,6 +771,14 @@ public sealed class InkLayerEngine
                 if (st.ActiveStroke is not null &&
                     string.Equals(st.ActiveStroke.CanvasId, targetId, StringComparison.OrdinalIgnoreCase))
                     st.DiscardActiveStroke();
+                if (st.ActiveTool == InkToolKind.Eraser &&
+                    string.Equals(st.ActiveEraserCanvasId, targetId, StringComparison.OrdinalIgnoreCase))
+                {
+                    st.ActiveTool = null;
+                    st.ActiveEraserCanvasId = null;
+                    st.ActiveEraserOwnerPid = null;
+                    st.Cursor = st.Cursor with { ActiveTool = null };
+                }
 
                 for (int i = st.Texts.Count - 1; i >= 0; i--)
                 {
@@ -835,6 +844,13 @@ public sealed class InkLayerEngine
 
                 if (st.ActiveStroke is not null && !string.IsNullOrWhiteSpace(st.ActiveStroke.CanvasId))
                     st.DiscardActiveStroke();
+                if (st.ActiveTool == InkToolKind.Eraser && !string.IsNullOrWhiteSpace(st.ActiveEraserCanvasId))
+                {
+                    st.ActiveTool = null;
+                    st.ActiveEraserCanvasId = null;
+                    st.ActiveEraserOwnerPid = null;
+                    st.Cursor = st.Cursor with { ActiveTool = null };
+                }
 
                 for (int i = st.Texts.Count - 1; i >= 0; i--)
                 {
@@ -1360,6 +1376,24 @@ public sealed class InkLayerEngine
         }
     }
 
+    public void SyncCommittedStrokesWithScene(IReadOnlySet<DrawnShapeSemanticKey> liveCommittedPenKeys)
+    {
+        lock (_gate)
+        {
+            foreach (var (display, st) in _statesByDisplay)
+            {
+                bool removed = st.Strokes.RemoveAll(s =>
+                {
+                    nint? disp = string.IsNullOrWhiteSpace(s.CanvasId) && display != 0 ? display : null;
+                    var key = DrawnShapeSemanticKey.Create(s.Id, s.CanvasId, disp, s.OwnerPid);
+                    return !liveCommittedPenKeys.Contains(key);
+                }) > 0;
+                if (removed && st.SelectedStrokeIds.Count > 0)
+                    st.SelectedStrokeIds.IntersectWith(st.Strokes.Select(static s => s.Id));
+            }
+        }
+    }
+
     public bool RemoveTextsBySyncIds(
         IReadOnlySet<string> syncIds, nint? displayHandle = null, bool exactDisplayMatch = false, string? canvasId = null) =>
         syncIds is { Count: > 0 } && RemoveTexts(t => syncIds.Contains(t.SyncId), displayHandle, exactDisplayMatch, canvasId);
@@ -1434,19 +1468,31 @@ public sealed class InkLayerEngine
         }
     }
 
-    public void DismissDesktopStrokes(nint display, int? ownerPid, IReadOnlySet<string> ids)
+    public void DismissDesktopStrokes(
+        nint display,
+        int? ownerPid,
+        IReadOnlySet<string> committedIds,
+        IReadOnlySet<string>? activePreviewIds = null)
     {
+        IReadOnlySet<string> previewSet = activePreviewIds ?? committedIds;
         lock (_gate)
         {
             if (_statesByDisplay.TryGetValue(display, out var state))
-                RemoveMatchingStrokes(state, stroke => stroke.CanvasId is null &&
-                    stroke.OwnerPid == ownerPid && ids.Contains(stroke.Id));
+            {
+                RemoveMatchingStrokes(
+                    state,
+                    committedMatches: stroke => stroke.CanvasId is null && stroke.OwnerPid == ownerPid && committedIds.Contains(stroke.Id),
+                    activeMatches: stroke => stroke.CanvasId is null && stroke.OwnerPid == ownerPid && previewSet.Contains(stroke.Id));
+            }
         }
     }
 
-    private static bool RemoveMatchingStrokes(DisplayInkState state, Predicate<InkStrokeRecord> matches)
+    private static bool RemoveMatchingStrokes(
+        DisplayInkState state,
+        Predicate<InkStrokeRecord> committedMatches,
+        Predicate<InkStrokeRecord>? activeMatches = null)
     {
-        bool removed = state.Strokes.RemoveAll(matches) > 0;
+        bool removed = state.Strokes.RemoveAll(committedMatches) > 0;
         if (removed && state.SelectedStrokeIds.Count > 0)
         {
             // During a drag SelectionRect is a preview, not the selection these IDs came from.
@@ -1454,7 +1500,8 @@ public sealed class InkLayerEngine
             state.SelectedStrokeIds.IntersectWith(state.Strokes
                 .Where(s => selection is not { } rect || RectsIntersect(s.BoundingRect, rect)).Select(s => s.Id));
         }
-        if (state.ActiveStroke is not { } active || !matches(active))
+        Predicate<InkStrokeRecord> matchActive = activeMatches ?? committedMatches;
+        if (state.ActiveStroke is not { } active || !matchActive(active))
             return removed;
         state.DiscardActiveStroke();
         return true;
@@ -1748,7 +1795,7 @@ public sealed class InkLayerEngine
                 var last = resolved[^1];
                 state.Cursor = new InkPlatterCursorState(last.X, last.Y, null);
                 return new InkExecutionOutcome($"Eraser removed {erasedIds.Count} stroke(s).", ErasedStrokeIds: erasedIds, ErasedStrokeKeys: erasedKeys,
-                    ResolvedEraserCanvasId: cmd.CanvasId, ResolvedEraserOwnerPid: cmd.OwnerPid);
+                    ResolvedEraserCanvasId: cmd.CanvasId, ResolvedEraserOwnerPid: cmd.OwnerPid, ResolvedEraserPoints: resolved);
             }
 
             case InkGestureKind.Down:
@@ -1772,7 +1819,8 @@ public sealed class InkLayerEngine
                     ErasedStrokeIds: erasedIds,
                     ErasedStrokeKeys: erasedKeys,
                     ResolvedEraserCanvasId: state.ActiveEraserCanvasId,
-                    ResolvedEraserOwnerPid: state.ActiveEraserOwnerPid);
+                    ResolvedEraserOwnerPid: state.ActiveEraserOwnerPid,
+                    ResolvedEraserPoints: resolved);
             }
 
             case InkGestureKind.Move:
@@ -1781,18 +1829,22 @@ public sealed class InkLayerEngine
                     throw CreateInactiveInkToolError(cmd.Tool, state.ActiveTool);
                 if (cmd.Points.Count == 0)
                     throw new AssistantException("Supply at least one eraser point.");
-                var resolved = ResolvePointsLocked(cmd.Points, startingFrom: (state.Cursor.X, state.Cursor.Y));
+                var startPt = (state.Cursor.X, state.Cursor.Y);
+                var resolved = ResolvePointsLocked(cmd.Points, startingFrom: startPt);
+                var sweepPath = new List<(double X, double Y)>(resolved.Count + 1) { startPt };
+                sweepPath.AddRange(resolved);
                 var last = resolved[^1];
                 string? pinnedCanvas = state.ActiveEraserCanvasId;
                 int? pinnedOwner = state.ActiveEraserOwnerPid;
-                var (erasedIds, erasedKeys) = EraseNearPoints(resolved, radius, state.Strokes, _activeDisplayHandle, pinnedCanvas, pinnedOwner);
+                var (erasedIds, erasedKeys) = EraseNearPoints(sweepPath, radius, state.Strokes, _activeDisplayHandle, pinnedCanvas, pinnedOwner);
                 state.Cursor = new InkPlatterCursorState(last.X, last.Y, InkToolKind.Eraser);
                 return new InkExecutionOutcome(
                     $"Eraser moved to ({(int)last.X},{(int)last.Y}), removed {erasedIds.Count} stroke(s).",
                     ErasedStrokeIds: erasedIds,
                     ErasedStrokeKeys: erasedKeys,
                     ResolvedEraserCanvasId: pinnedCanvas,
-                    ResolvedEraserOwnerPid: pinnedOwner);
+                    ResolvedEraserOwnerPid: pinnedOwner,
+                    ResolvedEraserPoints: sweepPath);
             }
 
             case InkGestureKind.Up:
@@ -1803,10 +1855,14 @@ public sealed class InkLayerEngine
                 int? pinnedOwner = state.ActiveEraserOwnerPid;
                 List<string> erasedIds = [];
                 List<DrawnShapeSemanticKey> erasedKeys = [];
+                List<(double X, double Y)>? sweepPath = null;
                 if (cmd.Points.Count > 0)
                 {
-                    var resolved = ResolvePointsLocked(cmd.Points, startingFrom: (state.Cursor.X, state.Cursor.Y));
-                    (erasedIds, erasedKeys) = EraseNearPoints(resolved, radius, state.Strokes, _activeDisplayHandle, pinnedCanvas, pinnedOwner);
+                    var startPt = (state.Cursor.X, state.Cursor.Y);
+                    var resolved = ResolvePointsLocked(cmd.Points, startingFrom: startPt);
+                    sweepPath = new List<(double X, double Y)>(resolved.Count + 1) { startPt };
+                    sweepPath.AddRange(resolved);
+                    (erasedIds, erasedKeys) = EraseNearPoints(sweepPath, radius, state.Strokes, _activeDisplayHandle, pinnedCanvas, pinnedOwner);
                     var last = resolved[^1];
                     state.Cursor = new InkPlatterCursorState(last.X, last.Y, null);
                 }
@@ -1818,7 +1874,7 @@ public sealed class InkLayerEngine
                 state.ActiveEraserCanvasId = null;
                 state.ActiveEraserOwnerPid = null;
                 return new InkExecutionOutcome($"Eraser lifted, removed {erasedIds.Count} stroke(s).", ErasedStrokeIds: erasedIds, ErasedStrokeKeys: erasedKeys,
-                    ResolvedEraserCanvasId: pinnedCanvas, ResolvedEraserOwnerPid: pinnedOwner);
+                    ResolvedEraserCanvasId: pinnedCanvas, ResolvedEraserOwnerPid: pinnedOwner, ResolvedEraserPoints: sweepPath);
             }
 
             default:
@@ -1943,6 +1999,9 @@ public sealed class InkLayerEngine
     {
         var removedIds = new List<string>();
         var removedKeys = new List<DrawnShapeSemanticKey>();
+        if (eraserPoints.Count == 0)
+            return (removedIds, removedKeys);
+        var eraserPoly = eraserPoints.Select(static p => new OverlayPoint(p.X, p.Y)).ToArray();
         double radiusSq = radius * radius;
         for (int i = strokes.Count - 1; i >= 0; i--)
         {
@@ -1952,16 +2011,10 @@ public sealed class InkLayerEngine
             // Strict nullable PID isolation on desktop: App A/B and unowned (null) strokes never erase each other.
             if (string.IsNullOrWhiteSpace(stroke.CanvasId) && stroke.OwnerPid != ownerPid)
                 continue;
-            bool hit = false;
-            foreach (var p in eraserPoints)
-            {
-                if (IsPointNearStroke(p, stroke.Points, radiusSq))
-                {
-                    hit = true;
-                    break;
-                }
-            }
-            if (hit)
+            if (stroke.Points.Count == 0)
+                continue;
+            var strokePoly = stroke.Points.Select(static p => new OverlayPoint(p.X, p.Y)).ToArray();
+            if (InkCloseHitTester.PolylineDistanceSquared(eraserPoly, strokePoly) <= radiusSq)
             {
                 removedIds.Add(stroke.Id);
                 nint? disp = string.IsNullOrWhiteSpace(stroke.CanvasId) && displayHandle != 0 ? displayHandle : null;
@@ -1970,43 +2023,6 @@ public sealed class InkLayerEngine
             }
         }
         return (removedIds, removedKeys);
-    }
-
-    private static bool IsPointNearStroke((double X, double Y) pt, IReadOnlyList<(double X, double Y)> strokePoints, double radiusSq)
-    {
-        if (strokePoints.Count == 0)
-            return false;
-        if (strokePoints.Count == 1)
-        {
-            double dx = pt.X - strokePoints[0].X;
-            double dy = pt.Y - strokePoints[0].Y;
-            return dx * dx + dy * dy <= radiusSq;
-        }
-        for (int i = 0; i < strokePoints.Count - 1; i++)
-        {
-            if (DistanceSquaredToSegment(pt, strokePoints[i], strokePoints[i + 1]) <= radiusSq)
-                return true;
-        }
-        return false;
-    }
-
-    private static double DistanceSquaredToSegment((double X, double Y) p, (double X, double Y) a, (double X, double Y) b)
-    {
-        double vx = b.X - a.X;
-        double vy = b.Y - a.Y;
-        double lenSq = vx * vx + vy * vy;
-        if (lenSq <= 1e-9)
-        {
-            double dx = p.X - a.X;
-            double dy = p.Y - a.Y;
-            return dx * dx + dy * dy;
-        }
-        double t = Math.Clamp(((p.X - a.X) * vx + (p.Y - a.Y) * vy) / lenSq, 0.0, 1.0);
-        double projX = a.X + t * vx;
-        double projY = a.Y + t * vy;
-        double rx = p.X - projX;
-        double ry = p.Y - projY;
-        return rx * rx + ry * ry;
     }
 
     private static OverlayRect RectFrom((double X, double Y) a, (double X, double Y) b) =>

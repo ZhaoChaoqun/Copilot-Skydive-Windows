@@ -223,7 +223,7 @@ public sealed class DesktopCanvasWindow : Window
     /// </summary>
     public event Action<string>? StreamingInkTextDismissed;
     internal event Action<nint?, string?, IReadOnlySet<Guid>>? InkTextsRemoved;
-    internal event Action<nint, int?, IReadOnlySet<string>>? DesktopStrokesDismissed;
+    internal event Action<nint, int?, IReadOnlySet<string>, IReadOnlySet<string>?>? DesktopStrokesDismissed;
     internal event Action<nint?, string?, int?, string>? StrictStrokeReplaced;
 
     /// <summary>
@@ -1219,7 +1219,7 @@ public sealed class DesktopCanvasWindow : Window
         if (removedCommitted == 0 && !removedPreview)
             return;
         PruneShapeHistoryOnUi(Matches);
-        DesktopStrokesDismissed?.Invoke(target.DisplayHandle ?? 0, target.OwnerPid, ids);
+        DesktopStrokesDismissed?.Invoke(target.DisplayHandle ?? 0, target.OwnerPid, ids, ids);
         CommitSceneChangeOnUi();
         ShapeGroupDismissedWithDisplay?.Invoke(ids, target.DisplayHandle);
         ShapeGroupDismissed?.Invoke(ids);
@@ -3087,7 +3087,7 @@ public sealed class DesktopCanvasWindow : Window
             string target = action.TargetIdOrGroup.Trim();
             bool ShapeMatches(ShapeSceneItem s) =>
                 InScope(s.CanvasId, s.DisplayHandle, s.OwnerPid) &&
-                !(skipManagedStrokeKeys is not null && skipManagedStrokeKeys.Contains(s.SemanticKey)) &&
+                !(s.IsPenStroke && skipManagedStrokeKeys is not null && skipManagedStrokeKeys.Contains(s.SemanticKey)) &&
                 MatchesTarget(s, target);
             bool hasMatchingShapes = _shapes.Any(ShapeMatches);
             if (hasMatchingShapes)
@@ -3137,7 +3137,7 @@ public sealed class DesktopCanvasWindow : Window
         var toRemove = new List<ShapeSceneItem>();
         foreach (var shape in _shapes)
         {
-            if (skipManagedStrokeKeys is not null && skipManagedStrokeKeys.Contains(shape.SemanticKey))
+            if (shape.IsPenStroke && skipManagedStrokeKeys is not null && skipManagedStrokeKeys.Contains(shape.SemanticKey))
                 continue;
             if (!InScope(shape.CanvasId, shape.DisplayHandle, shape.OwnerPid))
                 continue;
@@ -3269,6 +3269,17 @@ public sealed class DesktopCanvasWindow : Window
         return true;
     });
 
+    internal HashSet<DrawnShapeSemanticKey> GetCommittedPenStrokeKeysSnapshot() => RunOnUi(() =>
+    {
+        var keys = new HashSet<DrawnShapeSemanticKey>();
+        foreach (var s in _shapes)
+        {
+            if (s.IsPenStroke)
+                keys.Add(s.SemanticKey);
+        }
+        return keys;
+    });
+
     public int ClearOverlay(string? scope, int? ownerPid = null, bool hasExplicitOwner = false) => RunOnUi(() =>
     {
         if (string.IsNullOrWhiteSpace(scope))
@@ -3359,17 +3370,15 @@ public sealed class DesktopCanvasWindow : Window
                 bool MatchesLabel(LabelSceneItem l) => OnDesktop(l.DisplayHandle, l.CanvasId) &&
                     (MatchesId(l.Id) || MatchesId(l.PersistentName)) &&
                     MatchesOwner(l.AttachedAppPid);
-                var shapeIds = _shapes.Where(MatchesShape)
-                    .Concat(_previewShapesByKey.Values.Where(MatchesShape))
-                    .Select(s => s.Id)
-                    .ToHashSet(StringComparer.OrdinalIgnoreCase);
-                if (shapeIds.Count > 0)
+                var committedShapeIds = _shapes.Where(MatchesShape).Select(s => s.Id).ToHashSet(StringComparer.OrdinalIgnoreCase);
+                var previewShapeIds = _previewShapesByKey.Values.Where(MatchesShape).Select(s => s.Id).ToHashSet(StringComparer.OrdinalIgnoreCase);
+                if (committedShapeIds.Count > 0 || previewShapeIds.Count > 0)
                 {
-                    if (_shapes.Any(MatchesShape))
+                    if (committedShapeIds.Count > 0)
                         PushShapeUndoSnapshotOnUi();
                     removed += _shapes.RemoveAll(MatchesShape);
                     removed += PrunePreviewShapesCountOnUi(MatchesShape);
-                    DesktopStrokesDismissed?.Invoke(_activeDisplayHandle, effectiveOwner, shapeIds);
+                    DesktopStrokesDismissed?.Invoke(_activeDisplayHandle, effectiveOwner, committedShapeIds, previewShapeIds);
                 }
                 PruneShapeHistoryOnUi(MatchesShape);
 
