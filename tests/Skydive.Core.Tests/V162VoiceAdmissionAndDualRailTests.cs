@@ -870,6 +870,25 @@ internal static class V162VoiceAdmissionAndDualRailTests
                 AgentTurnReport? turn2Report = await turn2Task;
                 bool latePbDidNotKillTurn2 = turn1Report is { Interrupted: true } && latePbResult is null && turn2StillAlive && turn2Report is { Completed: true, Interrupted: false };
 
+                // Codex R4 P1: Within the same TurnEpoch, if A -> B -> C start in order and A's late BrakeOnly
+                // Final arrives LAST, A MUST NOT retire successor B or clear foreground C's watchdog/HUD!
+                activeSession.SpeakerMatchOverrideForTesting = (uid, _) => uid == "u_seq_A" ? highOther : highOwner;
+                activeSession.OnVoiceSpeechStarted("u_seq_A");
+                activeSession.OnVoiceSpeechStarted("u_seq_B"); // preempts A
+                activeSession.OnVoiceSpeechStarted("u_seq_C"); // preempts B; C is foreground
+                // B's Final arrives first and buffers in _unactedVoiceBuffer
+                var seqBDeferred = await activeSession.HandleVoiceFinalTranscriptAsync("打开备忘录", null, "u_seq_B");
+                // A's late BrakeOnly Final arrives while C is foreground -> MUST preserve B and leave C alive!
+                var seqALateBrake = await activeSession.HandleVoiceFinalTranscriptAsync("别发，改给玉林", null, "u_seq_A");
+                // C's Final arrives -> MUST execute coalesced B + C (proving B was NOT retired by A's late brake!)
+                var seqCReport = await activeSession.HandleVoiceFinalTranscriptAsync("新建笔记", null, "u_seq_C");
+                bool lateBrakePreservedSuccessors =
+                    seqBDeferred is null &&
+                    seqALateBrake is null &&
+                    seqCReport is { Completed: true } &&
+                    (seqCReport.EffectiveUserInput?.Contains("打开备忘录", StringComparison.Ordinal) ?? false) &&
+                    (seqCReport.EffectiveUserInput?.Contains("新建笔记", StringComparison.Ordinal) ?? false);
+
                 // Concurrent ClearSpeakerProfilesAsync shares single in-flight task (never misreports busy as failure!)
                 Task<bool> c1 = activeSession.ClearSpeakerProfilesAsync();
                 Task<bool> c2 = activeSession.ClearSpeakerProfilesAsync();
@@ -887,12 +906,13 @@ internal static class V162VoiceAdmissionAndDualRailTests
                     deferredA is null &&
                     flushedBySuppressedB is { Completed: true, EffectiveUserInput: "打开浏览器", EffectiveUtteranceId: "u003" } &&
                     (flushedReqA?.UserText.Contains("[Voice admission]", StringComparison.Ordinal) ?? false) &&
-                    activeModel.Requests.Count == reqCountBeforeB + 3 &&
+                    activeModel.Requests.Count == reqCountBeforeB + 4 &&
                     compoundRetiredPredecessor &&
                     cancelTerminalOk &&
                     latePbDidNotKillTurn2 &&
+                    lateBrakePreservedSuccessors &&
                     clearBoth[0] && clearBoth[1],
-                    "v1.62 #139: Active mode preserves lineage admission, reports admitted prompt, retires idle compound brake, isolates stale PartialBrake epoch, terminally cancels UIDs, and shares single-flight clear");
+                    "v1.62 #139: Active mode preserves lineage admission, reports admitted prompt, orders compound brake retirement, isolates stale PartialBrake epoch, terminally cancels UIDs, and shares single-flight clear");
             }
 
             // 2b. Codex R2 P1 #5 & #11: Shadow mode NEVER drops a Final during ClearSpeakerProfilesAsync,

@@ -1687,10 +1687,12 @@ public sealed partial class AgentSession
         // same live voice session (e.g. after idle/busy double-Esc), a stale Final can NEVER brake, steer, or preempt a newer turn!
         long initialRouteEpoch = TurnEpoch;
         long capturedVoiceGen = Volatile.Read(ref _voiceSessionGeneration);
+        ulong initialWatchdogGen;
         lock (_voiceStateGate)
         {
             if (_disposed || !_voiceSessionActive || _voiceMuted || _voiceSessionGeneration != capturedVoiceGen)
                 return null;
+            initialWatchdogGen = _speechStoppedWatchdogGeneration;
         }
         bool EffectiveEntryStillValid() =>
             Volatile.Read(ref _voiceSessionGeneration) == capturedVoiceGen &&
@@ -1747,6 +1749,7 @@ public sealed partial class AgentSession
                 bool matchedPartialBrake = MatchPartialBrake(normalizedItemId, normalizedItemId, consume: true, out long partialBrakedEpoch);
 
                 bool matchesForeground = false;
+                bool ownsForegroundWatchdog = false;
                 bool activeVoiceNow = false;
                 bool mutedNow = false;
                 CancellationTokenSource? suppressedWatchdog = null;
@@ -1762,7 +1765,8 @@ public sealed partial class AgentSession
                         ? (_activeUtteranceId is null && _activeVoiceTelemetryUtteranceId is null)
                         : (string.Equals(_activeUtteranceId, normalizedItemId, StringComparison.Ordinal) ||
                            string.Equals(_activeVoiceTelemetryUtteranceId, normalizedItemId, StringComparison.Ordinal));
-                    if (matchesForeground)
+                    ownsForegroundWatchdog = matchesForeground && _speechStoppedWatchdogGeneration == initialWatchdogGen;
+                    if (ownsForegroundWatchdog)
                     {
                         _voiceUtteranceActive = false;
                         _awaitingVoiceUtteranceFinal = false;
@@ -1781,49 +1785,62 @@ public sealed partial class AgentSession
                     onlyIfMatchesUtteranceId: normalizedItemId);
 
                 // Compound urgent brake from a suppressed non-owner (e.g. "别发，改给玉林"):
-                // ALWAYS atomically retire any same-epoch deferred/preempted predecessor chain (including
-                // preempted UIDs whose Final hasn't arrived yet — never replay A!), and brake/reset ONLY
-                // when TurnEpoch still matches targetBrakeEpoch!
+                // Retire ONLY predecessors strictly up through this utterance in speech-onset order (preserving
+                // any newer successor B/C that already started in the same TurnEpoch!), and touch watchdog,
+                // prefetched frame, or HUD ONLY when this utterance still owns the foreground UID & watchdog generation!
                 if (admission.BrakeOnly)
                 {
                     long targetBrakeEpoch = matchedPartialBrake ? partialBrakedEpoch : initialRouteEpoch;
-                    bool shouldClearDeferred = false;
                     bool epochStillMatches = false;
-                    CancellationTokenSource? brakeWatchdog = null;
+                    List<string>? retiredForBrake = null;
                     lock (_voiceStateGate)
                     {
                         lock (_turnControlGate)
                         {
                             epochStillMatches = TurnEpoch == targetBrakeEpoch;
-                            if (epochStillMatches)
+                            bool inOrderChain = normalizedItemId is not null && _preemptedUtteranceOrder.Contains(normalizedItemId);
+                            if (epochStillMatches && (ownsForegroundWatchdog || inOrderChain))
                             {
-                                foreach (var buffered in _unactedVoiceBuffer.Entries)
+                                retiredForBrake = [];
+                                // Snapshot buffered UIDs before RetireThroughDecisionBrakeLocked trims older fragments
+                                List<string>? beforeBufferedUids = _unactedVoiceBuffer.IsEmpty
+                                    ? null
+                                    : _unactedVoiceBuffer.Entries
+                                        .Where(static e => !string.IsNullOrEmpty(e.UtteranceId))
+                                        .Select(static e => e.UtteranceId!)
+                                        .ToList();
+
+                                _ = RetireThroughDecisionBrakeLocked(ownsForegroundWatchdog ? null : normalizedItemId, retiredForBrake);
+                                _hasDeferredPreemptedVoiceFragments = !_unactedVoiceBuffer.IsEmpty;
+
+                                foreach (string predUid in retiredForBrake)
+                                    RecordStoppedOrSupersededUtteranceIdLocked(predUid);
+
+                                if (beforeBufferedUids is not null)
                                 {
-                                    if (!string.IsNullOrEmpty(buffered.UtteranceId))
+                                    foreach (string bufUid in beforeBufferedUids)
                                     {
-                                        MarkUtteranceResolved(buffered.UtteranceId);
-                                        RecordStoppedOrSupersededUtteranceIdLocked(buffered.UtteranceId);
+                                        if (!_unactedVoiceBuffer.Entries.Any(e => string.Equals(e.UtteranceId, bufUid, StringComparison.Ordinal)))
+                                        {
+                                            MarkUtteranceResolved(bufUid);
+                                            RecordStoppedOrSupersededUtteranceIdLocked(bufUid);
+                                            retiredForBrake.Add(bufUid);
+                                        }
                                     }
                                 }
-                                _unactedVoiceBuffer.Clear();
-                                _hasDeferredPreemptedVoiceFragments = false;
-                                shouldClearDeferred = true;
                             }
-                        }
-                        if (shouldClearDeferred)
-                        {
-                            foreach (string predUid in _preemptedUtteranceIds)
-                            {
-                                MarkUtteranceResolved(predUid);
-                                RecordStoppedOrSupersededUtteranceIdLocked(predUid);
-                            }
-                            _preemptedUtteranceIds.Clear();
-                            brakeWatchdog = DetachSpeechStoppedWatchdogLocked();
                         }
                     }
-                    TryCancel(brakeWatchdog);
-                    if (shouldClearDeferred)
-                        DiscardPendingSpeculative(reason: "voice_admission_compound_brake");
+                    if (retiredForBrake is { Count: > 0 })
+                    {
+                        foreach (string predUid in retiredForBrake)
+                        {
+                            DiscardPendingSpeculative(
+                                reason: "voice_admission_compound_brake",
+                                utteranceId: predUid,
+                                onlyIfMatchesUtteranceId: predUid);
+                        }
+                    }
 
                     if (HasActiveTurn || IsPromotingSpeculative)
                     {
@@ -1839,7 +1856,8 @@ public sealed partial class AgentSession
                     else
                     {
                         ReleaseVoiceHold(normalizedItemId);
-                        if (epochStillMatches && (matchesForeground || shouldClearDeferred))
+                        if (epochStillMatches && ownsForegroundWatchdog &&
+                            Volatile.Read(ref _speechStoppedWatchdogGeneration) == initialWatchdogGen)
                         {
                             ClearPrefetchedFrame(preserveVisualWarmup: true);
                             _transcriptFeedback.Clear();
@@ -1856,7 +1874,7 @@ public sealed partial class AgentSession
                 }
 
                 ReleaseVoiceHold(normalizedItemId);
-                if (matchesForeground && !HasActiveTurn && !IsPromotingSpeculative)
+                if (ownsForegroundWatchdog && !HasActiveTurn && !IsPromotingSpeculative)
                 {
                     ClearPrefetchedFrame(preserveVisualWarmup: true);
                     var flushed = await FlushDeferredVoiceFragmentsIfNeededAsync(
