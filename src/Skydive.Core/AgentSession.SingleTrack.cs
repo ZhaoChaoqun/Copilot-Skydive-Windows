@@ -157,10 +157,13 @@ public sealed partial class AgentSession : ISingleTrackVoiceHost
         bool blockedByRetirement = speechConfirmed
             ? IsUtteranceCancelled(primaryUid)
             : IsUtteranceRetiredOrCancelled(primaryUid);
+        bool blockedByComposing = !speechConfirmed && IsTextComposingSafe();
         if (!IsTriggerStillValid(trigger) ||
             blockedByRetirement ||
+            blockedByComposing ||
             (trigger?.PreflightTurnEpoch is { } frozenIdleEpoch && frozenIdleEpoch != preAwaitEpoch))
         {
+            RollbackUnadoptedIdlePlanIfStillIdle(preAwaitEpoch, blockedByComposing ? segments : null);
             ReleaseVoiceHoldsForUtterances(utteranceIds, primaryUid);
             return null;
         }
@@ -188,11 +191,32 @@ public sealed partial class AgentSession : ISingleTrackVoiceHost
         bool adopted = await adoptedSignal.Task.ConfigureAwait(false);
         if (!adopted)
         {
+            bool restoreSegments = !speechConfirmed && IsTextComposingSafe();
+            RollbackUnadoptedIdlePlanIfStillIdle(preAwaitEpoch, restoreSegments ? segments : null);
             _ = await turnTask.ConfigureAwait(false);
             return null;
         }
 
         return WrapNullableTurnTask(turnTask);
+    }
+
+    private bool IsTextComposingSafe()
+    {
+        try { return IsTextComposingProvider?.Invoke() == true; }
+        catch { return false; }
+    }
+
+    private void RollbackUnadoptedIdlePlanIfStillIdle(
+        long preAwaitEpoch,
+        IReadOnlyList<SingleTrackPlan.GoalSegment>? segmentsToRestore)
+    {
+        // P1 #6: Verify under _turnControlGate (canonical order _turnControlGate -> _voiceCoordinator._gate)
+        // that no real turn was adopted on preAwaitEpoch+1 before clearing the speculative Idle plan!
+        lock (_turnControlGate)
+        {
+            if (_activeTurn is null && TurnEpoch == preAwaitEpoch)
+                _voiceCoordinator.RollbackUnadoptedIdleRun(preAwaitEpoch + 1, segmentsToRestore);
+        }
     }
 
     Task ISingleTrackVoiceHost.OnRedirectConfirmedAsync(

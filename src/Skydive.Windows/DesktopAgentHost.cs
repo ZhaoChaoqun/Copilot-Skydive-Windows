@@ -81,6 +81,11 @@ public sealed class DesktopAgentHost : IDisposable
     public event Action<double, double>? AudioLevelChanged;
     public event Action<bool>? VoiceDormancyChanged;
     public event Action<StyleAnswerAction>? AnswerStyleChanged;
+    /// <summary>
+    /// P1 #2: Raised strictly AFTER async voice start/stop/emergency-stop barriers finish so any deferred
+    /// runtime permission recovery presentation is reliably retried once truly idle!
+    /// </summary>
+    public event Action? IdleRecoveryCheckRequested;
 
     public TranscriptHudSnapshot CurrentTranscriptFeedback =>
         _session?.TranscriptFeedback.Snapshot ?? default;
@@ -201,7 +206,8 @@ public sealed class DesktopAgentHost : IDisposable
     private void InvalidateDesktopFrames()
     {
         _accessCheck.Invalidate();
-        _onboarding.InvalidatePendingVerification();
+        // P1 #4: Desktop session lock/unlock/RDP reconnect invalidates prior positive WGC evidence!
+        _onboarding.InvalidateScreenVerification();
         ClearDesktopFrames();
     }
 
@@ -221,18 +227,22 @@ public sealed class DesktopAgentHost : IDisposable
         _onboarding.InvalidatePendingVerification();
     }
 
+    /// <summary>
+    /// P1 #3: Unified single source of truth — both the HUD menu "本机检查" and PermissionGuideWindow route
+    /// through <see cref="PermissionOnboardingCoordinator.VerifyPermissionsAsync"/> so permission state never splits!
+    /// </summary>
     internal async Task<string?> CheckLocalAccessAsync()
     {
         if (_disposed || _qaConfig is not null)
             return null;
         if (IsAccessCheckOrRecoveryBlocked)
             return "请在当前任务和语音结束后再做本机检查。";
-        LocalAccessProbeResult result = await _accessCheck
-            .RunStructuredAsync(_screenAccessEnabled, _targetMonitorHandle)
+        (OnboardingSnapshot snap, bool applied) = await _onboarding
+            .VerifyPermissionsDetailedAsync(_screenAccessEnabled)
             .ConfigureAwait(false);
-        if (!_disposed && ScreenAccessDenied)
-            ClearDesktopFrames();
-        return result.Superseded ? null : result.SummaryMessage;
+        if (_disposed || !applied)
+            return null;
+        return string.IsNullOrWhiteSpace(snap.StatusMessage) ? null : snap.StatusMessage;
     }
 
     public Task<OnboardingSnapshot> VerifyOnboardingPermissionsAsync(CancellationToken ct = default)
@@ -240,6 +250,23 @@ public sealed class DesktopAgentHost : IDisposable
         if (_disposed)
             return Task.FromResult(_onboarding.Snapshot);
         return _onboarding.VerifyPermissionsAsync(_screenAccessEnabled, ct);
+    }
+
+    /// <summary>
+    /// P1 #1: Safely switches to text-only mode by stopping any active/starting voice session and awaiting
+    /// teardown completion BEFORE marking <c>VoiceSkippedForTextOnly = true</c>!
+    /// </summary>
+    public async Task<OnboardingSnapshot> SkipVoiceForTextOnlyAsync()
+    {
+        if (_disposed)
+            return _onboarding.Snapshot;
+        if (_voiceActive || IsVoiceStartingOrStopping)
+        {
+            await StopVoiceAsync(clearDesktopAnnotations: false, stopReason: "text_only_skip").ConfigureAwait(false);
+            if (_disposed || _voiceActive || IsVoiceStartingOrStopping)
+                return _onboarding.Snapshot;
+        }
+        return _onboarding.SkipVoiceForTextOnly();
     }
 
     private async Task<LocalAccessProbeResult> RunOnboardingAccessProbeAsync(bool includeScreen, CancellationToken ct)
@@ -252,12 +279,14 @@ public sealed class DesktopAgentHost : IDisposable
                 string.Empty,
                 Superseded: true);
         }
+        // P1 #5: Busy rejection returns SkippedBusy=true without touching existing Screen/Microphone denial facts!
         if (IsAccessCheckOrRecoveryBlocked)
         {
             return new LocalAccessProbeResult(
-                LocalScreenProbeState.Unavailable,
-                LocalMicrophoneProbeState.Unavailable,
-                "请在当前任务和语音结束后再做本机检查。");
+                LocalScreenProbeState.Unknown,
+                LocalMicrophoneProbeState.Unknown,
+                "请在当前任务和语音结束后再做本机检查。",
+                SkippedBusy: true);
         }
         LocalAccessProbeResult result = await _accessCheck
             .RunStructuredAsync(includeScreen, _targetMonitorHandle, ct)
@@ -621,8 +650,15 @@ public sealed class DesktopAgentHost : IDisposable
         get => _targetMonitorHandle;
         set
         {
-            CancelAccessCheck();
-            _targetMonitorHandle = value == 0 ? null : value;
+            nint? normalized = value == 0 ? null : value;
+            bool monitorChanged = _targetMonitorHandle != normalized;
+            _accessCheck.Invalidate();
+            // P1 #4: Switching target display revokes prior display's positive WGC Verified evidence!
+            if (monitorChanged)
+                _onboarding.InvalidateScreenVerification();
+            else
+                _onboarding.InvalidatePendingVerification();
+            _targetMonitorHandle = normalized;
             if (_desktop != null)
             {
                 _desktop.TargetMonitorHandle = _targetMonitorHandle;
@@ -880,6 +916,8 @@ public sealed class DesktopAgentHost : IDisposable
         finally
         {
             Interlocked.Decrement(ref _voiceStartingCount);
+            if (!_disposed)
+                IdleRecoveryCheckRequested?.Invoke();
         }
     }
 
@@ -1451,6 +1489,13 @@ public sealed class DesktopAgentHost : IDisposable
                 }
                 cts?.Dispose();
             });
+            Task publishedStopTask = _stopVoiceTask;
+            // P1 #2: Fire IdleRecoveryCheckRequested strictly AFTER _stopVoiceTask completes (IsCompleted == true)!
+            _ = publishedStopTask.ContinueWith(
+                _ => { if (!_disposed) IdleRecoveryCheckRequested?.Invoke(); },
+                CancellationToken.None,
+                TaskContinuationOptions.ExecuteSynchronously,
+                TaskScheduler.Default);
         }
 
         try
@@ -1720,6 +1765,8 @@ public sealed class DesktopAgentHost : IDisposable
         TryFlushHtmlReplay();
         if (StillOwnsEpoch())
             RaiseSnapshot("已紧急停止，所有按住的键位已释放");
+        if (!_disposed)
+            IdleRecoveryCheckRequested?.Invoke();
     }
 
     public Task ClearOverlaysAsync()

@@ -661,6 +661,42 @@ public sealed class SingleTrackVoiceCoordinator : IDisposable
             return _plan.IsUnconfirmedForEpoch((ulong)turnEpoch);
     }
 
+    /// <summary>
+    /// P1 #6: Rolls back a speculatively pre-bound Idle plan when host turn adoption fails (e.g. editor gained
+    /// focus / IME started composing between router await and adoption), strictly gated on exact expected epoch,
+    /// and optionally restores unconfirmed/Wait segments into <see cref="_feed"/> when still empty so nothing is lost!
+    /// </summary>
+    public void RollbackUnadoptedIdleRun(
+        long expectedPlanEpoch,
+        IReadOnlyList<SingleTrackPlan.GoalSegment>? segmentsToRestore = null)
+    {
+        if (expectedPlanEpoch < 0)
+            return;
+        ulong expected = (ulong)expectedPlanEpoch;
+        double now = _clock();
+        lock (_gate)
+        {
+            if (_disposed)
+                return;
+            if (_plan.IsActive && _plan.TurnEpoch == expected)
+                _plan.ClearGoal();
+            if (segmentsToRestore is { Count: > 0 } && _feed.IsEmpty)
+            {
+                for (int i = 0; i < segmentsToRestore.Count; i++)
+                {
+                    SingleTrackPlan.GoalSegment seg = segmentsToRestore[i];
+                    if (string.IsNullOrWhiteSpace(seg.Text))
+                        continue;
+                    if (seg.SpeechConfirmed)
+                        _ = _feed.IngestFinal(seg.Text, seg.UtteranceId, now);
+                    else
+                        _ = _feed.IngestPartial(seg.Text, seg.UtteranceId, now);
+                }
+                _feed.MarkEvaluated(_feed.Revision);
+            }
+        }
+    }
+
     public void BindActiveTurnPlan(
         string goal,
         long actualTurnEpoch,

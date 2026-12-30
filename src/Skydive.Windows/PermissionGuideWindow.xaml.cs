@@ -153,9 +153,17 @@ public partial class PermissionGuideWindow : Window
     private async void OnOpenMicSettingsClicked(object sender, RoutedEventArgs e) =>
         await _openPrivacySettings("ms-settings:privacy-microphone");
 
-    private void OnSkipVoiceClicked(object sender, RoutedEventArgs e)
+    private async void OnSkipVoiceClicked(object sender, RoutedEventArgs e)
     {
-        _ = _host.Onboarding.SkipVoiceForTextOnly();
+        SkipVoiceButton.IsEnabled = false;
+        try
+        {
+            _ = await _host.SkipVoiceForTextOnlyAsync();
+        }
+        finally
+        {
+            ApplySnapshot(_host.Onboarding.Snapshot);
+        }
     }
 
     private void OnContinueClicked(object sender, RoutedEventArgs e)

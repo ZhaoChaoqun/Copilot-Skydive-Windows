@@ -244,6 +244,87 @@ internal static class V180PermissionsOnboardingAndRouterWiringTests
 
         check(blockedWhileComposing && ranOnFinal,
             $"v1.80 #190: IsTextComposingProvider blocks unconfirmed Partial Idle.Run ({blockedWhileComposing}) and allows confirmed Final ({ranOnFinal})");
+
+        // R1 P1 #4 + P1 #5 + P1 #6 + P1 #7 regressions:
+        // (a) P1 #4: InvalidateScreenVerification revokes prior positive Verified evidence on display/session switch!
+        var dispCoord = new PermissionOnboardingCoordinator(
+            new InMemoryStore(),
+            (_, _) => Task.FromResult(new LocalAccessProbeResult(LocalScreenProbeState.Verified, LocalMicrophoneProbeState.DeviceFoundUnverified, "ok")));
+        _ = await dispCoord.VerifyPermissionsAsync(includeScreen: true).ConfigureAwait(false);
+        bool readyBeforeSwitch = dispCoord.Snapshot.CanComplete;
+        dispCoord.InvalidateScreenVerification();
+        bool revokedAfterSwitch = dispCoord.Snapshot.ScreenState == LocalScreenProbeState.Unknown &&
+                                  !dispCoord.Snapshot.CanComplete &&
+                                  dispCoord.Snapshot.Step == OnboardingStep.Permissions;
+
+        // (b) P1 #5: SkippedBusy preserves confirmed Microphone Denied & Recovery step (never overwrites with Unavailable)!
+        var busyCoord = new PermissionOnboardingCoordinator(
+            new InMemoryStore { State = new OnboardingPersistedState(1, Completed: true, VoiceSkippedForTextOnly: false) },
+            (_, _) => Task.FromResult(new LocalAccessProbeResult(LocalScreenProbeState.Unknown, LocalMicrophoneProbeState.Unknown, "busy", SkippedBusy: true)));
+        busyCoord.ReportRuntimeRevocation(OnboardingPermissionKind.Microphone, "denied");
+        _ = await busyCoord.VerifyPermissionsAsync(includeScreen: true).ConfigureAwait(false);
+        bool busyPreservedDenied = busyCoord.Snapshot.MicrophoneState == LocalMicrophoneProbeState.Denied &&
+                                   busyCoord.Snapshot.Step == OnboardingStep.Recovery &&
+                                   busyCoord.Snapshot.MissingPermissions.HasFlag(OnboardingPermissionKind.Microphone);
+
+        // (c) P1 #6: Late IsTextComposing flip during async router await rolls back speculative Idle plan & preserves Wait segment!
+        int lateCalls = 0;
+        var lateRouteEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var lateRouteRelease = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        bool lateComposing = false;
+        using var lateSession = new AgentSession(
+            new SimpleModel(_ => { Interlocked.Increment(ref lateCalls); return Task.FromResult("say \"OK\"\ndone\n"); }),
+            SkydiveWireProtocol.Default,
+            new SimpleDesktop(),
+            new SimpleOverlay(),
+            NullTelemetrySink.Instance,
+            new SimpleArchive(),
+            new SimpleMemory(),
+            new AgentSessionOptions { EnableInterCommandPacing = false, VoiceHoldEnabled = false });
+        lateSession.IsTextComposingProvider = () => lateComposing;
+        int lateRouteCount = 0;
+        lateSession.VoiceRouterOverrideForTesting = async (_, _, ct) =>
+        {
+            if (Interlocked.Increment(ref lateRouteCount) == 1)
+            {
+                lateRouteEntered.TrySetResult();
+                await lateRouteRelease.Task.WaitAsync(ct).ConfigureAwait(false);
+            }
+            return new VoiceRouterVerdict(SemanticVoiceRouteDecision.Run, new Dictionary<SemanticVoiceRouteDecision, double>(), 0.0);
+        };
+        lateSession.OnVoiceSessionStarted();
+        lateSession.OnVoiceSpeechStarted("u-late-ime");
+        lateSession.OnVoicePartialTranscript("帮我查一下", "u-late-ime", Near, identityVerified: true);
+        await lateRouteEntered.Task.WaitAsync(TimeSpan.FromSeconds(3)).ConfigureAwait(false);
+        lateComposing = true; // User starts typing AFTER CaptureState sampled false, BEFORE adoption!
+        lateRouteRelease.TrySetResult();
+        await lateSession.VoiceCoordinatorForTesting.WhenIdle.WaitAsync(TimeSpan.FromSeconds(3)).ConfigureAwait(false);
+        bool lateRejectedAndRolledBack =
+            Volatile.Read(ref lateCalls) == 0 &&
+            !lateSession.HasActiveTurn &&
+            string.IsNullOrEmpty(lateSession.VoiceCoordinatorForTesting.ActivePlanGoal) &&
+            lateSession.VoiceCoordinatorForTesting.PendingFeedText.Contains("帮我查一下", StringComparison.Ordinal);
+
+        // (d) P1 #7: settings.json and vfs/ directories are recognized as existing user artifacts!
+        string migRoot1 = Path.Combine(Path.GetTempPath(), $"skydive-mig-settings-{Guid.NewGuid():N}");
+        string migRoot2 = Path.Combine(Path.GetTempPath(), $"skydive-mig-vfs-{Guid.NewGuid():N}");
+        bool recognizedCanonicalPaths;
+        try
+        {
+            Directory.CreateDirectory(migRoot1);
+            File.WriteAllText(Path.Combine(migRoot1, "settings.json"), "{}");
+            Directory.CreateDirectory(Path.Combine(migRoot2, "vfs"));
+            recognizedCanonicalPaths = FileOnboardingStateStore.HasExistingUserArtifacts(migRoot1) &&
+                                       FileOnboardingStateStore.HasExistingUserArtifacts(migRoot2);
+        }
+        finally
+        {
+            try { if (Directory.Exists(migRoot1)) Directory.Delete(migRoot1, true); } catch { }
+            try { if (Directory.Exists(migRoot2)) Directory.Delete(migRoot2, true); } catch { }
+        }
+
+        check(readyBeforeSwitch && revokedAfterSwitch && busyPreservedDenied && lateRejectedAndRolledBack && recognizedCanonicalPaths,
+            $"v1.80 R1 P1s: displayRevoke={readyBeforeSwitch}/{revokedAfterSwitch}, busyKeepsDenied={busyPreservedDenied}, lateImeRollback={lateRejectedAndRolledBack}, canonicalUpgradePaths={recognizedCanonicalPaths}");
     }
 
     private sealed class InMemoryStore : IOnboardingStateStore

@@ -43,7 +43,8 @@ public sealed record LocalAccessProbeResult(
     LocalMicrophoneProbeState Microphone,
     string SummaryMessage,
     bool Superseded = false,
-    bool TimedOut = false);
+    bool TimedOut = false,
+    bool SkippedBusy = false);
 
 /// <summary>
 /// Strictly minimal persisted onboarding preferences — NEVER stores permission grant status,
@@ -94,20 +95,32 @@ public sealed class FileOnboardingStateStore : IOnboardingStateStore
 
     public static bool HasExistingUserArtifacts(string? baseDirectory = null)
     {
-        string dir = string.IsNullOrWhiteSpace(baseDirectory)
-            ? Path.Combine(
+        if (string.IsNullOrWhiteSpace(baseDirectory))
+        {
+            // P1 #7: Reuse canonical storage paths (ClickEffectPreferencesStore.DefaultSettingsFilePath,
+            // VFSMemoryStore.DefaultRootDirectory / LegacyRootDirectory / LegacyDotCopilotRootDirectory)
+            // so upgrading users with real settings.json or vfs/ are NEVER misclassified as brand-new installs!
+            string defaultDir = Path.Combine(
                 Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-                "CopilotSkydive")
-            : baseDirectory;
+                "CopilotSkydive");
+            return File.Exists(ClickEffectPreferencesStore.DefaultSettingsFilePath) ||
+                   Directory.Exists(VFSMemoryStore.DefaultRootDirectory) ||
+                   Directory.Exists(VFSMemoryStore.LegacyRootDirectory) ||
+                   Directory.Exists(VFSMemoryStore.LegacyDotCopilotRootDirectory) ||
+                   File.Exists(Path.Combine(defaultDir, ".env")) ||
+                   File.Exists(Path.Combine(defaultDir, "speaker-profiles.json")) ||
+                   Directory.Exists(Path.Combine(defaultDir, "history"));
+        }
 
-        if (!Directory.Exists(dir))
+        if (!Directory.Exists(baseDirectory))
             return false;
 
-        return File.Exists(Path.Combine(dir, ".env")) ||
-               File.Exists(Path.Combine(dir, "overlay-settings.json")) ||
-               File.Exists(Path.Combine(dir, "speaker-profiles.json")) ||
-               Directory.Exists(Path.Combine(dir, "memory")) ||
-               Directory.Exists(Path.Combine(dir, "history"));
+        return File.Exists(Path.Combine(baseDirectory, ".env")) ||
+               File.Exists(Path.Combine(baseDirectory, "settings.json")) ||
+               File.Exists(Path.Combine(baseDirectory, "speaker-profiles.json")) ||
+               Directory.Exists(Path.Combine(baseDirectory, "vfs")) ||
+               Directory.Exists(Path.Combine(baseDirectory, "memory")) ||
+               Directory.Exists(Path.Combine(baseDirectory, "history"));
     }
 
     public OnboardingPersistedState? TryLoad()
@@ -288,11 +301,14 @@ public sealed class PermissionOnboardingCoordinator : IDisposable
             SnapshotChanged?.Invoke(snap);
     }
 
+    public async Task<OnboardingSnapshot> VerifyPermissionsAsync(bool includeScreen, CancellationToken ct = default) =>
+        (await VerifyPermissionsDetailedAsync(includeScreen, ct).ConfigureAwait(false)).Snapshot;
+
     /// <summary>
     /// Runs one single-flight, generation-fenced local probe via the host's canonical <c>LocalAccessCheck</c>.
-    /// Positive WGC verification is required to mark screen ready (<c>Unavailable</c> never satisfies Ready).
+    /// Returns <c>Applied = false</c> when the probe was superseded/cancelled so callers never display stale text.
     /// </summary>
-    public async Task<OnboardingSnapshot> VerifyPermissionsAsync(bool includeScreen, CancellationToken ct = default)
+    public async Task<(OnboardingSnapshot Snapshot, bool Applied)> VerifyPermissionsDetailedAsync(bool includeScreen, CancellationToken ct = default)
     {
         CancellationTokenSource? previousCts;
         CancellationTokenSource currentCts;
@@ -303,7 +319,7 @@ public sealed class PermissionOnboardingCoordinator : IDisposable
         lock (_gate)
         {
             if (_disposed)
-                return BuildSnapshotLocked();
+                return (BuildSnapshotLocked(), false);
 
             previousCts = _activeVerifyCts;
             currentCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
@@ -351,18 +367,28 @@ public sealed class PermissionOnboardingCoordinator : IDisposable
         }
 
         OnboardingSnapshot? endSnap = null;
+        bool applied = false;
         lock (_gate)
         {
             if (_disposed ||
                 _onboardingGeneration != capturedOnboardGen ||
                 _verificationGeneration != capturedVerifyGen)
             {
-                return BuildSnapshotLocked();
+                return (BuildSnapshotLocked(), false);
             }
 
             _isVerifying = false;
             if (result.Superseded)
             {
+                endSnap = BuildSnapshotLocked();
+            }
+            else if (result.SkippedBusy)
+            {
+                // P1 #5: Busy rejection did NOT run a probe — preserve existing ScreenState, MicrophoneState,
+                // MissingPermissions, and Step intact (never overwrite confirmed Denied with Unavailable)!
+                if (!string.IsNullOrWhiteSpace(result.SummaryMessage))
+                    _statusMessage = result.SummaryMessage;
+                applied = true;
                 endSnap = BuildSnapshotLocked();
             }
             else
@@ -382,16 +408,27 @@ public sealed class PermissionOnboardingCoordinator : IDisposable
 
                 _statusMessage = result.SummaryMessage;
                 RecomputeStepLocked();
+                applied = true;
                 endSnap = BuildSnapshotLocked();
             }
         }
 
         if (endSnap is not null)
             SnapshotChanged?.Invoke(endSnap);
-        return endSnap ?? Snapshot;
+        return (endSnap ?? Snapshot, applied);
     }
 
-    public void InvalidatePendingVerification()
+    public void InvalidatePendingVerification() =>
+        InvalidateVerificationCore(clearVerifiedScreenEvidence: false);
+
+    /// <summary>
+    /// P1 #4: Invalidates pending verification AND revokes prior positive WGC <see cref="LocalScreenProbeState.Verified"/>
+    /// evidence when switching target displays or desktop sessions so an unverified display cannot inherit another display's Ready state!
+    /// </summary>
+    public void InvalidateScreenVerification() =>
+        InvalidateVerificationCore(clearVerifiedScreenEvidence: true);
+
+    private void InvalidateVerificationCore(bool clearVerifiedScreenEvidence)
     {
         CancellationTokenSource? previousCts;
         OnboardingSnapshot? snap = null;
@@ -402,11 +439,16 @@ public sealed class PermissionOnboardingCoordinator : IDisposable
             previousCts = _activeVerifyCts;
             _activeVerifyCts = null;
             _verificationGeneration++;
-            if (_isVerifying)
+            bool changed = _isVerifying;
+            _isVerifying = false;
+            if (clearVerifiedScreenEvidence && _screenState == LocalScreenProbeState.Verified)
             {
-                _isVerifying = false;
-                snap = BuildSnapshotLocked();
+                _screenState = LocalScreenProbeState.Unknown;
+                RecomputeStepLocked();
+                changed = true;
             }
+            if (changed)
+                snap = BuildSnapshotLocked();
         }
         CancelQuietly(previousCts);
         _cancelActiveProbe?.Invoke();

@@ -125,7 +125,7 @@ public partial class HudWindow : Window
         TextCompositionManager.AddPreviewTextInputUpdateHandler(Draft, (_, e) => { _isImeComposing = !string.IsNullOrEmpty(e.TextComposition?.CompositionText); SyncTextComposingState(); });
         TextCompositionManager.AddPreviewTextInputHandler(Draft, (_, _) => { _isImeComposing = false; SyncTextComposingState(); });
         Draft.GotKeyboardFocus += (_, _) => SyncTextComposingState();
-        Draft.LostKeyboardFocus += (_, _) => { _isImeComposing = false; SyncTextComposingState(); };
+        Draft.LostKeyboardFocus += (_, _) => { _isImeComposing = false; SyncTextComposingState(); TryFlushDeferredOnboardingRecovery(); };
         StateChanged += (_, _) =>
         {
             if (WindowState == WindowState.Minimized)
@@ -308,8 +308,48 @@ public partial class HudWindow : Window
         _tray.ExitRequested += () => Dispatcher.InvokeAsync(Close);
 
         _agentHost.Onboarding.RecoveryRequested += OnOnboardingRecoveryRequested;
+        _agentHost.IdleRecoveryCheckRequested += OnHostIdleRecoveryCheckRequested;
         if (_agentHost.Onboarding.Snapshot.ShouldPresentOnStartup && !_agentHost.IsAccessCheckOrRecoveryBlocked)
-            _ = Dispatcher.InvokeAsync(() => ShowPermissionGuideWindow(activate: true), DispatcherPriority.Background);
+        {
+            // P1 #7: Automatic startup presentation re-verifies idle + non-editing state and NEVER steals focus!
+            _ = Dispatcher.InvokeAsync(() =>
+            {
+                if (_agentHost is { IsAccessCheckOrRecoveryBlocked: false } &&
+                    !_isImeComposing &&
+                    !Draft.IsKeyboardFocusWithin &&
+                    _agentHost.Onboarding.Snapshot.ShouldPresentOnStartup)
+                {
+                    ShowPermissionGuideWindow(activate: false);
+                }
+            }, DispatcherPriority.Background);
+        }
+    }
+
+    private void OnHostIdleRecoveryCheckRequested()
+    {
+        if (Dispatcher.HasShutdownStarted)
+            return;
+        _ = Dispatcher.InvokeAsync(TryFlushDeferredOnboardingRecovery);
+    }
+
+    private void TryFlushDeferredOnboardingRecovery()
+    {
+        if (!_pendingOnboardingRecovery ||
+            _agentHost is not { IsAccessCheckOrRecoveryBlocked: false } ||
+            _isImeComposing ||
+            Draft.IsKeyboardFocusWithin)
+        {
+            return;
+        }
+        if (_agentHost.Onboarding.Snapshot.Step == OnboardingStep.Recovery)
+        {
+            _pendingOnboardingRecovery = false;
+            ShowPermissionGuideWindow(activate: false);
+        }
+        else
+        {
+            _pendingOnboardingRecovery = false;
+        }
     }
 
     private void SyncTextComposingState()
@@ -328,8 +368,8 @@ public partial class HudWindow : Window
         {
             if (_agentHost is null || snapshot.Step != OnboardingStep.Recovery)
                 return;
-            // Codex P1 #5: NEVER steal foreground focus while a turn or voice lifecycle is active; defer until idle!
-            if (_agentHost.IsAccessCheckOrRecoveryBlocked)
+            // Codex P1 #5/#7: NEVER steal foreground focus while a turn, voice lifecycle, or HUD editor composing is active; defer until idle!
+            if (_agentHost.IsAccessCheckOrRecoveryBlocked || _isImeComposing || Draft.IsKeyboardFocusWithin)
             {
                 _pendingOnboardingRecovery = true;
                 return;
@@ -467,13 +507,7 @@ public partial class HudWindow : Window
         _agentBusy = snapshot.State is AgentSessionState.Thinking or AgentSessionState.Executing or AgentSessionState.Observing;
         _agentVoiceActive = snapshot.VoiceActive;
 
-        if (_pendingOnboardingRecovery &&
-            _agentHost is { IsAccessCheckOrRecoveryBlocked: false } &&
-            _agentHost.Onboarding.Snapshot.Step == OnboardingStep.Recovery)
-        {
-            _pendingOnboardingRecovery = false;
-            ShowPermissionGuideWindow(activate: false);
-        }
+        TryFlushDeferredOnboardingRecovery();
 
         // PR #59 + #65 + #127: Status Pill shows ONLY concise command labels while executing,
         // and clears stale command titles immediately when entering Thinking/Observing (continuation or recheck)
@@ -1906,7 +1940,10 @@ public partial class HudWindow : Window
         _hotKeys?.Dispose();
         _hotKeys = null;
         if (_agentHost is not null)
+        {
             _agentHost.Onboarding.RecoveryRequested -= OnOnboardingRecoveryRequested;
+            _agentHost.IdleRecoveryCheckRequested -= OnHostIdleRecoveryCheckRequested;
+        }
         if (_permissionGuideWindow is not null)
         {
             try { _permissionGuideWindow.Close(); } catch { }
