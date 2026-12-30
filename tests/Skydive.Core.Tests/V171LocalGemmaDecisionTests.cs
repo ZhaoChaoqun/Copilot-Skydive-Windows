@@ -478,13 +478,22 @@ internal static class V171LocalGemmaDecisionTests
             check(r1.HasScores && !r2.HasScores && r2.AbstainReason == "invalid_local_completion" && r3.HasScores && srvSwap.HealthCalls == 2,
                 $"v1.71 R2: silent llama-server model swap invalidates cached setup/slots and re-runs /health+/tokenize+/apply-template (r1={r1.HasScores}, r2={r2.AbstainReason}, r3={r3.HasScores}, health={srvSwap.HealthCalls})");
         }
+
+        // R3: allowSetup=false abstains synchronously without calling /health when setup is not cached!
+        var srvNoSetup = new FakeLlamaServer();
+        using (var noSetupClient = new LlamaGemmaDecisionClient(new Uri("http://127.0.0.1:8088/"), srvNoSetup.CreateHandler()))
+        {
+            var res = await noSetupClient.ClassifyAsync("打开设置", "Explorer", "idle", allowSetup: false);
+            check(!res.HasScores && res.AbstainReason == "local_server_unreachable" && srvNoSetup.HealthCalls == 0 && srvNoSetup.CompletionCalls == 0,
+                $"v1.71 R3: ClassifyAsync(allowSetup:false) abstains synchronously with zero /health or /completion calls when setup cache is empty");
+        }
     }
 
     private sealed class StubLocalPredictor(Func<string, string, string, CancellationToken, Task<LocalDecisionOutcome>> classifyAsync) : ILocalDecisionPredictor
     {
         public Task<string?> EnsureSetupAsync(CancellationToken ct = default) => Task.FromResult<string?>(null);
         public Task WarmUpAsync(CancellationToken ct = default) => Task.CompletedTask;
-        public Task<LocalDecisionOutcome> ClassifyAsync(string partialTranscript, string frontmostApp, string activeTurnStatus, CancellationToken ct = default) =>
+        public Task<LocalDecisionOutcome> ClassifyAsync(string partialTranscript, string frontmostApp, string activeTurnStatus, CancellationToken ct = default, bool allowSetup = true) =>
             classifyAsync(partialTranscript, frontmostApp, activeTurnStatus, ct);
         public Task<LocalHandoffVerdict> VerifyEarlyHandoffCompatibilityAsync(string dispatchedPartial, string finalTranscript, CancellationToken ct = default) =>
             Task.FromResult(LocalHandoffVerdict.Abstain("unused"));

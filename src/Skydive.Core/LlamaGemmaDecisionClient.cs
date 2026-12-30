@@ -44,7 +44,7 @@ internal interface ILocalDecisionPredictor : IDisposable
 {
     Task WarmUpAsync(CancellationToken ct = default);
     Task<string?> EnsureSetupAsync(CancellationToken ct = default);
-    Task<LocalDecisionOutcome> ClassifyAsync(string partialTranscript, string frontmostApp, string activeTurnStatus, CancellationToken ct = default);
+    Task<LocalDecisionOutcome> ClassifyAsync(string partialTranscript, string frontmostApp, string activeTurnStatus, CancellationToken ct = default, bool allowSetup = true);
     Task<LocalHandoffVerdict> VerifyEarlyHandoffCompatibilityAsync(string dispatchedPartial, string finalTranscript, CancellationToken ct = default);
 }
 
@@ -429,12 +429,18 @@ internal sealed class LlamaGemmaDecisionClient : ILocalDecisionPredictor
         string partialTranscript,
         string frontmostApp,
         string activeTurnStatus,
-        CancellationToken ct = default)
+        CancellationToken ct = default,
+        bool allowSetup = true)
     {
+        SetupData? readySetup = null;
         lock (_gate)
         {
             if (_disposed)
                 return LocalDecisionOutcome.Abstain("cancelled");
+            if (_setupTask is { } existing && existing.Task.IsCompletedSuccessfully)
+                readySetup = existing.Task.Result;
+            else if (!allowSetup)
+                return LocalDecisionOutcome.Abstain("local_server_unreachable");
             _activeClassifications++;
         }
 
@@ -443,7 +449,7 @@ internal sealed class LlamaGemmaDecisionClient : ILocalDecisionPredictor
             if (!ct.IsCancellationRequested)
                 PreemptWarmUp();
 
-            SetupData setup = await GetOrCreateSetupAsync(ct).ConfigureAwait(false);
+            SetupData setup = readySetup ?? await GetOrCreateSetupAsync(ct).ConfigureAwait(false);
             ct.ThrowIfCancellationRequested();
 
             string stateJson = EncodeStateJson(activeTurnStatus, frontmostApp, partialTranscript);
@@ -544,7 +550,7 @@ internal sealed class LlamaGemmaDecisionClient : ILocalDecisionPredictor
                 throw new LocalProtocolException("invalid_local_completion");
             }
 
-            EnsureCompletionModelMatchesSetup(doc.RootElement, setup.SetupId);
+            CommitCompletionForSetup(doc.RootElement, setup.SetupId, slotToMarkWarmed: null, forWarmUp: false, warmUpFlightId: null);
 
             double sameProb = Math.Clamp(yesProb / (yesProb + noProb), 0.0, 1.0);
             return sameProb >= HandoffCompatibilityThreshold
@@ -618,13 +624,7 @@ internal sealed class LlamaGemmaDecisionClient : ILocalDecisionPredictor
                 throw new LocalProtocolException("invalid_local_completion");
             }
 
-            EnsureCompletionModelMatchesSetup(doc.RootElement, setup.SetupId);
-
-            lock (_gate)
-            {
-                if (!forWarmUp || (_warmUpFlight is { } active && active.Id == warmUpFlightId))
-                    _warmedSlots.Add(slot);
-            }
+            CommitCompletionForSetup(doc.RootElement, setup.SetupId, slotToMarkWarmed: slot, forWarmUp: forWarmUp, warmUpFlightId: warmUpFlightId);
 
             return CalibrateSlotProbability(slot, yesProb, noProb);
         }
@@ -636,44 +636,72 @@ internal sealed class LlamaGemmaDecisionClient : ILocalDecisionPredictor
             bool isCancel = ex is OperationCanceledException || ct.IsCancellationRequested;
             if (!forWarmUp && !isCancel)
             {
-                InvalidateCachedStateLocked();
+                InvalidateSetupGenerationLocked(setup.SetupId);
             }
             throw;
         }
     }
 
-    private void EnsureCompletionModelMatchesSetup(JsonElement root, Guid setupId)
+    private void CommitCompletionForSetup(
+        JsonElement root,
+        Guid setupId,
+        int? slotToMarkWarmed,
+        bool forWarmUp,
+        Guid? warmUpFlightId)
     {
-        if (root.ValueKind != JsonValueKind.Object ||
-            !root.TryGetProperty("model", out var modelEl) ||
-            modelEl.ValueKind != JsonValueKind.String)
+        string? model = null;
+        if (root.ValueKind == JsonValueKind.Object &&
+            root.TryGetProperty("model", out var modelEl) &&
+            modelEl.ValueKind == JsonValueKind.String)
         {
-            return;
+            string? candidate = modelEl.GetString();
+            if (!string.IsNullOrWhiteSpace(candidate))
+                model = candidate;
         }
-        string? model = modelEl.GetString();
-        if (string.IsNullOrWhiteSpace(model))
-            return;
 
+        // Single atomic lock: verify this setup generation is STILL current before updating model ID or _warmedSlots,
+        // preventing a late sibling slot or superseded warmup from writing stale state back after invalidation!
         lock (_gate)
         {
-            if (_observedModelSetupId != setupId || _observedModelId is null)
+            bool isCurrentSetup = _setupTask is { } cur &&
+                                  cur.Task.IsCompletedSuccessfully &&
+                                  cur.Task.Result.SetupId == setupId;
+            if (!isCurrentSetup)
             {
-                _observedModelSetupId = setupId;
-                _observedModelId = model;
+                if (!forWarmUp)
+                    throw new LocalProtocolException("invalid_local_completion");
                 return;
             }
-            if (!string.Equals(_observedModelId, model, StringComparison.Ordinal))
+
+            if (model is not null)
             {
-                InvalidateCachedStateUnsafe();
-                throw new LocalProtocolException("invalid_local_completion");
+                if (_observedModelSetupId != setupId || _observedModelId is null)
+                {
+                    _observedModelSetupId = setupId;
+                    _observedModelId = model;
+                }
+                else if (!string.Equals(_observedModelId, model, StringComparison.Ordinal))
+                {
+                    InvalidateCachedStateUnsafe();
+                    throw new LocalProtocolException("invalid_local_completion");
+                }
+            }
+
+            if (slotToMarkWarmed is { } slot &&
+                (!forWarmUp || (_warmUpFlight is { } active && active.Id == warmUpFlightId)))
+            {
+                _warmedSlots.Add(slot);
             }
         }
     }
 
-    private void InvalidateCachedStateLocked()
+    private void InvalidateSetupGenerationLocked(Guid setupId)
     {
         lock (_gate)
-            InvalidateCachedStateUnsafe();
+        {
+            if (_setupTask is { } cur && cur.Task.IsCompletedSuccessfully && cur.Task.Result.SetupId == setupId)
+                InvalidateCachedStateUnsafe();
+        }
     }
 
     private void InvalidateCachedStateUnsafe()

@@ -611,8 +611,9 @@ public sealed class CloudDecisionSidecar : IDisposable
                 sample.Chain.LastScored = sample.Text;
                 _inFlight = sample;
                 // Initiate flight atomically with _inFlight under _gate (mirroring ScoreAsync's _http.SendAsync),
-                // so Stop() can never salvage an un-dispatched sample or let ClassifyAsync launch after SpeechStopped.
-                flight = predictor.ClassifyAsync(sample.Text, app, "idle", liveCts.Token);
+                // with allowSetup: false so a concurrently invalidated setup abstains synchronously rather than
+                // starting an async re-setup after _inFlight is published.
+                flight = predictor.ClassifyAsync(sample.Text, app, "idle", liveCts.Token, allowSetup: false);
             }
         }
 
@@ -649,12 +650,6 @@ public sealed class CloudDecisionSidecar : IDisposable
                 return;
             }
 
-            if (_nowMs() > deadlineMs)
-            {
-                Record(sample, "timeout");
-                return;
-            }
-
             if (!outcome.HasScores)
             {
                 Record(sample, outcome.AbstainReason ?? "local_server_unreachable");
@@ -664,7 +659,7 @@ public sealed class CloudDecisionSidecar : IDisposable
             lock (_gate)
                 if (!ReferenceEquals(_latest, sample)) return;
             if (_foreground() == app)
-                Record(sample, null, outcome.Start, outcome.Cancel, app);
+                Record(sample, null, outcome.Start, outcome.Cancel, app, deadlineMs: deadlineMs);
             else
                 Record(sample, "desktop_changed");
         }
@@ -788,7 +783,7 @@ public sealed class CloudDecisionSidecar : IDisposable
         }
     }
 
-    private void Record(Sample sample, string? reason, double? start = null, double? cancel = null, string? app = null)
+    private void Record(Sample sample, string? reason, double? start = null, double? cancel = null, string? app = null, double? deadlineMs = null)
     {
         Proposal? proposal = null;
         lock (_gate)
@@ -801,6 +796,8 @@ public sealed class CloudDecisionSidecar : IDisposable
                 return;
             _lastDeliveredEvalSeq = sample.EvalSeq;
             double now = _nowMs();
+            if (reason is null && deadlineMs.HasValue && now >= deadlineMs.Value)
+                reason = "timeout";
             PruneExpiredPredecessorsLocked(sample.Chain, now);
             bool predecessorsUnchanged = PredecessorsMatchLocked(sample.Chain, sample.Predecessors);
             if (!predecessorsUnchanged && reason is null)
