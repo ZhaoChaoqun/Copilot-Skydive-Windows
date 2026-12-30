@@ -168,6 +168,132 @@ public sealed class DesktopEnvironmentAdapter : IDesktopEnvironment, IDisposable
             ScreenCaptureService.GetActiveMonitorHandle(CaptureService.TargetMonitorHandle, focus.WindowHandle);
     }
 
+    /// <summary>
+    /// Pure-Win32 (zero-UIA) atomic foreground focus observation with 3-state <see cref="FocusDisposition"/>
+    /// classification (macOS PR #142): rejects non-interactive desktops, distinguishes raw HWND PID from
+    /// UWP inner process sensitivity, checks <c>WS_EX_NOACTIVATE</c> / <c>IsWindowEnabled</c> strictly for
+    /// whitelisted passive candidates, and positively verifies original window continuity.
+    /// </summary>
+    public ForegroundFocusObservation? ObserveLiveForegroundFocus(int? expectedPid = null, nint? expectedWindowHandle = null)
+    {
+        if (!ActionGate.HasInteractiveDesktop())
+        {
+            return new ForegroundFocusObservation(
+                new FocusAppIdentity(0, string.Empty, string.Empty, 0),
+                FocusDisposition.Unknown,
+                new FocusOverlayEvidence(EvidenceAvailable: false),
+                ExpectedAppWindowHandle: 0);
+        }
+
+        nint fgHwnd = GetForegroundWindow();
+        if (fgHwnd == 0 || !IsWindow(fgHwnd))
+        {
+            return new ForegroundFocusObservation(
+                new FocusAppIdentity(0, string.Empty, string.Empty, 0),
+                FocusDisposition.Unknown,
+                new FocusOverlayEvidence(EvidenceAvailable: false),
+                ExpectedAppWindowHandle: 0);
+        }
+
+        if (GetWindowThreadProcessId(fgHwnd, out int rawPid) == 0 || rawPid <= 0)
+        {
+            return new ForegroundFocusObservation(
+                new FocusAppIdentity(0, string.Empty, string.Empty, fgHwnd),
+                FocusDisposition.Unknown,
+                new FocusOverlayEvidence(EvidenceAvailable: false),
+                ExpectedAppWindowHandle: 0);
+        }
+
+        if (rawPid == Environment.ProcessId)
+        {
+            return new ForegroundFocusObservation(
+                new FocusAppIdentity(rawPid, "Skydive.Windows", string.Empty, fgHwnd),
+                FocusDisposition.InteractiveOrSensitive,
+                new FocusOverlayEvidence(EvidenceAvailable: true, CandidateIsInteractive: true, OriginalWindowUnchanged: false),
+                ExpectedAppWindowHandle: 0);
+        }
+
+        string rawProc = ExternalAppTracker.ResolveProcessName(rawPid);
+        var (_, effectiveProc) = ExternalAppTracker.ResolveEffectiveApp(fgHwnd, rawPid);
+        string chosenProc = FocusDispositionClassifier.IsInteractiveOrSensitiveSystemProcess(rawProc)
+            ? rawProc
+            : FocusDispositionClassifier.IsInteractiveOrSensitiveSystemProcess(effectiveProc)
+                ? effectiveProc
+                : (!string.IsNullOrWhiteSpace(effectiveProc) ? effectiveProc : rawProc);
+
+        var classBuf = new System.Text.StringBuilder(128);
+        int classLen = GetClassNameW(fgHwnd, classBuf, classBuf.Capacity);
+        string className = classLen > 0 ? classBuf.ToString(0, classLen) : string.Empty;
+
+        Marshal.SetLastPInvokeError(0);
+        nint exStyle = GetWindowLongPtrCompat(fgHwnd, GWL_EXSTYLE);
+        int lastErr = Marshal.GetLastWin32Error();
+        bool evidenceAvailable = !(exStyle == 0 && lastErr != 0) && IsWindow(fgHwnd);
+
+        bool? candidateIsInteractive = null;
+        if (evidenceAvailable)
+        {
+            bool isNoActivate = ((long)exStyle & WS_EX_NOACTIVATE) != 0;
+            bool isEnabled = IsWindowEnabled(fgHwnd);
+            candidateIsInteractive = FocusDispositionClassifier.IsPassiveOverlayCandidate(chosenProc, className)
+                ? (!isNoActivate && isEnabled)
+                : true;
+        }
+
+        nint verifiedExpectedHwnd = expectedWindowHandle is { } explicitHwnd && explicitHwnd != 0
+            ? explicitHwnd
+            : (expectedPid is { } epLookup && epLookup > 0
+                ? AppTracker.LastRememberedExternalWindowHandleForPid(epLookup)
+                : 0);
+
+        bool? originalWindowUnchanged = null;
+        if (verifiedExpectedHwnd != 0)
+        {
+            if (expectedPid is { } epSame && epSame > 0 && rawPid == epSame && fgHwnd != verifiedExpectedHwnd)
+            {
+                // Same process switched foreground to a DIFFERENT window!
+                originalWindowUnchanged = false;
+            }
+            else if (IsWindow(verifiedExpectedHwnd) &&
+                     IsWindowVisible(verifiedExpectedHwnd) &&
+                     !IsIconic(verifiedExpectedHwnd) &&
+                     GetWindowThreadProcessId(verifiedExpectedHwnd, out int expWinPid) != 0 &&
+                     expWinPid > 0 &&
+                     (expectedPid is null or <= 0 || expWinPid == expectedPid.Value))
+            {
+                originalWindowUnchanged = true;
+            }
+            else
+            {
+                originalWindowUnchanged = false;
+            }
+        }
+        else if (expectedPid is { } epOnly && epOnly > 0 && rawPid == epOnly)
+        {
+            originalWindowUnchanged = true;
+        }
+
+        bool contradictory = GetForegroundWindow() != fgHwnd;
+        var identity = new FocusAppIdentity(rawPid, chosenProc, className, fgHwnd);
+        var evidence = new FocusOverlayEvidence(evidenceAvailable, candidateIsInteractive, originalWindowUnchanged, ContradictoryEvidence: contradictory);
+        FocusDisposition disposition = FocusDispositionClassifier.Classify(identity, evidence);
+
+        nint expectedAppWindowHandle = 0;
+        if (expectedPid is { } expPidFinal && expPidFinal > 0)
+        {
+            if (rawPid == expPidFinal)
+                expectedAppWindowHandle = fgHwnd;
+            else if (disposition == FocusDisposition.PassiveOverlay && verifiedExpectedHwnd != 0)
+                expectedAppWindowHandle = verifiedExpectedHwnd;
+        }
+        else
+        {
+            expectedAppWindowHandle = fgHwnd;
+        }
+
+        return new ForegroundFocusObservation(identity, disposition, evidence, expectedAppWindowHandle);
+    }
+
     public IReadOnlyList<string> HeldInputs => Actions.HeldInputs;
 
     /// <summary>Optional deterministic override for Windows Search launcher visibility tests (PR #32 Issue #29).</summary>
@@ -1116,7 +1242,12 @@ public sealed class DesktopEnvironmentAdapter : IDesktopEnvironment, IDisposable
 
     private const int DWMWA_CLOAKED = 14;
     private const uint GA_ROOT = 2;
+    private const int GWL_EXSTYLE = -20;
+    private const long WS_EX_NOACTIVATE = 0x08000000L;
     private delegate bool EnumWindowsCallback(nint hwnd, nint lParam);
+
+    private static nint GetWindowLongPtrCompat(nint hwnd, int index) =>
+        IntPtr.Size == 8 ? GetWindowLongPtrW(hwnd, index) : (nint)GetWindowLongW(hwnd, index);
 
     [StructLayout(LayoutKind.Sequential)]
     private struct NativePoint
@@ -1138,7 +1269,22 @@ public sealed class DesktopEnvironmentAdapter : IDesktopEnvironment, IDisposable
     private static extern int GetClassNameW(nint hwnd, System.Text.StringBuilder className, int maxCount);
 
     [DllImport("user32.dll", ExactSpelling = true)]
+    private static extern bool IsWindow(nint hwnd);
+
+    [DllImport("user32.dll", ExactSpelling = true)]
     private static extern bool IsWindowVisible(nint hwnd);
+
+    [DllImport("user32.dll", ExactSpelling = true)]
+    private static extern bool IsWindowEnabled(nint hwnd);
+
+    [DllImport("user32.dll", ExactSpelling = true)]
+    private static extern bool IsIconic(nint hwnd);
+
+    [DllImport("user32.dll", ExactSpelling = true, SetLastError = true)]
+    private static extern nint GetWindowLongPtrW(nint hwnd, int nIndex);
+
+    [DllImport("user32.dll", ExactSpelling = true, SetLastError = true)]
+    private static extern int GetWindowLongW(nint hwnd, int nIndex);
 
     [DllImport("user32.dll", ExactSpelling = true)]
     private static extern uint GetWindowThreadProcessId(nint hwnd, out int pid);

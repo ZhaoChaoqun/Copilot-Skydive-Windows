@@ -603,12 +603,29 @@ public sealed class RapidPressBurstWatchdog
             : "consecutive_visual_no_ops";
     }
 
+    public enum PreStepFocusDecisionKind
+    {
+        Proceed = 0,
+        PauseAndReverify = 1,
+        Abort = 2
+    }
+
+    public readonly record struct PreStepFocusDecision(
+        PreStepFocusDecisionKind Kind,
+        AbortDecision? Abort = null)
+    {
+        public static PreStepFocusDecision Proceed { get; } = new(PreStepFocusDecisionKind.Proceed);
+        public static PreStepFocusDecision PauseAndReverify { get; } = new(PreStepFocusDecisionKind.PauseAndReverify);
+        public static PreStepFocusDecision FromAbort(AbortDecision decision) => new(PreStepFocusDecisionKind.Abort, decision);
+    }
+
     public double NoOpThreshold { get; }
     public int MaxConsecutiveNoOps { get; }
     public double StreamNoDamageIntervalSeconds { get; }
 
     public bool IsActive { get; private set; }
     public int InitialPid { get; private set; }
+    public nint InitialWindowHandle { get; private set; }
     public int ExecutedSteps { get; private set; }
     public int ConsecutiveNoOps { get; private set; }
     public double? LastMaxBlockMad { get; private set; }
@@ -632,6 +649,7 @@ public sealed class RapidPressBurstWatchdog
     {
         IsActive = false;
         InitialPid = 0;
+        InitialWindowHandle = 0;
         ExecutedSteps = 0;
         ConsecutiveNoOps = 0;
         LastMaxBlockMad = null;
@@ -645,13 +663,15 @@ public sealed class RapidPressBurstWatchdog
         int initialPid,
         ThumbnailReading? initialReading,
         int priorExecutedSteps = 0,
-        double? nowSeconds = null)
+        double? nowSeconds = null,
+        nint initialWindowHandle = 0)
     {
         if (IsActive)
             return;
 
         IsActive = true;
         InitialPid = initialPid;
+        InitialWindowHandle = initialWindowHandle;
         ExecutedSteps = Math.Max(0, priorExecutedSteps);
         ConsecutiveNoOps = 0;
         LastMaxBlockMad = null;
@@ -659,6 +679,48 @@ public sealed class RapidPressBurstWatchdog
         _lastEvaluatedSequence = initialReading?.Sequence;
         _lastEvaluatedAtSeconds = nowSeconds ?? StreamThumbnailBuffer.MonotonicNowSeconds();
         _pendingAbortReason = null;
+    }
+
+    /// <summary>
+    /// 3-state focus-aware pre-step evaluation (macOS PR #142):
+    /// pauses for bounded re-verification on <see cref="FocusDisposition.PassiveOverlay"/>,
+    /// <see cref="FocusDisposition.Unknown"/>, or <c>currentPid &lt;= 0</c>, and aborts immediately on
+    /// cross-app PID change OR same-PID different-HWND switch!
+    /// </summary>
+    public PreStepFocusDecision EvaluatePreStepFocus(
+        int currentPid,
+        FocusDisposition currentDisposition,
+        nint currentWindowHandle,
+        int queuedPressCountIncludingCurrent)
+    {
+        if (!IsActive || queuedPressCountIncludingCurrent <= 0)
+            return PreStepFocusDecision.Proceed;
+
+        int totalBurst = ExecutedSteps + queuedPressCountIncludingCurrent;
+        if (totalBurst < MinimumBurstLength)
+            return PreStepFocusDecision.Proceed;
+
+        if (_pendingAbortReason is { } pendingReason)
+            return PreStepFocusDecision.FromAbort(MakeAbortDecision(pendingReason, queuedPressCountIncludingCurrent));
+
+        if (currentPid <= 0 || currentDisposition is FocusDisposition.PassiveOverlay or FocusDisposition.Unknown)
+            return PreStepFocusDecision.PauseAndReverify;
+
+        if (InitialPid > 0 && currentPid != InitialPid)
+        {
+            _pendingAbortReason = RapidPressBurstAbortReason.ForegroundAppChanged;
+            return PreStepFocusDecision.FromAbort(MakeAbortDecision(
+                RapidPressBurstAbortReason.ForegroundAppChanged, queuedPressCountIncludingCurrent));
+        }
+
+        if (InitialWindowHandle != 0 && currentWindowHandle != 0 && currentWindowHandle != InitialWindowHandle)
+        {
+            _pendingAbortReason = RapidPressBurstAbortReason.ForegroundAppChanged;
+            return PreStepFocusDecision.FromAbort(MakeAbortDecision(
+                RapidPressBurstAbortReason.ForegroundAppChanged, queuedPressCountIncludingCurrent));
+        }
+
+        return PreStepFocusDecision.Proceed;
     }
 
     public AbortDecision? CheckPreStepAbort(int currentPid, int queuedPressCountIncludingCurrent)
@@ -687,7 +749,8 @@ public sealed class RapidPressBurstWatchdog
         ThumbnailReading? reading,
         double? stepStartedAtSeconds = null,
         double? nowSeconds = null,
-        int remainingQueuedPressCount = 0)
+        int remainingQueuedPressCount = 0,
+        nint currentWindowHandle = 0)
     {
         if (!IsActive)
             return null;
@@ -696,8 +759,10 @@ public sealed class RapidPressBurstWatchdog
         ExecutedSteps++;
         int totalBurst = ExecutedSteps + Math.Max(0, remainingQueuedPressCount);
 
-        // Tier 1: 1-step immediate abort on foreground external app PID change.
-        if (InitialPid > 0 && currentPid > 0 && currentPid != InitialPid)
+        // Tier 1: 1-step immediate abort on foreground external app PID or same-PID window change.
+        bool pidChanged = InitialPid > 0 && currentPid > 0 && currentPid != InitialPid;
+        bool hwndChanged = InitialWindowHandle != 0 && currentWindowHandle != 0 && currentWindowHandle != InitialWindowHandle;
+        if (pidChanged || hwndChanged)
         {
             _pendingAbortReason = RapidPressBurstAbortReason.ForegroundAppChanged;
             if (remainingQueuedPressCount > 0 && totalBurst >= MinimumBurstLength)

@@ -33,27 +33,7 @@ public sealed class ActionGate
     private const int SM_CYVIRTUALSCREEN = 79;
     private const int UiaFocusTimeoutMs = 300;
 
-    // Sensitive authentication, OS security/lock screens, and password managers only.
-    // Normal user apps (Edge, Chrome, VS Code, Notepad, Office, Calculator, Explorer, Terminal) are allowed.
-    private static readonly HashSet<string> ForbiddenProcesses = new(StringComparer.OrdinalIgnoreCase)
-    {
-        "LogonUI",
-        "LockApp",
-        "CredentialUIBroker",
-        "consent",
-        "SecurityHealthSystray",
-        "1Password",
-        "Bitwarden",
-        "KeePass",
-        "KeePassXC",
-        "LastPass",
-        "Dashlane",
-        "ProtonPass",
-        "NordPass",
-        "RoboForm",
-        "Enpass"
-    };
-
+    // Shared canonical forbidden security/auth/password-manager list lives in FocusDispositionClassifier.
     private static readonly bool SelfElevated = QueryTokenElevated(Environment.ProcessId) == ElevationState.Elevated;
     private readonly SemaphoreSlim _uiaGate = new(1, 1);
     internal bool AllowAllForUnitTests { get; set; }
@@ -66,21 +46,8 @@ public sealed class ActionGate
         Unavailable
     }
 
-    public static bool IsProcessForbidden(string? processName)
-    {
-        if (string.IsNullOrWhiteSpace(processName))
-            return false;
-
-        string normalized = processName.Trim();
-        int slash = normalized.LastIndexOfAny(['\\', '/']);
-        if (slash >= 0 && slash + 1 < normalized.Length)
-            normalized = normalized[(slash + 1)..];
-
-        if (normalized.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
-            normalized = normalized[..^4];
-
-        return ForbiddenProcesses.Contains(normalized);
-    }
+    public static bool IsProcessForbidden(string? processName) =>
+        FocusDispositionClassifier.IsForbiddenSecurityProcess(processName);
 
     internal static bool HasInteractiveDesktop()
     {

@@ -30,12 +30,21 @@ public sealed class ExternalAppTracker : IDisposable
     private int _hookThreadId;
     private nint _winEventHook;
     private nint _lastObservedForegroundHwnd;
+    private int _lastEmittedExternalPid;
     private long _focusGeneration;
     private int _disposed;
 
     private TrackedWindow? _lastExternal;
 
     public long FocusGeneration => Volatile.Read(ref _focusGeneration);
+
+    internal nint LastRememberedExternalWindowHandleForPid(int pid)
+    {
+        if (pid <= 0)
+            return 0;
+        lock (_gate)
+            return _lastExternal is { } remembered && remembered.Pid == pid ? remembered.Hwnd : 0;
+    }
 
     private sealed record TrackedWindow(nint Hwnd, int Pid, string App, string Title, PixelRect Bounds);
 
@@ -114,6 +123,35 @@ public sealed class ExternalAppTracker : IDisposable
             RememberWindow(fg);
     }
 
+    /// <summary>
+    /// Unified single write entry point for <see cref="_lastExternal"/> and <see cref="_focusGeneration"/>
+    /// (macOS PR #142): always advances <see cref="_focusGeneration"/> on raw HWND changes, tracks live PID
+    /// notifications independently, and refuses to overwrite <see cref="_lastExternal"/> with non-recordable
+    /// OS system overlays (UAC/Lock/Credential/Start/Search/toast/IME) so <see cref="RestoreExternalFocusAsync"/>
+    /// never targets an overlay daemon, while pure self-app filtering stays completely decoupled.
+    /// </summary>
+    private bool RecordTrackedWindowLocked(
+        (nint Hwnd, int Pid, string App, string Title, PixelRect Bounds) info,
+        bool trackFocusGeneration)
+    {
+        if (trackFocusGeneration && info.Hwnd != 0 && info.Hwnd != _lastObservedForegroundHwnd)
+        {
+            _lastObservedForegroundHwnd = info.Hwnd;
+            Interlocked.Increment(ref _focusGeneration);
+        }
+
+        bool isOverlay = FocusDispositionClassifier.IsNonRecordableSystemOverlay(info.App);
+        if (!isOverlay)
+        {
+            _lastExternal = new TrackedWindow(info.Hwnd, info.Pid, info.App, info.Title, info.Bounds);
+        }
+
+        bool pidChanged = !isOverlay && _lastEmittedExternalPid != info.Pid;
+        if (pidChanged)
+            _lastEmittedExternalPid = info.Pid;
+        return pidChanged;
+    }
+
     public void RememberWindow(nint hwnd)
     {
         if (hwnd == 0 || !IsWindow(hwnd))
@@ -127,15 +165,7 @@ public sealed class ExternalAppTracker : IDisposable
 
         bool pidChanged;
         lock (_gate)
-        {
-            if (info.Hwnd != _lastObservedForegroundHwnd)
-            {
-                _lastObservedForegroundHwnd = info.Hwnd;
-                Interlocked.Increment(ref _focusGeneration);
-            }
-            pidChanged = _lastExternal?.Pid != info.Pid;
-            _lastExternal = new TrackedWindow(info.Hwnd, info.Pid, info.App, info.Title, info.Bounds);
-        }
+            pidChanged = RecordTrackedWindowLocked(info, trackFocusGeneration: true);
 
         if (pidChanged)
             ActiveExternalAppChanged?.Invoke(info.Pid);
@@ -168,10 +198,12 @@ public sealed class ExternalAppTracker : IDisposable
         nint fg = GetForegroundWindow();
         if (fg != 0 && TryDescribeWindow(fg, out var live) && live.Pid > 0 && live.Pid != Environment.ProcessId)
         {
+            bool pidChanged;
             lock (_gate)
-            {
-                _lastExternal = new TrackedWindow(live.Hwnd, live.Pid, live.App, live.Title, live.Bounds);
-            }
+                pidChanged = RecordTrackedWindowLocked(live, trackFocusGeneration: true);
+            if (pidChanged)
+                ActiveExternalAppChanged?.Invoke(live.Pid);
+            // Always return real-time live foreground (including intentional SearchHost panels!).
             return live;
         }
 
@@ -187,10 +219,7 @@ public sealed class ExternalAppTracker : IDisposable
             if (currentPid == remembered.Pid && TryDescribeWindow(remembered.Hwnd, out var refreshed))
             {
                 lock (_gate)
-                {
-                    _lastExternal = new TrackedWindow(
-                        refreshed.Hwnd, refreshed.Pid, refreshed.App, refreshed.Title, refreshed.Bounds);
-                }
+                    _ = RecordTrackedWindowLocked(refreshed, trackFocusGeneration: false);
                 return refreshed;
             }
         }

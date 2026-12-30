@@ -653,6 +653,12 @@ public interface IDesktopEnvironment
         CaptureScreenAsync(highDetail: false, roiOnFullImage: null, ct);
     uint GetLastInputTick();
     bool TryConsumeOwnUiInputTick(uint tick) => false;
+    /// <summary>
+    /// Optional pure-Win32 (zero-UIA) atomic live foreground focus observation with 3-state
+    /// <see cref="FocusDisposition"/> classification (macOS PR #142). Returns <c>null</c> when
+    /// unsupported by a test double.
+    /// </summary>
+    ForegroundFocusObservation? ObserveLiveForegroundFocus(int? expectedPid = null, nint? expectedWindowHandle = null) => null;
     Task<bool> RestoreExternalFocusAsync(CancellationToken ct);
     Task<CapturedFrame> CaptureScreenAsync(bool highDetail, PixelRect? roiOnFullImage, CancellationToken ct);
     Task<(CapturedFrame Frame, bool Changed, bool Settled)> WaitForSettleAsync(CapturedFrame baseline, int maxWaitMs, CancellationToken ct);

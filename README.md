@@ -26,6 +26,11 @@
 
 ## 快速上手
 
+**v1.64 三态焦点覆盖层分类、系统覆盖层恢复隔离与有界短暂覆盖层复核（#142）**：
+- **纯 Win32 三态 `FocusDisposition`（零 UIA、零空闲轮询）**：新增 `FocusDisposition`（`PassiveOverlay` / `InteractiveOrSensitive` / `Unknown`）与 `FocusDispositionClassifier`（与 `ActionGate.IsProcessForbidden` 共享唯一安全进程黑名单）。UAC（`consent`）、凭据/锁屏（`CredentialUIBroker`/`LogonUI`/`LockApp`）、开始菜单、Windows Search、输入法候选窗（`TextInputHost`/`InputApp`）、`SystemSettingsBroker` 与密码管理器一律强制归类 `InteractiveOrSensitive`；仅 `ShellExperienceHost` 配合已确认 OSD/Toast 窗口类在 Win32 证据同时证实非交互且原应用窗口有效未变时归类 `PassiveOverlay`，证据缺失或矛盾一律降级 `Unknown`。
+- **统一 `ExternalAppTracker` 恢复缓存过滤**：合并 `_lastExternal` 三处写入为单一入口，任何原始 HWND 变更仍推进 `_focusGeneration`，实时 `GetCurrentForegroundInfo()` 保留 `SearchHost` 等真实前台身份，同时禁止系统覆盖层写入 `_lastExternal` 以防 `RestoreExternalFocusAsync` 误激活系统弹窗或后台覆盖层。
+- **共享有界复核器（25ms/250ms 单调截止时间）**：`AdaptiveWaitController.WaitForTransientOverlayClearIfNeededAsync` 统一服务自适应睡眠（被动覆盖层闪烁不再误判为切换应用）、连按看门狗 `RapidPressBurstWatchdog`（补齐首步与同进程异 HWND 切换保护）及 `AgentSession` 键盘预检（敏感覆盖层 0ms 失败关闭；被动覆盖层消退后强制重新采集含 `KeyboardControl` 的完整焦点并完整重跑全部既有门控，Search 精确焦点与审批/物理接管零豁免）。
+
 **v1.63 默认关闭语音提交阻塞并解耦待决打断语句追踪（#150 / #146）**：
 - **默认关闭盲目语音提交屏障**：新增 `SKYDIVE_VOICE_HOLD_ENABLED`（默认 `false`），与原版 Skydive 和 macOS `#150` 对齐，避免执行中出现环境噪声或短语时冻结提交敏感动作 3.5–5.0 秒；`<40ms` 部分快速刹车、独立高风险操作审批、物理输入接管、协作式 Steering、`#170` 续说边界合并（`ActiveFollowUpSpeechUids`）及双按 `Esc` 急停仍全部无条件生效。
 - **单一 `_pendingBargeIns` 统一注册表与原子终态清理**：将待决打断语句追踪与可选 `ExecutionPermit` 提交阻塞（`HoldTimer`）解耦；默认关闭时零计时器、零 `Permit.Hold()`、零焦点基线冻结；语音传输故障且无真实提交阻塞时保留正在执行的桌面回合及其完整记忆轨迹，仅终止语音并原子退休待决语句；显式设置 `SKYDIVE_VOICE_HOLD_ENABLED=1` 可按需恢复严格提交阻塞屏障。

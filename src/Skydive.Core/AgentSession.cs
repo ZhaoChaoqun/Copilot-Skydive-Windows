@@ -4301,13 +4301,33 @@ public sealed partial class AgentSession : IDisposable
                         }
                     }
 
-                    // PR #36: Guarded speculative micro-batch watchdog pre-step check for rapid unmodified `press` bursts (>= 3 steps).
-                    var preAbort = _waitController.PrepareRapidPressPreStep(
+                    // PR #36 + PR #142: 3-state focus-aware speculative micro-batch watchdog pre-step guard
+                    // for rapid unmodified `press` bursts (protecting Step 1, passive overlays, unknown focus,
+                    // and same-PID different-HWND switches!).
+                    var (preAbort, preStepInterrupted) = await _waitController.PrepareRapidPressPreStepAsync(
                         rapidBurstState,
                         cmd,
                         parsedCommands,
                         i,
-                        _desktop.HeldInputs);
+                        _desktop.HeldInputs,
+                        currentTurn.Epoch,
+                        stepCt,
+                        shouldAbort: () => IsSteeringYieldRequested() || currentTurn.PhysicalInput?.Current is not null,
+                        fallbackExpectedPid: keyboardTarget?.ProcessId ?? pendingSubmitTarget?.ProcessId,
+                        fallbackExpectedWindowHandle: verifiedSearchTargetHwnd != 0
+                            ? verifiedSearchTargetHwnd
+                            : (keyboardTarget?.WindowHandle ?? pendingSubmitTarget?.WindowHandle ?? 0)).ConfigureAwait(false);
+                    if (preStepInterrupted)
+                    {
+                        if (!turnCt.IsCancellationRequested &&
+                            (IsSteeringYieldRequested() || TryYieldToPhysicalInput(currentTurn, CommandInputScope.Keyboard)))
+                        {
+                            yieldedToSteeringInBatch = true;
+                            steeringYieldCommandIndex = i;
+                            break;
+                        }
+                        return BuildInterruptedReport(currentTurn, stepsExecuted, totalToolCalls, turnStopwatch.ElapsedMilliseconds);
+                    }
                     if (preAbort is not null)
                     {
                         int droppedCount = Math.Max(preAbort.AbortedCount, parsedCommands.Count - i);
@@ -5275,6 +5295,108 @@ public sealed partial class AgentSession : IDisposable
                                             "Windows Search focused control changed before dispatch. Inspect the fresh screen before continuing.");
                                         break;
                                     }
+                                    // PR #142: 3-state transient overlay preflight guard (strictly excluded from Search exact-focus
+                                    // pins and never relaxing any foreground/child-control/Review/PhysicalInput gate!).
+                                    // Fails closed in 0ms on InteractiveOrSensitive mismatch; briefly pauses & re-verifies ONLY on
+                                    // PassiveOverlay / Unknown / Pid <= 0, then RE-CAPTURES fresh preCommandFocus (incl. KeyboardControl)
+                                    // and still runs ALL original observedWindow / coupledTarget / pendingSubmitTarget checks!
+                                    bool isKeyboardOverlayPreflightCandidate =
+                                        !isLauncherHotkey &&
+                                        verifiedSearchTargetHwnd == 0 &&
+                                        requiredSearchFocusGeneration is null &&
+                                        requiredSearchControl is null &&
+                                        (requiresKeyboardFocus || fieldNavigation || isQuitShortcut || keyboardHold);
+                                    bool initialTargetMismatch =
+                                        (pinKeyboard && inputObservationStarted == true && preCommandFocus is not { IsValid: true }) ||
+                                        (checkFrameOwner && preCommandFocus?.WindowHandle != observedWindow) ||
+                                        (coupledTarget is { } origPre && (preCommandFocus is not { IsValid: true } livePre || !origPre.MatchesKeyboard(livePre))) ||
+                                        (isSplitCommit && pendingSubmitTarget is { } subPre && (preCommandFocus is not { IsValid: true } subLivePre || !subPre.MatchesKeyboard(subLivePre)));
+
+                                    if (isKeyboardOverlayPreflightCandidate && initialTargetMismatch)
+                                    {
+                                        nint expectedPreflightHwnd = coupledTarget?.WindowHandle
+                                            ?? pendingSubmitTarget?.WindowHandle
+                                            ?? (checkFrameOwner ? observedWindow : 0);
+                                        int expectedPreflightPid = coupledTarget?.ProcessId
+                                            ?? pendingSubmitTarget?.ProcessId
+                                            ?? 0;
+                                        if (_desktop.ObserveLiveForegroundFocus(
+                                                expectedPreflightPid > 0 ? expectedPreflightPid : null,
+                                                expectedPreflightHwnd != 0 ? expectedPreflightHwnd : null) is { } preflightObs)
+                                        {
+                                            if (preflightObs.Disposition is FocusDisposition.PassiveOverlay or FocusDisposition.Unknown ||
+                                                preflightObs.RawFrontmost.Pid <= 0)
+                                            {
+                                                var (confirmed, finalObs) = await _waitController.WaitForTransientOverlayClearIfNeededAsync(
+                                                    expectedPreflightPid,
+                                                    expectedPreflightHwnd,
+                                                    preflightObs,
+                                                    currentTurn.Epoch,
+                                                    stepCt,
+                                                    shouldAbort: () => IsSteeringYieldRequested() || currentTurn.PhysicalInput?.Current is not null).ConfigureAwait(false);
+
+                                                if (TryYieldToPhysicalInput(currentTurn, commandScope) ||
+                                                    (!turnCt.IsCancellationRequested && IsSteeringYieldRequested()))
+                                                {
+                                                    dispatchYieldedToSteering = true;
+                                                    break;
+                                                }
+                                                if (!IsCurrentTurn(currentTurn.Epoch, turnCt))
+                                                    return BuildInterruptedReport(currentTurn, stepsExecuted, totalToolCalls, turnStopwatch.ElapsedMilliseconds);
+
+                                                if (confirmed)
+                                                {
+                                                    // Mandatory fresh focus re-capture (including child KeyboardControl!) before re-running all gates.
+                                                    preCommandFocus = TryCaptureLiveFocusSnapshot(pinKeyboard);
+                                                }
+                                                else
+                                                {
+                                                    string blockReason = finalObs.RawFrontmost.Pid <= 0 || finalObs.Disposition == FocusDisposition.Unknown
+                                                        ? "unconfirmed_target_ownership"
+                                                        : (FocusDispositionClassifier.IsInteractiveOrSensitiveSystemProcess(finalObs.RawFrontmost.ProcessName)
+                                                            ? "sensitive_overlay_active"
+                                                            : "focus_drift");
+                                                    _telemetry.RecordEvent("keyboard.target_guard_blocked", currentTurn.TurnId, new Dictionary<string, object?>
+                                                    {
+                                                        ["step"] = step + 1,
+                                                        ["gate"] = "preflight",
+                                                        ["command"] = cmd.ToolName,
+                                                        ["reason"] = blockReason,
+                                                        ["focus_disposition"] = finalObs.Disposition.ToWireValue(),
+                                                        ["observed_pid"] = finalObs.RawFrontmost.Pid,
+                                                        ["observed_process"] = finalObs.RawFrontmost.ProcessName
+                                                    });
+                                                    RevokeKeyboardFocus(blockReason, KeyboardDeliveryState.NotStarted);
+                                                    revokedFocusForCurrentCommand = true;
+                                                    result = ToolExecutionResult.Failure("input.keyboard_target_changed",
+                                                        blockReason == "sensitive_overlay_active"
+                                                            ? "Sensitive or interactive system overlay is active. Keyboard input was blocked."
+                                                            : "Keyboard target could not be confirmed after transient overlay. Inspect the fresh screen before continuing.");
+                                                    break;
+                                                }
+                                            }
+                                            else if (preflightObs.Disposition == FocusDisposition.InteractiveOrSensitive &&
+                                                     FocusDispositionClassifier.IsInteractiveOrSensitiveSystemProcess(preflightObs.RawFrontmost.ProcessName))
+                                            {
+                                                _telemetry.RecordEvent("keyboard.target_guard_blocked", currentTurn.TurnId, new Dictionary<string, object?>
+                                                {
+                                                    ["step"] = step + 1,
+                                                    ["gate"] = "preflight",
+                                                    ["command"] = cmd.ToolName,
+                                                    ["reason"] = "sensitive_overlay_active",
+                                                    ["focus_disposition"] = preflightObs.Disposition.ToWireValue(),
+                                                    ["observed_pid"] = preflightObs.RawFrontmost.Pid,
+                                                    ["observed_process"] = preflightObs.RawFrontmost.ProcessName
+                                                });
+                                                RevokeKeyboardFocus("sensitive_overlay_active", KeyboardDeliveryState.NotStarted);
+                                                revokedFocusForCurrentCommand = true;
+                                                result = ToolExecutionResult.Failure("input.keyboard_target_changed",
+                                                    "Sensitive or interactive system overlay is active. Keyboard input was blocked.");
+                                                break;
+                                            }
+                                        }
+                                    }
+
                                     // PR #173 R2 P1 #4: Allow controlled child-control transition (e.g. SearchBox -> ResultsList)
                                     // strictly when verifiedSearchState == ResultReady on the verified Search panel for an
                                     // unmodified single-repeat submit/selection key (NEVER relax QueryReady MatchesKeyboard!).

@@ -2658,6 +2658,31 @@ internal static class DesktopAgentChecks
         await RunMixedDrawingCloseChecksAsync(ct);
         await RunV161SpeakerStorageAndWasapiChecksAsync(ct);
         await RunV162TrayVoiceModesAndTapChecksAsync(ct);
+        RunV164FocusDispositionWindowsChecks();
+    }
+
+    private static void RunV164FocusDispositionWindowsChecks()
+    {
+        // 1. Single source of truth between ActionGate.IsProcessForbidden and FocusDispositionClassifier
+        bool forbiddenParity =
+            ActionGate.IsProcessForbidden("CredentialUIBroker.exe") == FocusDispositionClassifier.IsForbiddenSecurityProcess("CredentialUIBroker.exe") &&
+            ActionGate.IsProcessForbidden("consent") &&
+            ActionGate.IsProcessForbidden("1Password") &&
+            !ActionGate.IsProcessForbidden("Notepad") &&
+            FocusDispositionClassifier.IsInteractiveOrSensitiveSystemProcess("TextInputHost") &&
+            FocusDispositionClassifier.IsNonRecordableSystemOverlay("ShellExperienceHost");
+
+        // 2. Pure-Win32 DesktopEnvironmentAdapter.ObserveLiveForegroundFocus runs safely without throwing or UIA
+        using var tracker = new ExternalAppTracker();
+        using var capture = new ScreenCaptureService();
+        var gate = new ActionGate();
+        var actions = new DesktopActions(gate);
+        var adapter = new DesktopEnvironmentAdapter(capture, actions, gate, tracker);
+        ForegroundFocusObservation? liveObs = adapter.ObserveLiveForegroundFocus();
+        bool liveProbeOk = liveObs.HasValue && Enum.IsDefined(liveObs.Value.Disposition);
+
+        Check(forbiddenParity && liveProbeOk,
+            "v1.64 #142: ActionGate shares FocusDispositionClassifier security list and pure-Win32 ObserveLiveForegroundFocus runs cleanly");
     }
 
     private static async Task RunV162TrayVoiceModesAndTapChecksAsync(CancellationToken ct)
