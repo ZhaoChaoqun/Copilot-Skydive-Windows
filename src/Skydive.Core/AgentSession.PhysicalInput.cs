@@ -204,7 +204,7 @@ public sealed partial class AgentSession
             goal = _activeTurnUserPrompt ?? string.Empty;
         string goalText = uncommittedRequest is not null
             ? $"Original user request:\n{uncommittedRequest}"
-            : $"Active goal (context only): {JsonSerializer.Serialize(goal.Length <= 320 ? goal : goal[..320])}";
+            : $"Active goal (context only): \"{SkydiveWireProtocol.SanitizeGoalContext(goal, maxLength: 320)}\"";
         string ledger = includesVoice ? string.Empty : "\n" + turn.EffectLedger.BuildSummary();
         return $"[User input interruption] NACK user-input scope={fence.Scope.ToString().ToLowerInvariant()} revision={fence.Revision} " +
             FormattableString.Invariant($"since={fence.Since:F6} latest={fence.PictureRequiredAfter:F6} picture={capturedAt:F6}\n") +

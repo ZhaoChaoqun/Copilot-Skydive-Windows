@@ -241,11 +241,11 @@ public static class MacOsParityV114Wave1Tests
             var rep3 = await sessionInt.SubmitTurnAsync("Third turn", fromVoice: true);
 
             bool turn2SawSummary = modelInt.UserTexts.Count >= 2 &&
-                                   modelInt.UserTexts[1].Contains("Interrupted prior turn executed: hotkey search", StringComparison.Ordinal);
+                                   modelInt.UserTexts[1].Contains("Prior actions: confirmed: hotkey search", StringComparison.Ordinal);
             bool turn3Consumed = modelInt.UserTexts.Count >= 3 &&
-                                 !modelInt.UserTexts[2].Contains("Interrupted prior turn executed:", StringComparison.Ordinal);
+                                 !modelInt.UserTexts[2].Contains("Prior actions:", StringComparison.Ordinal);
             check(rep1.Interrupted && rep2.Completed && rep3.Completed && turn2SawSummary && turn3Consumed,
-                "PR32 #29: injects single-use Tier-2 'Interrupted prior turn executed' summary after interrupting external OS action");
+                "PR32 #29 + #185: injects single-use Tier-2 'Prior actions:' summary after interrupting external OS action");
         }
 
         // 5. Issue #29: Windows Search launcher focus verification (success on delayed open & fail-closed abort when missing)

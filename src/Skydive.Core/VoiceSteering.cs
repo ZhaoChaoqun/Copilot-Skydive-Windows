@@ -349,6 +349,8 @@ public sealed class EffectLedger
     private readonly List<EffectLedgerEntry> _cancelled = [];
     private int _confirmedCount;
     private int _cancelledCount;
+    private bool _hasAnyConfirmedExternal;
+    private bool _hasAnyUnknownExternal;
     private bool _executingExternalAction;
     private string? _executingExternalDescription;
 
@@ -387,6 +389,7 @@ public sealed class EffectLedger
             _executingExternalAction = false;
             _executingExternalDescription = null;
             _confirmedCount++;
+            _hasAnyConfirmedExternal = true;
             AppendLocked(_confirmed, new EffectLedgerEntry(Sanitize(description), true, false, EffectLedgerStatus.ConfirmedExecuted));
         }
     }
@@ -407,6 +410,7 @@ public sealed class EffectLedger
         {
             _executingExternalAction = false;
             _executingExternalDescription = null;
+            _hasAnyUnknownExternal = true;
             AppendLocked(_unknownOutcome, new EffectLedgerEntry(Sanitize(description), true, false, EffectLedgerStatus.DispatchedOutcomeUnknown));
         }
     }
@@ -426,6 +430,7 @@ public sealed class EffectLedger
         {
             if (_executingExternalAction && !string.IsNullOrEmpty(_executingExternalDescription))
             {
+                _hasAnyUnknownExternal = true;
                 AppendLocked(_unknownOutcome, new EffectLedgerEntry(
                     _executingExternalDescription,
                     IsExternalAction: true,
@@ -458,6 +463,7 @@ public sealed class EffectLedger
 
     /// <summary>
     /// True if any external OS action is currently executing, confirmed executed, or dispatched with unknown outcome.
+    /// Used for no-replay safety guards (interrupt prewarm invalidation, steering/barge-in safety).
     /// </summary>
     public bool HasExternalSideEffect
     {
@@ -466,8 +472,25 @@ public sealed class EffectLedger
             lock (_gate)
             {
                 return _executingExternalAction ||
+                       _hasAnyConfirmedExternal ||
+                       _hasAnyUnknownExternal ||
                        _confirmed.Any(static e => e.IsExternalAction) ||
                        _unknownOutcome.Any(static e => e.IsExternalAction);
+            }
+        }
+    }
+
+    /// <summary>
+    /// True ONLY when at least one external OS action has verified confirmed execution AND zero external
+    /// OS actions ended with an unknown/partial outcome (survives bounded 24-entry bucket eviction, macOS PR #185).
+    /// </summary>
+    public bool HasConfirmedExternalExecution
+    {
+        get
+        {
+            lock (_gate)
+            {
+                return _hasAnyConfirmedExternal && !_hasAnyUnknownExternal;
             }
         }
     }
@@ -483,17 +506,20 @@ public sealed class EffectLedger
         {
             lock (_gate)
             {
-                var parts = new List<string>(8);
                 var extConfirmed = _confirmed.Where(static e => e.IsExternalAction).Select(static e => e.Description).ToList();
-                int startC = Math.Max(0, extConfirmed.Count - 5);
-                for (int i = startC; i < extConfirmed.Count; i++)
-                    parts.Add(extConfirmed[i]);
-
-                int startU = Math.Max(0, _unknownOutcome.Count - 3);
-                for (int i = startU; i < _unknownOutcome.Count; i++)
-                    parts.Add($"unknown outcome: {_unknownOutcome[i].Description}");
-
-                return parts.Count == 0 ? null : string.Join(", ", parts);
+                var extUnknown = _unknownOutcome.Where(static e => e.IsExternalAction).Select(static e => e.Description).ToList();
+                var sections = new List<string>(2);
+                if (extConfirmed.Count > 0)
+                {
+                    int startC = Math.Max(0, extConfirmed.Count - 5);
+                    sections.Add($"confirmed: {string.Join(", ", extConfirmed.Skip(startC))}");
+                }
+                if (extUnknown.Count > 0)
+                {
+                    int startU = Math.Max(0, extUnknown.Count - 3);
+                    sections.Add($"unknown outcome: {string.Join(", ", extUnknown.Skip(startU))}");
+                }
+                return sections.Count == 0 ? null : string.Join("; ", sections);
             }
         }
     }
@@ -503,6 +529,8 @@ public sealed class EffectLedger
         lock (_gate)
         {
             _confirmedCount++;
+            if (isExternalAction)
+                _hasAnyConfirmedExternal = true;
             AppendLocked(_confirmed, new EffectLedgerEntry(Sanitize(description), isExternalAction, isVisualAction, EffectLedgerStatus.ConfirmedExecuted));
         }
     }
@@ -528,6 +556,8 @@ public sealed class EffectLedger
     {
         lock (_gate)
         {
+            if (isExternalAction)
+                _hasAnyUnknownExternal = true;
             AppendLocked(_unknownOutcome, new EffectLedgerEntry(Sanitize(description), isExternalAction, isVisualAction, EffectLedgerStatus.DispatchedOutcomeUnknown));
         }
     }

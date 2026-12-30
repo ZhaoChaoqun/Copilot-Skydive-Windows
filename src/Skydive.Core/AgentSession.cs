@@ -183,6 +183,7 @@ public sealed partial class AgentSession : IDisposable
     private int _lastSyncedPictureWidth;
     private int _lastSyncedPictureHeight;
     private double? _lastSyncedPointsPerPixel;
+    private CursorSpeedPreset? _lastSyncedCursorSpeedPreset;
 
     // PR #45: Cross-session memory read/write closed-loop + async consolidator state
     private string? _frozenMemorySnapshot;
@@ -1164,11 +1165,24 @@ public sealed partial class AgentSession : IDisposable
             enabledTools,
             frame?.ImageWidth ?? 0,
             frame?.ImageHeight ?? 0,
-            _overlayProjector.DescribeVisibleOverlays(),
+            visibleOverlaysSummary: null,
             memorySnapshot: FrozenMemorySnapshot,
             userCustomInstructions: _userCustomInstructions,
             includeVoiceAdmissionRules: IsActiveSpeakerAdmissionEnabled,
             replyActionOrder: _replyActionOrder);
+    }
+
+    /// <summary>
+    /// Computes DIP points-per-picture-pixel matching WPF <c>OverlayPresenter</c> (<c>(DesktopWidth / dpiScale) / ImageWidth</c>)
+    /// so Tier-2 <c>points_per_pixel</c> and <c>default_text1_px</c> stay accurate across mixed-DPI monitors (macOS PR #185).
+    /// </summary>
+    private static double? ResolveDisplayPointsPerPixelForTier2(CapturedFrame? frame)
+    {
+        if (frame is null || frame.ImageWidth <= 0 || !frame.DesktopBounds.IsValid)
+            return null;
+        double dpiScale = double.IsFinite(frame.DpiScale) && frame.DpiScale >= 0.75 ? frame.DpiScale : 1.0;
+        double ppp = (frame.DesktopBounds.Width / dpiScale) / frame.ImageWidth;
+        return double.IsFinite(ppp) && ppp > 0 ? ppp : null;
     }
 
     private void LogSessionVisualKvWarmupSkipped(string reason)
@@ -1236,8 +1250,8 @@ public sealed partial class AgentSession : IDisposable
         }
         if (frame.Jpeg is not { Length: > 0 } || ct.IsCancellationRequested)
             return Task.CompletedTask;
-        // PR #168 R1 P2 #11: Ephemeral unnamed desktop ink text1 pills are cleared at formal turn start
-        // (changing both DescribeVisibleOverlays() instructions AND captured pixels); skip visual warmup cleanly.
+        // PR #168 R1 P2 #11 + PR #185: Ephemeral unnamed desktop ink text1 pills are cleared at formal turn start
+        // (changing captured pixels); skip visual warmup cleanly.
         if (_overlayProjector.HasEphemeralDesktopInkTexts)
         {
             _captureCoordinator.ClearWarmedSpeechStartFrameIfMatching(visualGeneration, onsetRevision);
@@ -1936,10 +1950,12 @@ public sealed partial class AgentSession : IDisposable
         int w = Math.Max(1, frame.ImageWidth);
         int h = Math.Max(1, frame.ImageHeight);
         double ppp = Math.Round((frame.DesktopBounds.Width / (double)w) * 100.0) / 100.0;
+        CursorSpeedPreset speed = _desktop.CursorSpeed;
         if (_lastSyncedPictureWidth == w &&
             _lastSyncedPictureHeight == h &&
             _lastSyncedPointsPerPixel is { } prevPpp &&
-            Math.Abs(prevPpp - ppp) < 0.01)
+            Math.Abs(prevPpp - ppp) < 0.01 &&
+            _lastSyncedCursorSpeedPreset == speed)
         {
             return;
         }
@@ -1947,7 +1963,8 @@ public sealed partial class AgentSession : IDisposable
         _lastSyncedPictureWidth = w;
         _lastSyncedPictureHeight = h;
         _lastSyncedPointsPerPixel = ppp;
-        _ = _model.SyncPictureGeometry(w, h, ppp, _desktop.CursorSpeed);
+        _lastSyncedCursorSpeedPreset = speed;
+        _ = _model.SyncPictureGeometry(w, h, ppp, speed);
     }
 
     public Task<AgentTurnReport> SubmitTurnAsync(
@@ -3111,8 +3128,9 @@ public sealed partial class AgentSession : IDisposable
                         sbSteer.AppendLine("Update: voice_steering");
                         if (steeringInterruptedDrawing is null && !string.IsNullOrWhiteSpace(priorGoal))
                         {
-                            string clippedPrior = priorGoal.Length <= 320 ? priorGoal : priorGoal[..320];
-                            sbSteer.Append("Prior goal (context only): ").AppendLine(clippedPrior);
+                            string cleanedPrior = SkydiveWireProtocol.SanitizeGoalContext(priorGoal, maxLength: 320);
+                            if (cleanedPrior.Length > 0)
+                                sbSteer.Append("Prior goal (context only): \"").Append(cleanedPrior).AppendLine("\"");
                         }
                         sbSteer.AppendLine("Latest user request:");
                         sbSteer.Append(steeringRequest);
@@ -3244,7 +3262,10 @@ public sealed partial class AgentSession : IDisposable
                         interruptedDrawingSummary: stepInterruptedDrawing,
                         userClearedAnnotationsNotice: stepUserClearedNotice,
                         reviewSummary: reviewSummary,
-                        voiceAdmissionHeader: stepVoiceAdmissionHeader);
+                        voiceAdmissionHeader: stepVoiceAdmissionHeader,
+                        displayPointsPerPixel: ResolveDisplayPointsPerPixelForTier2(activeFrame),
+                        cursorSpeedPreset: _desktop.CursorSpeed,
+                        visibleOverlaysSummary: _overlayProjector.DescribeVisibleOverlays());
                     string? stepInitialFrameSummary = step == 0 && !isContinuation ? initialFrameSummaryForStep0 : null;
                     initialFrameSummaryForStep0 = null;
                     string headerWithFrame = string.IsNullOrWhiteSpace(stepInitialFrameSummary)
@@ -7957,7 +7978,7 @@ public sealed partial class AgentSession : IDisposable
                 BuildEnabledTools(summaryOnly: true),
                 activeFrame?.ImageWidth ?? 0,
                 activeFrame?.ImageHeight ?? 0,
-                _overlayProjector.DescribeVisibleOverlays(),
+                visibleOverlaysSummary: null,
                 memorySnapshot: null,
                 userCustomInstructions: null,
                 includeVoiceAdmissionRules: false,
@@ -8645,6 +8666,7 @@ public sealed partial class AgentSession : IDisposable
         _lastSyncedPictureWidth = 0;
         _lastSyncedPictureHeight = 0;
         _lastSyncedPointsPerPixel = null;
+        _lastSyncedCursorSpeedPreset = null;
 
         _captureCoordinator.Reset();
 

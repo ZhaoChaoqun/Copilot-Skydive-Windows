@@ -137,10 +137,10 @@ public static class MemoryClosedLoopTests
                           initialInstr.Contains("Zheng Niu (牛争)", StringComparison.Ordinal) &&
                           initialInstr.Contains("Reply concisely in Simplified Chinese", StringComparison.Ordinal);
 
-        // 2. SyncPictureGeometry preserves ## User Memory
+        // 2. SyncPictureGeometry preserves ## User Memory & leaves Tier-1 byte-identical (#185)
         _ = terra.SyncPictureGeometry(1056, 594, 1.5, CursorSpeedPreset.Balanced);
         string afterSync = terra.CurrentInstructions;
-        bool syncPreserved = afterSync.Contains("1056x594", StringComparison.Ordinal) &&
+        bool syncPreserved = string.Equals(afterSync, initialInstr, StringComparison.Ordinal) &&
                              afterSync.Contains("## User Memory (Persistent Cross-Session)", StringComparison.Ordinal) &&
                              afterSync.Contains("Zheng Niu (牛争)", StringComparison.Ordinal);
 

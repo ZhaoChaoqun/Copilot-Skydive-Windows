@@ -138,15 +138,15 @@ public sealed class VFSMemoryStore : IMemoryStore
         [VfsVirtualFile.Notes] = 0
     };
 
-    private static readonly Regex UserMemoryTagRegex = new(
-        @"</?\s*user_memory\b[^>]*>",
+    private static readonly Regex PromptFenceTagRegex = new(
+        @"</?\s*(?:user_memory|user_instructions)\b[^>]*>",
         RegexOptions.IgnoreCase | RegexOptions.Compiled | RegexOptions.CultureInvariant);
 
     public static string SanitizePromptFence(string? text)
     {
         if (string.IsNullOrEmpty(text))
             return string.Empty;
-        return UserMemoryTagRegex.Replace(text, string.Empty);
+        return PromptFenceTagRegex.Replace(text, string.Empty);
     }
 
     public VFSMemoryStore(

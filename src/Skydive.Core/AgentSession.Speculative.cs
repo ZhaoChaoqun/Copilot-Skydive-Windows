@@ -2706,16 +2706,19 @@ public sealed partial class AgentSession
         int w = Math.Max(1, frame.ImageWidth);
         int h = Math.Max(1, frame.ImageHeight);
         double ppp = Math.Round((frame.DesktopBounds.Width / (double)w) * 100.0) / 100.0;
+        CursorSpeedPreset speed = _desktop.CursorSpeed;
         if (_lastSyncedPictureWidth > 0 &&
             _lastSyncedPictureHeight > 0 &&
-            _lastSyncedPointsPerPixel is { } syncedPpp)
+            _lastSyncedPointsPerPixel is { } syncedPpp &&
+            _lastSyncedCursorSpeedPreset is { } syncedSpeed)
         {
             return _lastSyncedPictureWidth == w &&
                    _lastSyncedPictureHeight == h &&
-                   Math.Abs(syncedPpp - ppp) < 0.01;
+                   Math.Abs(syncedPpp - ppp) < 0.01 &&
+                   syncedSpeed == speed;
         }
 
-        return _model.MatchesSyncedPictureGeometry(w, h, ppp, _desktop.CursorSpeed);
+        return _model.MatchesSyncedPictureGeometry(w, h, ppp, speed);
     }
 
     private void CancelSpeculativePromotionInFlight()
@@ -3215,7 +3218,10 @@ public sealed partial class AgentSession
                 interruptedActionsSummary: peekedInterrupted,
                 memoryUpdateNotices: peekedNotices,
                 interruptedDrawingSummary: peekedVisual,
-                userClearedAnnotationsNotice: peekedClearNotice);
+                userClearedAnnotationsNotice: peekedClearNotice,
+                displayPointsPerPixel: ResolveDisplayPointsPerPixelForTier2(resolvedFrame),
+                cursorSpeedPreset: _desktop.CursorSpeed,
+                visibleOverlaysSummary: _overlayProjector.DescribeVisibleOverlays());
 
             string requestText = pending.Decision is { } early
                 ? $"{LivePartialNotice}\n{early.Prompt}"
@@ -3438,8 +3444,11 @@ public sealed partial class AgentSession
 
         if (!PartialASRShadowEvaluator.MatchesForSpeculativePromotion(pending.PartialText, finalPrompt))
         {
+            PartialASRStrictDiffKind mismatchKind = pending.Decision is not null
+                ? PartialASRShadowEvaluator.ClassifyEarlyPlannerMismatch(pending.PartialText, finalPrompt)
+                : PartialASRShadowEvaluator.ClassifySpeculativeMismatch(pending.PartialText, finalPrompt);
             DiscardPendingSpeculative(reason: "text_mismatch", utteranceId: effectiveUid, onlyIfSameInstance: pending,
-                mismatchKind: PartialASRShadowEvaluator.ClassifySpeculativeMismatch(pending.PartialText, finalPrompt));
+                mismatchKind: mismatchKind);
             return await SubmitTurnCoreAsync(finalPrompt, fromVoice: true, ct, promotedSpeculative: null, forceFreshCapture: false, voiceUtteranceId: voiceUtteranceId, entryStillValid: entryStillValid, expectedEpochForFallback: pending.TurnEpoch).ConfigureAwait(false);
         }
 

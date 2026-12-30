@@ -1700,7 +1700,7 @@ public static class TTFT4SpeculativePartialAsrTests
             bool ttlAndSeqOk = sentBodies.Length == 2 &&
                                !firstTranscript.Contains("Open Mail", StringComparison.Ordinal) &&
                                firstTranscript.Contains("search budget", StringComparison.Ordinal) &&
-                               firstInstructions.Contains("首步明确即可", StringComparison.Ordinal) &&
+                               firstInstructions.Contains("首步明确且安全可逆即可", StringComparison.Ordinal) &&
                                seqs.SequenceEqual([1L, 2L]);
             check(ttlAndSeqOk,
                 $"v1.53 #162/#159: monotonic 15s predecessor TTL prunes stale clause, includes bilingual criteria, and emits monotonic eval_seq (posts={sentBodies.Length}, seqs={string.Join(',', seqs)})");

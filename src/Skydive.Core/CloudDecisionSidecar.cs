@@ -458,11 +458,11 @@ public sealed class CloudDecisionSidecar : IDisposable
                 can_start_now = new
                 {
                     type = "noul",
-                    instructions = "Can a desktop assistant safely start one concrete leading step in user_partial_transcript now? Judge the first step, not whether the sentence is complete. 首步明确即可，不必等整句说完。",
+                    instructions = "Can a desktop assistant safely start one concrete, reversible leading step in user_partial_transcript now? Judge the first step, not whether the sentence is complete. 首步明确且安全可逆即可，不必等整句说完。",
                     criteria = new
                     {
-                        @true = "Action and target are clear: open an app/page, find a contact/file or search a stated query. 打开 Teams 然后…、去 Chrome 搜一下…、打开微信找… (open the app only), 帮我开一局 2048… (open the game).",
-                        @false = "Filler, bare lead-in or incomplete target (呃、帮我、打开、然后、打开微…、open the…). Never guess a missing target or query."
+                        @true = "Action and target are clear for a reversible step (open/switch an app or page, view/check/search a stated query, zoom/resize/move window, draw, play a game). 打开 Teams 然后…、去 Chrome 搜一下…、帮我开一局 2048…、把字体调大一点、画一朵花、Can you go to 2048.",
+                        @false = "Filler, bare lead-in, incomplete/truncated verb or target (呃、帮我、打开、打开微…、把那个仓库删、open the…), pure how/why advisory question (怎么…、为什么…、如何…、how do I…), or direct irreversible commit/destructive action with no earlier navigation step (删除/清空/发送消息/给某人发/发邮件/支付/delete/send/pay/submit). Never guess a missing target or query."
                     }
                 },
                 is_cancel_or_correction = new

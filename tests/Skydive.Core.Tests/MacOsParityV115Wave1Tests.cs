@@ -372,7 +372,7 @@ public static class MacOsParityV115Wave1Tests
         var t6 = session.SubmitTurnAsync("左", fromVoice: true);
         await e6.Task.WaitAsync(TimeSpan.FromSeconds(2));
         bool afterActionNoCoalesce = !receivedUserTexts[5].Contains("[Earlier unexecuted voice]", StringComparison.Ordinal) &&
-                                     receivedUserTexts[5].Contains("Interrupted prior turn executed: press up", StringComparison.Ordinal);
+                                     receivedUserTexts[5].Contains("Prior actions: confirmed: press up", StringComparison.Ordinal);
 
         // An idle gap longer than the speech window expires the prior fragment.
         var e7 = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);

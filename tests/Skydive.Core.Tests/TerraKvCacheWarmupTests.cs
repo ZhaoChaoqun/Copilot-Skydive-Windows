@@ -76,7 +76,7 @@ public static class TerraKvCacheWarmupTests
             warmRoot.GetProperty("prompt_cache_key").GetString() == realRoot.GetProperty("prompt_cache_key").GetString() &&
             warmRoot.GetProperty("reasoning").GetProperty("effort").GetString() == realRoot.GetProperty("reasoning").GetProperty("effort").GetString() &&
             warmRoot.GetProperty("reasoning").GetProperty("effort").GetString() == "low" &&
-            warmedInst.Contains("1280x720", StringComparison.Ordinal) &&
+            !warmedInst.Contains("1280x720", StringComparison.Ordinal) &&
             warmedInst.Contains("Prefer concise replies.", StringComparison.Ordinal);
 
         var inputArr = warmRoot.GetProperty("input");
@@ -195,30 +195,30 @@ public static class TerraKvCacheWarmupTests
             probe.Configure(delayMs: 0);
             bool c4 = probe.Count == 3 && burst.All(o => o == TerraKvWarmupOutcome.Warmed);
 
-            // 5. SyncPictureGeometry changing instructions before Turn 1 triggers fresh warmup; identical repeat skips
+            // 5. #185: SyncPictureGeometry keeps Tier-1 KV-immutable -> already-warm prefix stays SkippedCooldown!
             _ = client.SyncPictureGeometry(1280, 720, 2.0, CursorSpeedPreset.Balanced);
             var o5a = await client.PrewarmKvCacheAsync(240);
             var o5b = await client.PrewarmKvCacheAsync(240);
-            bool c5 = o5a == TerraKvWarmupOutcome.Warmed && o5b == TerraKvWarmupOutcome.SkippedCooldown && probe.Count == 4;
+            bool c5 = o5a == TerraKvWarmupOutcome.SkippedCooldown && o5b == TerraKvWarmupOutcome.SkippedCooldown && probe.Count == 3;
 
             // 6. Real turn completes with this prefix -> subsequent warmup skips even past 600s!
             _ = await client.StreamTurnAsync(new ModelTurnRequest("", "ping", []), _ => { }, CancellationToken.None);
             clock.Advance(600);
             var o6 = await client.PrewarmKvCacheAsync(240);
-            bool c6 = o6 == TerraKvWarmupOutcome.SkippedRealTurnCompleted && probe.Count == 4;
+            bool c6 = o6 == TerraKvWarmupOutcome.SkippedRealTurnCompleted && probe.Count == 3;
 
             // 7. VFS memory refresh across ResetConversation changes instructions hash -> allows fresh warmup!
             vfs.Write(VfsVirtualFile.Preferences, "- User prefers dark mode.\n");
             client.ResetConversation(rotateCacheKey: false);
             var o7 = await client.PrewarmKvCacheAsync(240);
-            bool c7 = o7 == TerraKvWarmupOutcome.Warmed && probe.Count == 5;
+            bool c7 = o7 == TerraKvWarmupOutcome.Warmed && probe.Count == 4;
 
             // 8. ResetConversation(rotateCacheKey: true) rotates PromptCacheKey -> allows fresh warmup!
             string keyBefore = client.Window.PromptCacheKey;
             client.ResetConversation(rotateCacheKey: true);
             string keyAfter = client.Window.PromptCacheKey;
             var o8 = await client.PrewarmKvCacheAsync(240);
-            bool c8 = keyBefore != keyAfter && o8 == TerraKvWarmupOutcome.Warmed && probe.Count == 6;
+            bool c8 = keyBefore != keyAfter && o8 == TerraKvWarmupOutcome.Warmed && probe.Count == 5;
 
             var skippedReasons = sink.ByEvent("terra.kv_warmup_done")
                 .Where(e => e.TryGetValue("skipped_reason", out var v) && v is string)
@@ -357,24 +357,26 @@ public static class TerraKvCacheWarmupTests
         await Task.Delay(40);
         bool dedupVoiceConnect = probe.Count == 1;
 
-        // 3. SyncPictureGeometryAndRewarmIfNeeded changing instructions pre-Turn-1 triggers 1 fresh warmup
-        _ = coordinator.SyncPictureGeometryAndRewarmIfNeeded(1056, 686, 1.43, CursorSpeedPreset.Balanced);
-        bool warmed2 = await WaitUntilAsync(() => probe.Count == 2);
-
-        // Identical geometry repeat must NOT re-warm
+        // 3. #185: SyncPictureGeometryAndRewarmIfNeeded keeps Tier-1 KV-immutable -> never triggers redundant rewarm!
         _ = coordinator.SyncPictureGeometryAndRewarmIfNeeded(1056, 686, 1.43, CursorSpeedPreset.Balanced);
         await Task.Delay(40);
-        bool noRepeatOnSameGeo = probe.Count == 2;
+        bool noRewarmOnGeoChange = probe.Count == 1;
 
-        // 4. Disconnect cancels an in-flight KV warmup cleanly
+        // Identical geometry repeat also must NOT re-warm
+        _ = coordinator.SyncPictureGeometryAndRewarmIfNeeded(1056, 686, 1.43, CursorSpeedPreset.Balanced);
+        await Task.Delay(40);
+        bool noRepeatOnSameGeo = probe.Count == 1;
+
+        // 4. Disconnect cancels an in-flight KV warmup cleanly (triggered by real prefix change via cache key rotation)
         probe.Configure(delayMs: 600);
-        _ = coordinator.SyncPictureGeometryAndRewarmIfNeeded(1280, 720, 2.0, CursorSpeedPreset.Balanced);
-        await probe.WaitForStartAsync(expectedCount: 3);
+        client.ResetConversation(rotateCacheKey: true);
+        coordinator.OnVoiceConnect();
+        await probe.WaitForStartAsync(expectedCount: 2);
         coordinator.Disconnect();
         bool cancelledOnDisconnect = await WaitUntilAsync(() => probe.CancelledCount >= 1);
 
-        check(geoOk && warmed1 && dedupVoiceConnect && warmed2 && noRepeatOnSameGeo && cancelledOnDisconnect,
-            "PR49: ModelPrewarmCoordinator coordinates connect/voice/geometry rewarm & Disconnect cancellation cleanly with exact PredictPictureGeometry");
+        check(geoOk && noRewarmOnGeoChange && dedupVoiceConnect && noRepeatOnSameGeo && cancelledOnDisconnect,
+            "PR49 + #185: ModelPrewarmCoordinator preserves Tier-1 KV across geometry sync and cancels Disconnect in-flight warmup cleanly");
     }
 
     // MARK: - 7. P1: Auth-Await Reentrancy Guard & Post-Auth Prefix Accounting

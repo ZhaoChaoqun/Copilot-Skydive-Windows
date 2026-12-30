@@ -21,7 +21,8 @@ public sealed record CapturedFrame(
     byte[]? BackdropJpeg = null,
     PixelRect? WindowBounds = null,
     double? CapturedAtMonotonic = null,
-    string? PixelHash = null)
+    string? PixelHash = null,
+    double DpiScale = 1.0)
 {
     public int EffectiveFullWidth => FullImageWidth > 0 ? FullImageWidth : ImageWidth;
     public int EffectiveFullHeight => FullImageHeight > 0 ? FullImageHeight : ImageHeight;
@@ -1123,7 +1124,10 @@ public interface IWireProtocol
         string? interruptedDrawingSummary = null,
         string? userClearedAnnotationsNotice = null,
         string? reviewSummary = null,
-        string? voiceAdmissionHeader = null) => string.Empty;
+        string? voiceAdmissionHeader = null,
+        double? displayPointsPerPixel = null,
+        CursorSpeedPreset? cursorSpeedPreset = null,
+        string? visibleOverlaysSummary = null) => string.Empty;
     string FormatWireResults(
         IReadOnlyList<WireLineResult> results,
         bool hasScreenshot,

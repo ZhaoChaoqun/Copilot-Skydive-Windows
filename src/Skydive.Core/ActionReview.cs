@@ -29,7 +29,7 @@ internal sealed record ActionReview(
         ActionReviewStatus.AwaitingUser when Mode == ActionReviewMode.HardApproval => "awaiting explicit user approval",
         ActionReviewStatus.AwaitingUser => "pacing countdown in progress",
         ActionReviewStatus.Elapsed => "pacing elapsed; observe again before acting",
-        ActionReviewStatus.Expired => "approval expired (fail-closed)",
+        ActionReviewStatus.Expired => "approval expired (NOT executed; await fresh user instruction or confirm cancel)",
         ActionReviewStatus.Approved => "user approved; no action executed by review",
         ActionReviewStatus.Cancelled => "cancelled",
         _ => "invalidated"

@@ -409,6 +409,127 @@ public static class PartialASRShadowEvaluator
             : PartialASRStrictDiffKind.TailAppend;
     }
 
+    private static readonly Regex LeadingSpokenLeadInRegex = new(
+        @"^(?:(?:(?:嗯|呃|啊|那个|um|uh)[，,、\s]+)*)(?:我们(?!的)|我(?!的|们)|帮我|请(?!问)|(?:hey|please|let's)(?=[\s,，、]))[，,、\s]*",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled | RegexOptions.CultureInvariant);
+
+    /// <summary>
+    /// 0 ms case-preserving leading speaker-subject / polite lead-in stripper aligned with macOS PR #184
+    /// (e.g. <c>"我们打开 teams 。"</c> -> <c>"打开 teams 。"</c>; strictly rejects <c>"我的"</c>, <c>"我们的"</c>,
+    /// <c>"请问"</c>, and standalone fillers). Used ONLY for Early-Planner continuation/mismatch classification —
+    /// NEVER relaxes <see cref="StrictPromotionKey"/> or <see cref="MatchesForSpeculativePromotion"/>.
+    /// </summary>
+    public static string StripLeadingSpokenLeadIns(string? text)
+    {
+        if (string.IsNullOrWhiteSpace(text))
+            return string.Empty;
+
+        string current = text.Trim();
+        while (current.Length > 0)
+        {
+            Match m = LeadingSpokenLeadInRegex.Match(current);
+            if (!m.Success || m.Index != 0 || m.Length <= 0)
+                break;
+            string next = current[m.Length..].Trim();
+            if (string.Equals(next, current, StringComparison.Ordinal))
+                break;
+            current = next;
+        }
+        return current;
+    }
+
+    /// <summary>
+    /// Returns <see langword="true"/> when <paramref name="text"/> begins with <paramref name="prefix"/>
+    /// (ordinal, case-preserving) on a valid token/character boundary — preventing partial ASCII/numeric
+    /// word collisions such as <c>"Ann"</c> matching <c>"Anna"</c> or <c>"1"</c> matching <c>"1.5"</c>.
+    /// </summary>
+    public static bool HasBoundaryAlignedPrefix(string? text, string? prefix)
+    {
+        if (string.IsNullOrEmpty(text) || string.IsNullOrEmpty(prefix) || !text.StartsWith(prefix, StringComparison.Ordinal))
+            return false;
+        if (text.Length == prefix.Length)
+            return true;
+
+        char lastPrefix = prefix[^1];
+        char nextChar = text[prefix.Length];
+        if (char.IsAsciiLetter(lastPrefix) && (char.IsAsciiLetterOrDigit(nextChar) || nextChar is '\'' or '_'))
+            return false;
+        if (char.IsAsciiDigit(lastPrefix) && (char.IsAsciiLetterOrDigit(nextChar) || nextChar is '.' or '/'))
+            return false;
+        return true;
+    }
+
+    /// <summary>
+    /// Early-Planner mismatch classifier (macOS PR #184): falls back to 0 ms case-preserving spoken lead-in
+    /// stripping ONLY when strict <see cref="ClassifySpeculativeMismatch"/> returned <see cref="PartialASRStrictDiffKind.LexicalRewrite"/>.
+    /// Returns <see cref="PartialASRStrictDiffKind.TailAppend"/> strictly when both stripped bodies are non-empty,
+    /// case-preservingly boundary-aligned, have a genuine non-empty tail, and the tail is not a correction/negation.
+    /// Pure lead-in deletion with no appended tail stays <see cref="PartialASRStrictDiffKind.LexicalRewrite"/>.
+    /// </summary>
+    internal static PartialASRStrictDiffKind ClassifyEarlyPlannerMismatch(string partial, string final)
+    {
+        PartialASRStrictDiffKind strictKind = ClassifySpeculativeMismatch(partial, final);
+        if (strictKind != PartialASRStrictDiffKind.LexicalRewrite)
+            return strictKind;
+
+        string pKey = StrictPromotionKey(partial);
+        string fKey = StrictPromotionKey(final);
+        if (pKey.Length == 0 || fKey.Length == 0)
+            return strictKind;
+
+        string strippedP = StrictPromotionKey(StripLeadingSpokenLeadIns(pKey));
+        string strippedF = StrictPromotionKey(StripLeadingSpokenLeadIns(fKey));
+        if ((strippedP == pKey && strippedF == fKey) || strippedP.Length == 0 || strippedF.Length == 0)
+            return strictKind;
+
+        if (HasBoundaryAlignedPrefix(strippedF, strippedP) && strippedF.Length > strippedP.Length)
+        {
+            string tail = strippedF[strippedP.Length..].Trim();
+            if (tail.Length > 0 && !IsCorrectionTail(tail))
+                return PartialASRStrictDiffKind.TailAppend;
+            return strictKind;
+        }
+
+        // Allow whitespace-only CJK/Latin separator insertion ONLY while keeping strict ordinal case & boundary alignment!
+        if (TryMatchCasePreservingWhitespaceInsensitivePrefix(strippedF, strippedP, out string? wsTail) &&
+            !string.IsNullOrWhiteSpace(wsTail) &&
+            !IsCorrectionTail(wsTail))
+        {
+            return PartialASRStrictDiffKind.TailAppend;
+        }
+
+        return strictKind;
+    }
+
+    private static bool TryMatchCasePreservingWhitespaceInsensitivePrefix(string text, string prefix, out string? tail)
+    {
+        tail = null;
+        int offset = 0;
+        char lastPrefixChar = '\0';
+        foreach (char ch in prefix)
+        {
+            if (char.IsWhiteSpace(ch))
+                continue;
+            while (offset < text.Length && char.IsWhiteSpace(text[offset]))
+                offset++;
+            if (offset == text.Length || text[offset] != ch)
+                return false;
+            lastPrefixChar = ch;
+            offset++;
+        }
+        if (offset >= text.Length)
+            return false;
+
+        char nextChar = text[offset];
+        if (char.IsAsciiLetter(lastPrefixChar) && (char.IsAsciiLetterOrDigit(nextChar) || nextChar is '\'' or '_'))
+            return false;
+        if (char.IsAsciiDigit(lastPrefixChar) && (char.IsAsciiLetterOrDigit(nextChar) || nextChar is '.' or '/'))
+            return false;
+
+        tail = text[offset..].Trim();
+        return tail.Length > 0;
+    }
+
     private static readonly Regex QuotedSpeech = new(
         "\"[^\"]*\"|“[^”]*”|「[^」]*」|『[^』]*』|‘[^’]*’", RegexOptions.NonBacktracking);
     private static readonly string[] CorrectionClauses =

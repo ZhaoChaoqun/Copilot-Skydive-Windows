@@ -668,9 +668,9 @@ public static class WireAndTerraTests
             "terminal done blocked when desktop command executed in batch");
 
         string prompt = wire.BuildSystemPrompt(["move", "click", "hotkey", "show_card"], 1280, 720, "1 card active");
-        check(prompt.Contains("1280x720") && prompt.Contains("ctrl+c") && prompt.Contains("show_card") &&
-              !prompt.Contains("patch_memory") && prompt.Contains("1 card active"),
-            "BuildSystemPrompt dynamically lists enabled tools, Windows hotkeys, dimensions, and overlays");
+        check(!prompt.Contains("1280x720") && prompt.Contains("ctrl+c") && prompt.Contains("show_card") &&
+              !prompt.Contains("patch_memory") && !prompt.Contains("1 card active"),
+            "BuildSystemPrompt lists enabled tools and Windows hotkeys while keeping Tier-1 free of dynamic dimensions and overlays");
 
         string wireRes = wire.FormatWireResults(
             [

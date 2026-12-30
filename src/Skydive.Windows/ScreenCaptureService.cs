@@ -1579,7 +1579,8 @@ public sealed class ScreenCaptureService : IDisposable
             BackdropJpeg: jpeg.Length > 0 ? jpeg : null,
             WindowBounds: windowBounds,
             CapturedAtMonotonic: raw.CapturedAtMonotonic,
-            PixelHash: pixelHash);
+            PixelHash: pixelHash,
+            DpiScale: TryGetMonitorDpiScale(raw.Target.MonitorHandle));
     }
 
     internal static string? ComputeBgraPixelHashHex(byte[] bgra, int width, int height)

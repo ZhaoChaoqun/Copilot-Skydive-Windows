@@ -106,7 +106,7 @@ public static class MacOsParityV113Tests
             prompt.Contains("hotkey search" + Environment.NewLine + "sleep 250" + Environment.NewLine + "text Calculator" + Environment.NewLine + "press return" + Environment.NewLine + "sleep 800" + Environment.NewLine + "Opening Calculator.", StringComparison.Ordinal) &&
             !prompt.Contains("Opening Calculator." + Environment.NewLine + "hotkey search", StringComparison.Ordinal) &&
             prompt.Contains("Reserve explicit `platter` + `label` strictly for diagram/canvas layouts", StringComparison.Ordinal) &&
-            prompt.Contains(@"ink text1 white 20 400,130:Tomorrow's schedule:\n10:00 Design sync\n14:30 Project review", StringComparison.Ordinal);
+            prompt.Contains(@"ink text1 white 400,130:Tomorrow's schedule:\n10:00 Design sync\n14:30 Project review", StringComparison.Ordinal);
         string[] disallowedApps = ["Teams", "Slack", "Outlook", "WeChat", "Messages", "WhatsApp"];
         bool appAgnostic = disallowedApps.All(app => !prompt.Contains(app, StringComparison.OrdinalIgnoreCase));
         check(promptOk && appAgnostic,

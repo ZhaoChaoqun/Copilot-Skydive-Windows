@@ -73,7 +73,7 @@ internal static class V165ReplyActionOrderTests
             !replyPrompt.Contains("- Action-first & brief progress narration:", StringComparison.Ordinal) &&
             replyExamples.Contains("Launch Calculator (continue — no `done`):", StringComparison.Ordinal) &&
             replyExamples.IndexOf("Opening Calculator.", StringComparison.Ordinal) < replyExamples.IndexOf("hotkey search", StringComparison.Ordinal) &&
-            replyPrompt.Contains("ink text1 white 20 400,130:Tomorrow's schedule:\\n10:00 Design sync\\n14:30 Project review", StringComparison.Ordinal) &&
+            replyPrompt.Contains("ink text1 white 400,130:Tomorrow's schedule:\\n10:00 Design sync\\n14:30 Project review", StringComparison.Ordinal) &&
             replyPrompt.Contains("- Direct action first:", StringComparison.Ordinal);
 
         // Both Launch Calculator examples parse cleanly through SkydiveWireStreamParser!
@@ -232,7 +232,8 @@ internal static class V165ReplyActionOrderTests
                 bool ok =
                     w1 == TerraKvWarmupOutcome.Warmed &&
                     w2 == TerraKvWarmupOutcome.Warmed &&
-                    geomChanged &&
+                    !geomChanged &&
+                    string.Equals(expectedAfterReset, expected1600, StringComparison.Ordinal) &&
                     w3 == TerraKvWarmupOutcome.Warmed &&
                     session.ReplyActionOrder == tc.Order &&
                     visualWarmupDispatched &&

@@ -1486,51 +1486,19 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
         CursorSpeedPreset cursorSpeedPreset,
         out int? promptChars)
     {
-        CancellationTokenSource? kvToCancel = null;
-        CancellationTokenSource? visualToCancel = null;
-        CancellationTokenSource? specToCancel = null;
-        List<CancellationTokenSource>? rollbackCancels = null;
-        List<(ModelTokenUsage Usage, string? ReasoningEffort, int RetainedImages)>? abortedUsages = null;
-        bool changed = false;
+        // PR #185: Tier-1 instructions are strictly immutable across display geometry, scale, and
+        // cursor speed preset changes to preserve Azure Prompt Cache hits and the previous_response_id
+        // delta chain. Sync ONLY the speculation-compatibility metadata fields without mutating
+        // _currentInstructions, invalidating the chain, bumping _conversationStateVersion, or cancelling warmups.
         lock (_turnGate)
         {
             _syncedPictureWidth = Math.Max(1, pictureWidth);
             _syncedPictureHeight = Math.Max(1, pictureHeight);
             _syncedPointsPerPixel = displayPointsPerPixel;
             _syncedCursorSpeedPreset = cursorSpeedPreset;
-            if (_managesSystemPrompt)
-            {
-                string updated = SkydiveWireProtocol.Default.BuildSystemPrompt(
-                    SkydiveWireProtocol.Default.SupportedToolNames,
-                    _syncedPictureWidth,
-                    _syncedPictureHeight,
-                    visibleOverlaysSummary: null,
-                    memorySnapshot: _frozenMemorySnapshot,
-                    userCustomInstructions: _userCustomInstructions,
-                    includeVoiceAdmissionRules: _includeVoiceAdmissionRules,
-                    replyActionOrder: _replyActionOrder);
-                if (!string.Equals(updated, _currentInstructions, StringComparison.Ordinal))
-                {
-                    // PR #111 P0 fix: restore any awaiting pre-adoption promotion BEFORE bumping _conversationStateVersion!
-                    specToCancel = DetachUnpromotedSpeculativeLocked(out rollbackCancels, out abortedUsages);
-                    _currentInstructions = updated;
-                    unchecked { _conversationStateVersion++; }
-                    _window.InvalidateChain();
-                    changed = true;
-                    if (_kvWarmupInFlightPrefix is { } inFlight && inFlight != CurrentKvWarmupPrefixKeyLocked())
-                        kvToCancel = DetachKvWarmupLocked();
-                    if (_visualKvWarmupInFlightKey is not null)
-                        visualToCancel = DetachVisualKvWarmupLocked();
-                }
-            }
             promptChars = _currentInstructions.Length;
         }
-        TryCancel(specToCancel);
-        CancelAll(rollbackCancels);
-        EmitAbortedSpeculativeUsages(abortedUsages);
-        TryCancelAndDispose(kvToCancel);
-        TryCancel(visualToCancel);
-        return changed;
+        return false;
     }
 
     public void CancelKvWarmup()
