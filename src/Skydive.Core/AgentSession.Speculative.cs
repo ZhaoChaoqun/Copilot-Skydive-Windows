@@ -3634,7 +3634,7 @@ public sealed partial class AgentSession
                     return null;
                 if (promotionResult.TerminalMetadata is { IsHardSafetyOrZeroUsageStop: true } hardMeta)
                 {
-                    return CompleteHardStoppedSpeculativeWithoutRetry(resolved, effectiveUid, finalPrompt, hardMeta, promotionTaskId);
+                    return CompleteHardStoppedSpeculativeWithoutRetry(resolved, effectiveUid, finalPrompt, hardMeta, promotionTaskId, promotionCts.Token, entryStillValid);
                 }
                 return await SubmitTurnCoreAsync(finalPrompt, fromVoice: true, promotionCts.Token, promotedSpeculative: null, forceFreshCapture: contextDrifted, voiceUtteranceId: voiceUtteranceId, entryStillValid: entryStillValid, expectedEpochForFallback: verifyEpoch, ownedPromotionTaskId: promotionTaskId).ConfigureAwait(false);
             }
@@ -3661,7 +3661,7 @@ public sealed partial class AgentSession
                     return null;
 
                 if (liveTermMeta is { IsHardSafetyOrZeroUsageStop: true })
-                    return CompleteHardStoppedSpeculativeWithoutRetry(resolved, effectiveUid, finalPrompt, liveTermMeta, promotionTaskId);
+                    return CompleteHardStoppedSpeculativeWithoutRetry(resolved, effectiveUid, finalPrompt, liveTermMeta, promotionTaskId, promotionCts.Token, entryStillValid);
 
                 return await SubmitTurnCoreAsync(finalPrompt, fromVoice: true, promotionCts.Token, promotedSpeculative: null, forceFreshCapture: true, voiceUtteranceId: voiceUtteranceId, entryStillValid: entryStillValid, expectedEpochForFallback: verifyEpoch, ownedPromotionTaskId: promotionTaskId).ConfigureAwait(false);
             }
@@ -3716,7 +3716,9 @@ public sealed partial class AgentSession
         string? effectiveUid,
         string finalPrompt,
         ResponseTerminalMetadata hardMeta,
-        ulong promotionTaskId)
+        ulong promotionTaskId,
+        CancellationToken callerCt = default,
+        Func<bool>? entryStillValid = null)
     {
         bool preserveNewerActiveVoice = false;
         bool voiceSessionLive;
@@ -3741,10 +3743,15 @@ public sealed partial class AgentSession
                 long currentEpoch = TurnEpoch;
                 lock (_speculativeGate)
                 {
-                    bool ownsPromotionNow = _speculativePromotionTaskId == promotionTaskId &&
+                    bool ownsPromotionNow = _isPromotingSpeculative &&
+                                            _speculativePromotionTaskId == promotionTaskId &&
+                                            _speculativePromotionCts is not { IsCancellationRequested: true } &&
+                                            !callerCt.IsCancellationRequested &&
+                                            !IsVoiceMutedNow &&
+                                            (entryStillValid is null || entryStillValid()) &&
                                             currentEpoch == resolved.TurnEpoch &&
                                             _activeTurn is null;
-                    // Codex R3 P2 #2: If promotion ownership was already lost (e.g. superseded/interrupted),
+                    // Codex R3 P2 #2 + R4 P2: If promotion ownership, cancellation, mute, or voice generation was lost,
                     // bail out cleanly without touching voice buffers, feedback, decision state, or HUD!
                     if (!ownsPromotionNow)
                         return null;

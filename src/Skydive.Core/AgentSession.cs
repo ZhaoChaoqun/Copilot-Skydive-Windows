@@ -2290,7 +2290,9 @@ public sealed partial class AgentSession : IDisposable
                                    promotedSpeculative.TelemetryUtteranceId ?? voiceUtteranceId,
                                    userInput,
                                    rejectedLiveMeta,
-                                   hardPromId)
+                                   hardPromId,
+                                   externalCt,
+                                   entryStillValid)
                                ?? new AgentTurnReport(0, false, true, false, string.Empty, 0, 0, "Speculative promotion cancelled before adoption.");
                     }
                     finally
