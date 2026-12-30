@@ -283,9 +283,28 @@ public sealed partial class PersistentVoiceClient : IDisposable
         ITelemetrySink? telemetry = null,
         Func<double>? nowProvider = null)
         : this(
-            () => new ClientWebSocketAdapter((connection ?? throw new ArgumentNullException(nameof(connection))).NotifyAuthRejected),
-            async ct => await connection.GetWebSocketAuthHeadersForTargetAsync(connection.VoiceLiveUri, ct, forTranscription: true).ConfigureAwait(false),
+            connection ?? throw new ArgumentNullException(nameof(connection)),
             connection.VoiceLiveUri,
+            turnDetector,
+            turnOptions,
+            connectOnStart,
+            telemetry,
+            nowProvider)
+    {
+    }
+
+    private PersistentVoiceClient(
+        AzureConnection connection,
+        Uri frozenEndpoint,
+        IAcousticTurnDetector? turnDetector,
+        AcousticTurnOptions? turnOptions,
+        bool connectOnStart,
+        ITelemetrySink? telemetry,
+        Func<double>? nowProvider)
+        : this(
+            () => new ClientWebSocketAdapter(connection.NotifyAuthRejected),
+            async ct => await connection.GetWebSocketAuthHeadersForTargetAsync(frozenEndpoint, ct, forTranscription: true).ConfigureAwait(false),
+            frozenEndpoint,
             turnDetector,
             turnOptions,
             connectOnStart,

@@ -1058,7 +1058,7 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
         _injectedHandler = handler;
         _hasCustomHttpHandler = hasCustomHttpHandler;
         _allowKvWarmupWithCustomHandler = allowKvWarmupWithCustomHandler;
-        _options = options ?? new TerraClientOptions();
+        _options = options ?? new TerraClientOptions { Model = _connection.EffectiveChatModel };
         _replyActionOrder = _options.ReplyActionOrder ?? ReplyActionOrder.ActionBeforeReply;
         _includeVoiceAdmissionRules = _options.IncludeVoiceAdmissionRules;
         _telemetry = telemetry ?? NullTelemetrySink.Instance;
@@ -1714,7 +1714,8 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
             timeoutCts.CancelAfter(TimeSpan.FromSeconds(15));
             var token = timeoutCts.Token;
 
-            var authHeaders = await _prewarmConnection.GetWebSocketAuthHeadersAsync(token).ConfigureAwait(false);
+            Uri warmupUri = _prewarmConnection.ResponsesUri;
+            var authHeaders = await _prewarmConnection.GetWebSocketAuthHeadersForTargetAsync(warmupUri, token).ConfigureAwait(false);
 
             if (TryCheckKvWarmupAbort(generation, prefixKey, checkPrefix: true, warmupToken, out TerraKvWarmupOutcome abortPostAuth))
             {
@@ -1747,7 +1748,7 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
                     httpClient = EnsureHttpClientLocked();
             }
 
-            using var request = new HttpRequestMessage(HttpMethod.Post, _connection.ResponsesUri);
+            using var request = new HttpRequestMessage(HttpMethod.Post, warmupUri);
             ApplyAuthHeaders(request, authHeaders);
             request.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
             request.Content = new ByteArrayContent(bodyBytes);
@@ -1772,7 +1773,7 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
                     .ConfigureAwait(false);
                 statusCode = (int)resp.StatusCode;
                 if (resp.StatusCode is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden)
-                    _connection.NotifyAuthRejected(AzureConnection.TryExtractBearerToken(request));
+                    _prewarmConnection.NotifyAuthRejected(AzureConnection.TryExtractBearerToken(request));
                 if (statusCode == 429)
                 {
                     headerRetryAfter = TerraRateLimitGate.ExtractRetryAfterSeconds(resp);
@@ -2146,7 +2147,8 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
             timeoutCts.CancelAfter(TimeSpan.FromSeconds(15));
             CancellationToken token = timeoutCts.Token;
 
-            var authHeaders = await _prewarmConnection.GetWebSocketAuthHeadersAsync(token).ConfigureAwait(false);
+            Uri visualWarmupUri = _prewarmConnection.ResponsesUri;
+            var authHeaders = await _prewarmConnection.GetWebSocketAuthHeadersForTargetAsync(visualWarmupUri, token).ConfigureAwait(false);
 
             byte[] bodyBytes;
             HttpClient? httpClient = null;
@@ -2191,7 +2193,7 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
                 return TerraKvWarmupOutcome.Cancelled;
             }
 
-            using var request = new HttpRequestMessage(HttpMethod.Post, _connection.ResponsesUri);
+            using var request = new HttpRequestMessage(HttpMethod.Post, visualWarmupUri);
             ApplyAuthHeaders(request, authHeaders);
             request.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
             request.Content = new ByteArrayContent(bodyBytes);
@@ -2210,7 +2212,7 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
                     .ConfigureAwait(false);
                 statusCode = (int)resp.StatusCode;
                 if (resp.StatusCode is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden)
-                    _connection.NotifyAuthRejected(AzureConnection.TryExtractBearerToken(request));
+                    _prewarmConnection.NotifyAuthRejected(AzureConnection.TryExtractBearerToken(request));
                 if (statusCode == 429)
                 {
                     headerRetryAfter = TerraRateLimitGate.ExtractRetryAfterSeconds(resp);
@@ -2566,7 +2568,7 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
                     .ConfigureAwait(false);
                 statusCode = (int)resp.StatusCode;
                 if (resp.StatusCode is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden)
-                    _connection.NotifyAuthRejected(AzureConnection.TryExtractBearerToken(probe));
+                    _prewarmConnection.NotifyAuthRejected(AzureConnection.TryExtractBearerToken(probe));
                 if (statusCode == 429)
                     _rateLimitGate.Arm(TerraRateLimitGate.ExtractRetryAfterSeconds(resp));
             }
@@ -3619,7 +3621,8 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
         double startedAt = _nowProvider();
         try
         {
-            var authHeaders = await _connection.GetWebSocketAuthHeadersAsync(linkedToken).ConfigureAwait(false);
+            Uri turnUri = _connection.ResponsesUri;
+            var authHeaders = await _connection.GetWebSocketAuthHeadersForTargetAsync(turnUri, linkedToken).ConfigureAwait(false);
             linkedToken.ThrowIfCancellationRequested();
 
             int rateLimitRetries = 0;
@@ -3667,7 +3670,7 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
                     return;
                 }
 
-                using var httpRequest = new HttpRequestMessage(HttpMethod.Post, _connection.ResponsesUri);
+                using var httpRequest = new HttpRequestMessage(HttpMethod.Post, turnUri);
                 ApplyAuthHeaders(httpRequest, authHeaders);
                 httpRequest.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("text/event-stream"));
                 httpRequest.Content = new ByteArrayContent(requestBody);
@@ -4143,7 +4146,8 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
         {
             // PR #49 P1 fix: _isPreparingResponse stays true across auth resolution so concurrent
             // PrewarmKvCacheAsync() / PreWarmConnectionAsync() calls never slip through during auth await.
-            var authHeaders = await _connection.GetWebSocketAuthHeadersAsync(token).ConfigureAwait(false);
+            Uri formalUri = _connection.ResponsesUri;
+            var authHeaders = await _connection.GetWebSocketAuthHeadersForTargetAsync(formalUri, token).ConfigureAwait(false);
             token.ThrowIfCancellationRequested();
 
             CancelPrewarmTasks();
@@ -4218,7 +4222,7 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
                         httpClient = EnsureHttpClientLocked();
                 }
 
-                using var httpRequest = new HttpRequestMessage(HttpMethod.Post, _connection.ResponsesUri);
+                using var httpRequest = new HttpRequestMessage(HttpMethod.Post, formalUri);
                 ApplyAuthHeaders(httpRequest, authHeaders);
                 httpRequest.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("text/event-stream"));
                 httpRequest.Content = new ByteArrayContent(body);

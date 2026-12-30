@@ -126,6 +126,7 @@ internal static class V168EnvConfigIsolationTests
             // 3. Portable tester bundle (no LocalAppData .env -> AppBase .env applies cleanly)
             string emptyLocal = Path.Combine(tmp, "empty-local");
             var snapPortable = SkydiveEnvConfig.LoadSnapshot(
+                processEnvValues: new Dictionary<string, string>(),
                 localAppDataDir: emptyLocal,
                 baseDirectory: appBase);
             bool portableOk =
@@ -304,6 +305,7 @@ internal static class V168EnvConfigIsolationTests
 
             // Clean config with zero conflicts/clears MUST NOT emit config.override_applied!
             var cleanSnap = SkydiveEnvConfig.LoadSnapshot(
+                processEnvValues: new Dictionary<string, string>(),
                 localAppDataDir: Path.Combine(tmp, "none"),
                 baseDirectory: appBase);
             var cleanTel = new CapturingTelemetry();
@@ -431,14 +433,16 @@ internal static class V168EnvConfigIsolationTests
             capturedSocket.ConnectedHeaders.TryGetValue("Authorization", out var dualAuth) &&
             dualAuth == "Bearer entra-dual-token";
 
-        // 5. TerraResponsesClient uses connection.ResponsesUri (NOT static AzureConnection.Responses)!
+        // 5. TerraResponsesClient uses connection.ResponsesUri AND default EffectiveChatModel in wire JSON!
         Uri? capturedTerraUri = null;
+        string? capturedTerraBody = null;
         using var terra = new TerraResponsesClient(
             conn,
-            streamExecutorOverride: (req, _) =>
+            streamExecutorOverride: async (req, ct) =>
             {
                 capturedTerraUri = req.RequestUri;
-                var resp = new HttpResponseMessage(HttpStatusCode.OK)
+                capturedTerraBody = req.Content is not null ? await req.Content.ReadAsStringAsync(ct).ConfigureAwait(false) : null;
+                return new HttpResponseMessage(HttpStatusCode.OK)
                 {
                     Content = new StringContent(
                         "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"done\\n\"}\n\n" +
@@ -446,13 +450,83 @@ internal static class V168EnvConfigIsolationTests
                         System.Text.Encoding.UTF8,
                         "text/event-stream")
                 };
-                return Task.FromResult(resp);
             },
             telemetry: NullTelemetrySink.Instance);
         _ = await terra.StreamTurnAsync(new ModelTurnRequest("sys", "hi", []), _ => { }, CancellationToken.None);
-        bool terraUsesInstanceUri = capturedTerraUri == conn.ResponsesUri;
+        bool terraUsesInstanceUriAndModel =
+            capturedTerraUri == conn.ResponsesUri &&
+            capturedTerraBody is not null &&
+            capturedTerraBody.Contains("\"model\":\"custom-chat-model\"", StringComparison.Ordinal);
 
-        check(instanceUrisOk && primaryGotKey && otherGotEntra && sttNoSplice && dualRailNoSplice && terraUsesInstanceUri,
-            $"v1.68 #179: AzureConnection instance URIs & target-matched auth prevent cross-resource key splicing across Responses/STT/DualRail (uris={instanceUrisOk}, priKey={primaryGotKey}, othEntra={otherGotEntra}, stt={sttNoSplice}, dual={dualRailNoSplice}, terra={terraUsesInstanceUri})");
+        // 6. R1 P1 #3: Separate _prewarmConnection uses its OWN ResponsesUri and auth headers during KV warmup!
+        var prewarmConn = new AzureConnection(
+            _ => ValueTask.FromResult("prewarm-entra-token"),
+            k => k switch
+            {
+                SkydiveEnvConfig.AzureEndpointEnvVar => "https://prewarm-res.cognitiveservices.azure.com",
+                SkydiveEnvConfig.AzureApiKeyEnvVar => "prewarm-key-only",
+                _ => null
+            });
+        Uri? capturedWarmupUri = null;
+        string? capturedWarmupKey = null;
+        using var terraSplitPrewarm = new TerraResponsesClient(
+            conn,
+            prewarmConnection: prewarmConn,
+            kvWarmupExecutorOverride: (req, _) =>
+            {
+                capturedWarmupUri = req.RequestUri;
+                capturedWarmupKey = req.Headers.TryGetValues("api-key", out var kv) ? kv.FirstOrDefault() : null;
+                return Task.FromResult(("{\"id\":\"w1\",\"usage\":{\"input_tokens\":10,\"output_tokens\":1}}", 200));
+            },
+            telemetry: NullTelemetrySink.Instance);
+        _ = await terraSplitPrewarm.PrewarmKvCacheAsync(ct: CancellationToken.None);
+        bool prewarmMatchedOwnConnection =
+            capturedWarmupUri?.AbsoluteUri == "https://prewarm-res.openai.azure.com/openai/v1/responses" &&
+            capturedWarmupKey == "prewarm-key-only";
+
+        // 7. R1 P2 #5 & #6: Case-insensitive Windows env var keys + dynamic CreateReader updates for both tracked and model keys!
+        string dynTmp = Path.Combine(Path.GetTempPath(), $"skydive-v168-dyn-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(dynTmp);
+        bool caseInsensitiveAndDynamicOk;
+        try
+        {
+            string dynEnv = Path.Combine(dynTmp, ".env");
+            File.WriteAllText(dynEnv,
+                "azure_openai_endpoint=https://res-a.cognitiveservices.azure.com\n" +
+                "azure_openai_api_key=key-a\n" +
+                "skydive_terra_model=file-model\n");
+
+            var ciSnap = SkydiveEnvConfig.LoadSnapshot(
+                searchPaths: [dynEnv],
+                processEnvValues: new Dictionary<string, string>
+                {
+                    ["AZURE_OPENAI_ENDPOINT"] = "https://res-b.openai.azure.com"
+                });
+            bool ciCleared =
+                ciSnap.GetValue("AZURE_OPENAI_ENDPOINT") == "https://res-b.openai.azure.com" &&
+                ciSnap.GetValue("AZURE_OPENAI_API_KEY") is null &&
+                ciSnap.ClearedInheritedKeys.Contains("AZURE_OPENAI_API_KEY", StringComparer.OrdinalIgnoreCase);
+
+            string? dynModel = "model-v1";
+            string? dynEndpoint = null;
+            var dynReader = SkydiveEnvConfig.CreateReader([dynEnv], k =>
+                string.Equals(k, SkydiveEnvConfig.TerraModelEnvVar, StringComparison.OrdinalIgnoreCase) ? dynModel :
+                string.Equals(k, SkydiveEnvConfig.AzureEndpointEnvVar, StringComparison.OrdinalIgnoreCase) ? dynEndpoint : null);
+            bool beforeMut = SkydiveEnvConfig.ResolveTerraModel(dynReader) == "model-v1" &&
+                             SkydiveEnvConfig.ResolveAzureApiKey(dynReader) == "key-a";
+            dynModel = "model-v2";
+            dynEndpoint = "https://res-c.openai.azure.com";
+            bool afterMut = SkydiveEnvConfig.ResolveTerraModel(dynReader) == "model-v2" &&
+                            SkydiveEnvConfig.ResolveAzureApiKey(dynReader) is null;
+            caseInsensitiveAndDynamicOk = ciCleared && beforeMut && afterMut;
+        }
+        finally
+        {
+            try { Directory.Delete(dynTmp, recursive: true); } catch { }
+        }
+
+        check(instanceUrisOk && primaryGotKey && otherGotEntra && sttNoSplice && dualRailNoSplice &&
+              terraUsesInstanceUriAndModel && prewarmMatchedOwnConnection && caseInsensitiveAndDynamicOk,
+            $"v1.68 #179: AzureConnection instance URIs/model, prewarm connection isolation, target-matched auth, case-insensitivity, and dynamic CreateReader all pass (uris={instanceUrisOk}, priKey={primaryGotKey}, othEntra={otherGotEntra}, stt={sttNoSplice}, dual={dualRailNoSplice}, terra={terraUsesInstanceUriAndModel}, prewarm={prewarmMatchedOwnConnection}, ciDyn={caseInsensitiveAndDynamicOk})");
     }
 }

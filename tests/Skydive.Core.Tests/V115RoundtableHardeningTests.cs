@@ -285,7 +285,8 @@ internal static class V115RoundtableHardeningTests
             var paths = SkydiveEnvConfig.DefaultDotEnvSearchPaths(
                 localAppDataDir: localData,
                 baseDirectory: sub,
-                currentDirectory: tmp);
+                currentDirectory: tmp,
+                processEnvReader: _ => null);
             var reader = SkydiveEnvConfig.CreateReader(paths);
             precOk = SkydiveEnvConfig.ResolveAzureEndpoint(reader) == "https://user-right.cognitiveservices.azure.com";
 

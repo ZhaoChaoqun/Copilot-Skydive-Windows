@@ -441,7 +441,7 @@ public static class SkydiveEnvConfig
     /// </summary>
     public static Dictionary<string, string> ParseDotEnv(string? content)
     {
-        var result = new Dictionary<string, string>(StringComparer.Ordinal);
+        var result = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         if (string.IsNullOrEmpty(content))
             return result;
 
@@ -650,16 +650,27 @@ public static class SkydiveEnvConfig
         return false;
     }
 
-    private static EnvConfigSnapshot MergeLayers(
+        private static Dictionary<string, string> ToCaseInsensitiveLayer(IReadOnlyDictionary<string, string> input)
+        {
+            var dict = new Dictionary<string, string>(input.Count, StringComparer.OrdinalIgnoreCase);
+            foreach (var kv in input)
+            {
+                if (!string.IsNullOrWhiteSpace(kv.Key))
+                    dict[kv.Key] = kv.Value;
+            }
+            return dict;
+        }
+
+        private static EnvConfigSnapshot MergeLayers(
         IReadOnlyList<CachedDotEnvLayer> dotEnvLayers,
         IReadOnlyDictionary<string, string>? processEnvValues,
         Func<string, string?>? untrackedProcessEnvFallback = null)
     {
-        var merged = new Dictionary<string, string>(StringComparer.Ordinal);
-        var keySources = new Dictionary<string, string>(StringComparer.Ordinal);
-        var dotEnvDefiningSources = new Dictionary<string, List<string>>(StringComparer.Ordinal);
-        var clearedKeySet = new HashSet<string>(StringComparer.Ordinal);
-        var maskedOrClearedKeys = new HashSet<string>(StringComparer.Ordinal);
+        var merged = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        var keySources = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        var dotEnvDefiningSources = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
+        var clearedKeySet = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var maskedOrClearedKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
         void ClearInheritedApiKeyIfNeeded(string apiKeyName, IReadOnlyDictionary<string, string> layerValues, string label)
         {
@@ -676,8 +687,12 @@ public static class SkydiveEnvConfig
             }
         }
 
-        void ApplyLayer(IReadOnlyDictionary<string, string> layerValues, string label, bool isDotEnv)
+        void ApplyLayer(IReadOnlyDictionary<string, string> rawLayerValues, string label, bool isDotEnv)
         {
+            if (rawLayerValues.Count == 0)
+                return;
+
+            var layerValues = ToCaseInsensitiveLayer(rawLayerValues);
             if (layerValues.Count == 0)
                 return;
 
@@ -686,7 +701,7 @@ public static class SkydiveEnvConfig
             string? transcriptionBefore = NormalizeEndpointComparisonKey(EffectiveTranscriptionEndpointRaw(merged));
 
             bool setsPrimaryAlias = LayerSetsNonEmptyPrimaryEndpoint(layerValues);
-            var preview = new Dictionary<string, string>(merged, StringComparer.Ordinal);
+            var preview = new Dictionary<string, string>(merged, StringComparer.OrdinalIgnoreCase);
             if (setsPrimaryAlias)
             {
                 foreach (string alias in PrimaryEndpointKeys)
@@ -841,7 +856,7 @@ public static class SkydiveEnvConfig
     public static Dictionary<string, string> LoadDotEnvValues(IEnumerable<string>? searchPaths = null)
     {
         var snapshot = LoadSnapshot(searchPaths: searchPaths, processEnvValues: null);
-        return new Dictionary<string, string>(snapshot.Values, StringComparer.Ordinal);
+        return new Dictionary<string, string>(snapshot.Values, StringComparer.OrdinalIgnoreCase);
     }
 
     /// <summary>
@@ -855,8 +870,9 @@ public static class SkydiveEnvConfig
         string? baseDirectory = null,
         string? explicitEnvFile = null)
     {
-        Func<string, string?>? envLookup = processEnvValues is not null
-            ? k => processEnvValues.TryGetValue(k, out string? v) ? v : null
+        Dictionary<string, string>? ciProcessEnv = processEnvValues is not null ? ToCaseInsensitiveLayer(processEnvValues) : null;
+        Func<string, string?>? envLookup = ciProcessEnv is not null
+            ? k => ciProcessEnv.TryGetValue(k, out string? v) ? v : null
             : null;
         IEnumerable<string> resolvedPaths = searchPaths ??
             DefaultDotEnvSearchPaths(
@@ -865,36 +881,50 @@ public static class SkydiveEnvConfig
                 explicitEnvFile: explicitEnvFile,
                 processEnvReader: envLookup);
         var dotEnvLayers = ReadDotEnvLayers(resolvedPaths, localAppDataDir, baseDirectory, explicitEnvFile, envLookup);
-        return MergeLayers(dotEnvLayers, processEnvValues);
+        return MergeLayers(dotEnvLayers, ciProcessEnv);
     }
 
     /// <summary>
     /// Creates a deterministic environment reader that layers <paramref name="searchPaths"/> (low-to-high)
     /// beneath <paramref name="processEnvReader"/> (highest precedence) via the unified anti-splicing merger.
+    /// Dynamically evaluates <paramref name="processEnvReader"/> on every lookup for all keys (both tracked
+    /// endpoint/credential pairs and ordinary configuration keys).
     /// </summary>
     public static Func<string, string?> CreateReader(
         IEnumerable<string> searchPaths,
         Func<string, string?>? processEnvReader = null)
     {
         var dotEnvLayers = ReadDotEnvLayers(searchPaths, processEnvReader: processEnvReader);
-        Dictionary<string, string>? procValues = null;
-        if (processEnvReader is not null)
+        var dotEnvOnly = MergeLayers(dotEnvLayers, null);
+        if (processEnvReader is null)
+            return dotEnvOnly.AsReader();
+
+        return key =>
         {
-            var probeKeys = new HashSet<string>(PairedCredentialTrackedKeys, StringComparer.Ordinal);
-            foreach (var layer in dotEnvLayers)
+            if (string.IsNullOrWhiteSpace(key))
+                return null;
+
+            foreach (string tracked in PairedCredentialTrackedKeys)
             {
-                foreach (string k in layer.Values.Keys)
-                    probeKeys.Add(k);
+                if (string.Equals(key, tracked, StringComparison.OrdinalIgnoreCase))
+                {
+                    var procTracked = new Dictionary<string, string>(PairedCredentialTrackedKeys.Length, StringComparer.OrdinalIgnoreCase);
+                    foreach (string tk in PairedCredentialTrackedKeys)
+                    {
+                        string? pv = processEnvReader(tk);
+                        if (pv is not null)
+                            procTracked[tk] = pv;
+                    }
+                    return MergeLayers(dotEnvLayers, procTracked).GetValue(key);
+                }
             }
-            procValues = new Dictionary<string, string>(StringComparer.Ordinal);
-            foreach (string k in probeKeys)
-            {
-                string? val = processEnvReader(k);
-                if (val is not null)
-                    procValues[k] = val;
-            }
-        }
-        return MergeLayers(dotEnvLayers, procValues, untrackedProcessEnvFallback: processEnvReader).AsReader();
+
+            string? directProc = processEnvReader(key);
+            if (directProc is not null)
+                return string.IsNullOrWhiteSpace(directProc) ? null : directProc;
+
+            return dotEnvOnly.GetValue(key);
+        };
     }
 
     internal static void SetDotEnvSearchPathsForTesting(IReadOnlyList<string>? paths)
@@ -960,7 +990,7 @@ public static class SkydiveEnvConfig
     public static EnvConfigSnapshot LoadCurrentSnapshot()
     {
         var dotEnvLayers = GetCachedDotEnvLayers();
-        var procValues = new Dictionary<string, string>(StringComparer.Ordinal);
+        var procValues = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         foreach (System.Collections.DictionaryEntry entry in Environment.GetEnvironmentVariables())
         {
             if (entry.Key is string key && !string.IsNullOrWhiteSpace(key) && entry.Value is string val)
@@ -992,9 +1022,9 @@ public static class SkydiveEnvConfig
         // precedence stay 100% consistent across GetValue, CreateReader, and LoadCurrentSnapshot.
         foreach (string tracked in PairedCredentialTrackedKeys)
         {
-            if (string.Equals(key, tracked, StringComparison.Ordinal))
+            if (string.Equals(key, tracked, StringComparison.OrdinalIgnoreCase))
             {
-                var procTracked = new Dictionary<string, string>(PairedCredentialTrackedKeys.Length, StringComparer.Ordinal);
+                var procTracked = new Dictionary<string, string>(PairedCredentialTrackedKeys.Length, StringComparer.OrdinalIgnoreCase);
                 foreach (string tk in PairedCredentialTrackedKeys)
                 {
                     string? pv = Environment.GetEnvironmentVariable(tk);
