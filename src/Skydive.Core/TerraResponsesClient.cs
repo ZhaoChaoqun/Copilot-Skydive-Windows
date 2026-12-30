@@ -1136,6 +1136,7 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
 
     public TerraClientOptions Options => _options;
     public ReplyActionOrder? DefaultReplyActionOrder => _options.ReplyActionOrder;
+    public bool? DefaultIncludeVoiceAdmissionRules => _options.IncludeVoiceAdmissionRules;
     public TerraConversationWindow Window => _window;
     public int SyncedPictureWidth => _syncedPictureWidth;
     public int SyncedPictureHeight => _syncedPictureHeight;

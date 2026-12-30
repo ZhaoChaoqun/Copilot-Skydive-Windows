@@ -43,8 +43,12 @@ public sealed class AgentSessionOptions
     public ReplyActionOrder? ReplyActionOrder { get; set; }
     /// <summary>Default voice interaction mode (`SKYDIVE_VOICE_INTERACTION_MODE`, macOS PR #139).</summary>
     public VoiceInteractionMode VoiceInteractionMode { get; set; } = SkydiveEnvConfig.ResolveVoiceInteractionMode();
-    /// <summary>Runtime speaker admission enforcement (`SKYDIVE_SPEAKER_ADMISSION_MODE`: off|shadow|active, default shadow, macOS PR #139).</summary>
-    public SpeakerAdmissionRuntimeMode SpeakerAdmissionMode { get; set; } = SkydiveEnvConfig.ResolveSpeakerAdmissionMode();
+    /// <summary>
+    /// Runtime speaker admission enforcement (`SKYDIVE_SPEAKER_ADMISSION_MODE`: off|shadow|active, default shadow, macOS PR #139).
+    /// When null, <see cref="AgentSession"/> aligns static Active rules with <see cref="IAgentModelClient.DefaultIncludeVoiceAdmissionRules"/>
+    /// when backed by a managed model client so Tier-1 and formal turns never split Prompt Cache prefixes.
+    /// </summary>
+    public SpeakerAdmissionRuntimeMode? SpeakerAdmissionMode { get; set; }
     /// <summary>Opt-in selective Dual-Rail cloud diarization (`SKYDIVE_DUAL_RAIL_DIARIZATION_ENABLED`, default false, macOS PR #139).</summary>
     public bool DualRailDiarizationEnabled { get; set; } = SkydiveEnvConfig.ResolveDualRailDiarizationEnabled();
     /// <summary>Whether telemetry events may include short raw text previews (false redacts `discarded_preview` as `&lt;redacted:N&gt;`, PR #53).</summary>
@@ -488,7 +492,15 @@ public sealed partial class AgentSession : IDisposable
         else if (_options.VoiceInteractionMode == VoiceInteractionMode.PushToTalk)
             _options.PushToTalkEnabled = true;
         _voiceInteractionMode = _options.VoiceInteractionMode;
-        Volatile.Write(ref _speakerAdmissionModeRaw, (int)_options.SpeakerAdmissionMode);
+        SpeakerAdmissionRuntimeMode resolvedAdmissionMode = _options.SpeakerAdmissionMode
+            ?? (_model.DefaultIncludeVoiceAdmissionRules is { } modelIncludesVoiceRules
+                ? (modelIncludesVoiceRules
+                    ? SpeakerAdmissionRuntimeMode.Active
+                    : (SkydiveEnvConfig.ResolveSpeakerAdmissionMode() == SpeakerAdmissionRuntimeMode.Off
+                        ? SpeakerAdmissionRuntimeMode.Off
+                        : SpeakerAdmissionRuntimeMode.Shadow))
+                : SkydiveEnvConfig.ResolveSpeakerAdmissionMode());
+        Volatile.Write(ref _speakerAdmissionModeRaw, (int)resolvedAdmissionMode);
         _speakerEmbeddingEngine = speakerEmbeddingEngine ?? new SpeakerEmbeddingEngine(UnavailableSpeakerEmbeddingBackend.Instance);
         _speakerProfileStore = speakerProfileStore ?? new SpeakerProfileStore(
             Path.Combine(Path.GetTempPath(), $"skydive-speaker-profiles-session-{Guid.NewGuid():N}.json"),
@@ -2760,12 +2772,29 @@ public sealed partial class AgentSession : IDisposable
                     nextLivePictureTime = null;
                     await currentTurn.PhysicalRelease.ConfigureAwait(false);
 
-                    // PR #120 Round-1 P1 #5: Centralize pre-steering cleanup so even late steering arriving
-                    // during WaitForSettleAsync ALWAYS releases held inputs, seals open ink, and refreshes frame!
+                    // PR #120 Round-1 P1 #5 + PR #175 R2 P1 #1: Centralize pre-steering cleanup so even late steering arriving
+                    // during WaitForSettleAsync or response.incomplete ALWAYS releases held inputs and fails closed if stuck!
                     if (_desktop.HeldInputs.Count > 0)
                     {
                         await SafeReleaseAllHeldInputsAsync().ConfigureAwait(false);
                         lastKnownInputTick = _desktop.GetLastInputTick();
+                        if (!IsCurrentTurn(currentTurn.Epoch, turnCt))
+                            return BuildInterruptedReport(currentTurn, stepsExecuted, totalToolCalls, turnStopwatch.ElapsedMilliseconds);
+                        if (_desktop.HeldInputs.Count > 0)
+                        {
+                            return CompleteTurn(
+                                currentTurn,
+                                completed: false,
+                                budgetExhausted: false,
+                                finalSay: string.Empty,
+                                stepsExecuted: stepsExecuted,
+                                totalToolCalls: totalToolCalls,
+                                stopReason: "held_input_release_failed",
+                                totalCaptureMs: totalCaptureMs,
+                                firstTtfbMs: firstTtfbMs,
+                                totalToolExecMs: totalToolExecMs,
+                                turnDoneMs: turnStopwatch.ElapsedMilliseconds);
+                        }
                     }
                     FinishTurnVisualActions(currentTurn, interrupted: true);
                     _captureCoordinator.InvalidatePrewarmedFrames();
@@ -3881,13 +3910,43 @@ public sealed partial class AgentSession : IDisposable
                     }
                 }
 
+                string? discardedPartialProse = null;
+                void FinalizeIncompleteNarration(bool turnContinuing)
+                {
+                    string? partialProse = discardedPartialProse;
+                    lock (_streamingPreviewGate)
+                    {
+                        partialProse ??= _streamedPartialProse;
+                        _streamedPartialProse = null;
+                    }
+                    discardedPartialProse = null;
+
+                    if (latestStepProse is not null)
+                    {
+                        EmitNarration(DesktopOverlayProjector.BuildProseNarrationEvent(
+                            text: latestStepProse,
+                            isStreaming: false,
+                            hasFormalVisualAnswer: turnHasFormalVisualAnswer,
+                            isTurnContinuing: turnContinuing,
+                            activeFrame: activeFrame,
+                            uncomposedBackdropJpeg: _captureCoordinator.LatestBackdropJpeg));
+                    }
+                    else if (partialProse is not null)
+                    {
+                        EmitSay(string.Empty);
+                    }
+                }
+
                 if (IsSteeringYieldRequested())
                 {
+                    if (outcome.IsIncomplete)
+                        FinalizeIncompleteNarration(turnContinuing: true);
+                    if (!IsCurrentTurn(currentTurn.Epoch, turnCt))
+                        return BuildInterruptedReport(currentTurn, stepsExecuted, totalToolCalls, turnStopwatch.ElapsedMilliseconds);
                     await PrepareSteeringYieldContinuationAsync(parsedCommands, 0).ConfigureAwait(false);
                     continue;
                 }
 
-                string? discardedPartialProse = null;
                 if (!outcome.CompletedCleanly && !outcome.IsIncomplete)
                 {
                     // Failed or server-cancelled model response MUST discard trailing partial buffer
@@ -3955,6 +4014,10 @@ public sealed partial class AgentSession : IDisposable
 
                 if (IsSteeringYieldRequested())
                 {
+                    if (outcome.IsIncomplete)
+                        FinalizeIncompleteNarration(turnContinuing: true);
+                    if (!IsCurrentTurn(currentTurn.Epoch, turnCt))
+                        return BuildInterruptedReport(currentTurn, stepsExecuted, totalToolCalls, turnStopwatch.ElapsedMilliseconds);
                     await PrepareSteeringYieldContinuationAsync(parsedCommands, 0).ConfigureAwait(false);
                     continue;
                 }
@@ -3994,29 +4057,13 @@ public sealed partial class AgentSession : IDisposable
                     // retries, finalize any streaming narration pill, and preserve late-arriving steering atomically.
                     if (outcome.IsIncomplete)
                     {
-                        void FinalizeIncompleteNarration(bool turnContinuing)
-                        {
-                            if (latestStepProse is not null)
-                            {
-                                EmitNarration(DesktopOverlayProjector.BuildProseNarrationEvent(
-                                    text: latestStepProse,
-                                    isStreaming: false,
-                                    hasFormalVisualAnswer: turnHasFormalVisualAnswer,
-                                    isTurnContinuing: turnContinuing,
-                                    activeFrame: activeFrame,
-                                    uncomposedBackdropJpeg: _captureCoordinator.LatestBackdropJpeg));
-                            }
-                            else if (discardedPartialProse is not null)
-                            {
-                                EmitSay(string.Empty);
-                            }
-                        }
-
                         bool heldInputReleaseFailed = false;
                         if (_desktop.HeldInputs.Count > 0)
                         {
                             await SafeReleaseAllHeldInputsAsync().ConfigureAwait(false);
                             lastKnownInputTick = _desktop.GetLastInputTick();
+                            if (!IsCurrentTurn(currentTurn.Epoch, turnCt))
+                                return BuildInterruptedReport(currentTurn, stepsExecuted, totalToolCalls, turnStopwatch.ElapsedMilliseconds);
                             heldInputReleaseFailed = _desktop.HeldInputs.Count > 0;
                         }
 
@@ -4027,18 +4074,24 @@ public sealed partial class AgentSession : IDisposable
                         if (canRetryIncomplete)
                         {
                             FinalizeIncompleteNarration(turnContinuing: true);
+                            if (!IsCurrentTurn(currentTurn.Epoch, turnCt))
+                                return BuildInterruptedReport(currentTurn, stepsExecuted, totalToolCalls, turnStopwatch.ElapsedMilliseconds);
                             if (IsSteeringYieldRequested())
                             {
                                 consecutiveIncompleteProseSteps = 0;
                                 await PrepareSteeringYieldContinuationAsync(parsedCommands, 0).ConfigureAwait(false);
                                 continue;
                             }
-                            UpdateSnapshot(s => s with
-                            {
-                                State = AgentSessionState.Thinking,
-                                StatusText = "Continuing...",
-                                HeldInputs = _desktop.HeldInputs.ToArray()
-                            });
+                            UpdateSnapshotIf(
+                                () => IsCurrentTurn(currentTurn.Epoch, turnCt),
+                                s => s with
+                                {
+                                    State = AgentSessionState.Thinking,
+                                    StatusText = "Continuing...",
+                                    HeldInputs = _desktop.HeldInputs.ToArray()
+                                });
+                            if (!IsCurrentTurn(currentTurn.Epoch, turnCt))
+                                return BuildInterruptedReport(currentTurn, stepsExecuted, totalToolCalls, turnStopwatch.ElapsedMilliseconds);
                             nextUserText = "[INCOMPLETE_RESPONSE] Your previous response was truncated before completing. Continue from the current screen.";
                             nextImages = [];
                             nextImagesAccessRevision = null;
@@ -4057,12 +4110,16 @@ public sealed partial class AgentSession : IDisposable
                         if (yieldBeforeIncompleteStop)
                         {
                             FinalizeIncompleteNarration(turnContinuing: true);
+                            if (!IsCurrentTurn(currentTurn.Epoch, turnCt))
+                                return BuildInterruptedReport(currentTurn, stepsExecuted, totalToolCalls, turnStopwatch.ElapsedMilliseconds);
                             consecutiveIncompleteProseSteps = 0;
                             await PrepareSteeringYieldContinuationAsync(parsedCommands, 0).ConfigureAwait(false);
                             continue;
                         }
 
                         FinalizeIncompleteNarration(turnContinuing: false);
+                        if (!IsCurrentTurn(currentTurn.Epoch, turnCt))
+                            return BuildInterruptedReport(currentTurn, stepsExecuted, totalToolCalls, turnStopwatch.ElapsedMilliseconds);
                         return CompleteTurn(
                             currentTurn,
                             completed: false,

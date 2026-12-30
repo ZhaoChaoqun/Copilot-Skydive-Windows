@@ -898,6 +898,11 @@ public interface IAgentModelClient
     /// </summary>
     ReplyActionOrder? DefaultReplyActionOrder => null;
     /// <summary>
+    /// Whether the model client's managed Tier-1/Reset/Geometry-sync system prompt includes static
+    /// Active speaker admission rules (macOS PR #139 / #175), or <c>null</c> when unmanaged.
+    /// </summary>
+    bool? DefaultIncludeVoiceAdmissionRules => null;
+    /// <summary>
     /// Synchronizes transport geometry metadata without concrete Terra* downcasts (PR #41).
     /// Returns updated prompt character count, or <c>null</c> when unsupported.
     /// </summary>

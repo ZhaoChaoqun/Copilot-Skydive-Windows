@@ -203,13 +203,28 @@ internal static class V165ReplyActionOrderTests
                 session.OnVoiceSessionStarted();
                 long? onsetRev = session.OnVoiceSpeechStarted("u_v165");
                 await session.PreFetchVoiceFrameAsync(onsetRevision: onsetRev);
-                await WaitUntilAsync(() => captured.Count >= 4, 2000);
+                bool visualWarmupDispatched = await WaitUntilAsync(() => captured.Count >= 4, 2000);
 
                 var metrics = new SpeechUtteranceMetrics(0.08, 0.04, 450, 15);
                 session.OnVoiceStablePartialTranscript("Check screen", metrics, "u_v165");
                 session.OnVoiceSpeechStopped(metrics, "u_v165");
-                await WaitUntilAsync(() => captured.Count >= 5, 2000);
-                var voiceReport = await session.HandleVoiceFinalTranscriptAsync("Check screen", metrics, "u_v165");
+                bool preFinalSpeculationMatchesMode;
+                bool finalAdoptedWithoutExtraRequest;
+                if (!includeVoiceRules)
+                {
+                    // Shadow mode MUST dispatch speculative request BEFORE Final arrives, and Final must adopt it (count stays 5).
+                    preFinalSpeculationMatchesMode = await WaitUntilAsync(() => captured.Count >= 5, 2000);
+                    var voiceReportShadow = await session.HandleVoiceFinalTranscriptAsync("Check screen", metrics, "u_v165");
+                    finalAdoptedWithoutExtraRequest = voiceReportShadow is { Completed: true } && captured.Count == 5;
+                }
+                else
+                {
+                    // Active speaker admission intentionally suppresses pre-Final speculation until speaker admission completes at Final.
+                    await Task.Delay(80);
+                    preFinalSpeculationMatchesMode = captured.Count == 4;
+                    var voiceReportActive = await session.HandleVoiceFinalTranscriptAsync("Check screen", metrics, "u_v165");
+                    finalAdoptedWithoutExtraRequest = voiceReportActive is { Completed: true } && captured.Count == 5;
+                }
 
                 var formalReport = await session.SubmitTurnAsync("Check screen again", fromVoice: false);
 
@@ -220,7 +235,9 @@ internal static class V165ReplyActionOrderTests
                     geomChanged &&
                     w3 == TerraKvWarmupOutcome.Warmed &&
                     session.ReplyActionOrder == tc.Order &&
-                    voiceReport is { Completed: true } &&
+                    visualWarmupDispatched &&
+                    preFinalSpeculationMatchesMode &&
+                    finalAdoptedWithoutExtraRequest &&
                     formalReport.Completed &&
                     sent.Length == 6 &&
                     !sent[0].IsStreaming && string.Equals(sent[0].Instructions, expectedInit, StringComparison.Ordinal) &&
@@ -231,7 +248,7 @@ internal static class V165ReplyActionOrderTests
                     sent[5].IsStreaming && string.Equals(sent[5].Instructions, expected1600, StringComparison.Ordinal);
 
                 check(ok,
-                    $"v1.65 #175: Real end-to-end Prompt Cache prefix parity across Tier-1/Reset/GeomSync/Visual-KV/Speculative/Formal ({tc.Label}; sent={sent.Length}, eq0={(sent.Length > 0 && sent[0].Instructions == expectedInit)}, eq1={(sent.Length > 1 && sent[1].Instructions == expectedAfterReset)}, eq2={(sent.Length > 2 && sent[2].Instructions == expected1600)}, vis3={(sent.Length > 3 && !sent[3].IsStreaming && sent[3].HasImage && sent[3].Instructions == expected1600)}, spec4={(sent.Length > 4 && sent[4].IsStreaming && sent[4].Instructions == expected1600)}, formal5={(sent.Length > 5 && sent[5].IsStreaming && sent[5].Instructions == expected1600)})");
+                    $"v1.65 #175: Real end-to-end Prompt Cache prefix parity across Tier-1/Reset/GeomSync/Visual-KV/Voice/Formal ({tc.Label}; sent={sent.Length}, visDispatched={visualWarmupDispatched}, preFinalOk={preFinalSpeculationMatchesMode}, finalOk={finalAdoptedWithoutExtraRequest}, eq0={(sent.Length > 0 && sent[0].Instructions == expectedInit)}, eq1={(sent.Length > 1 && sent[1].Instructions == expectedAfterReset)}, eq2={(sent.Length > 2 && sent[2].Instructions == expected1600)}, vis3={(sent.Length > 3 && !sent[3].IsStreaming && sent[3].HasImage && sent[3].Instructions == expected1600)}, voice4={(sent.Length > 4 && sent[4].IsStreaming && sent[4].Instructions == expected1600)}, formal5={(sent.Length > 5 && sent[5].IsStreaming && sent[5].Instructions == expected1600)})");
             }
             finally
             {
@@ -242,10 +259,12 @@ internal static class V165ReplyActionOrderTests
 
     private static async Task TestCoreDefaultsInheritanceWithoutPrefixSplitAsync(Action<bool, string> check)
     {
-        string? priorEnv = Environment.GetEnvironmentVariable(SkydiveEnvConfig.ReplyActionOrderEnvVar);
+        string? priorOrderEnv = Environment.GetEnvironmentVariable(SkydiveEnvConfig.ReplyActionOrderEnvVar);
+        string? priorAdmissionEnv = Environment.GetEnvironmentVariable(SkydiveEnvConfig.SpeakerAdmissionModeEnvVar);
         try
         {
             Environment.SetEnvironmentVariable(SkydiveEnvConfig.ReplyActionOrderEnvVar, "reply_before_action");
+            Environment.SetEnvironmentVariable(SkydiveEnvConfig.SpeakerAdmissionModeEnvVar, "active");
             var fakeConn = new AzureConnection(
                 _ => ValueTask.FromResult("token"),
                 k => k == SkydiveEnvConfig.AzureEndpointEnvVar ? "https://myres.openai.azure.com" : null);
@@ -273,14 +292,16 @@ internal static class V165ReplyActionOrderTests
             bool ok = w == TerraKvWarmupOutcome.Warmed &&
                       report.Completed &&
                       session.ReplyActionOrder == terra.Options.ReplyActionOrder &&
+                      session.IsActiveSpeakerAdmissionEnabled == terra.Options.IncludeVoiceAdmissionRules &&
                       sent.Length == 2 &&
                       string.Equals(sent[0].Instructions, sent[1].Instructions, StringComparison.Ordinal);
             check(ok,
-                $"v1.65 #175: Core default options inherit TerraResponsesClient.Options.ReplyActionOrder without prefix split (sent={sent.Length}, terra={terra.Options.ReplyActionOrder}, session={session.ReplyActionOrder})");
+                $"v1.65 #175: Core default options inherit TerraResponsesClient ReplyActionOrder and Active admission parity without prefix split (sent={sent.Length}, terraOrder={terra.Options.ReplyActionOrder}, sessionOrder={session.ReplyActionOrder}, activeMatch={session.IsActiveSpeakerAdmissionEnabled == terra.Options.IncludeVoiceAdmissionRules})");
         }
         finally
         {
-            Environment.SetEnvironmentVariable(SkydiveEnvConfig.ReplyActionOrderEnvVar, priorEnv);
+            Environment.SetEnvironmentVariable(SkydiveEnvConfig.ReplyActionOrderEnvVar, priorOrderEnv);
+            Environment.SetEnvironmentVariable(SkydiveEnvConfig.SpeakerAdmissionModeEnvVar, priorAdmissionEnv);
         }
     }
 
@@ -534,21 +555,118 @@ internal static class V165ReplyActionOrderTests
             diagInc += $", steer=(enq={lateSteerEnqueued},{r.Completed},{r.FinalSay},calls={steerCalls})";
         }
 
+        //    (f) Codex R2 P1 #1: Early steering enqueued during response.incomplete_trailing_discarded telemetry
+        //        MUST still finalize streamed narration pill AND fail closed when held-input release fails!
+        var earlySteerDesktop = new StubDesktop { FailReleaseHeldInputs = true };
+        earlySteerDesktop.SimulatePreHeldKey("ctrl");
+        var earlySteerNarration = new List<ProseNarrationEvent>();
+        int earlySteerCalls = 0;
+        AgentSession? earlySteerSessionRef = null;
+        bool earlySteerEnqueued = false;
+        var callbackTelemetry = new CallbackTelemetrySink((eventType, _) =>
+        {
+            if (eventType == "response.incomplete_trailing_discarded" && earlySteerSessionRef is not null && !earlySteerEnqueued)
+                earlySteerEnqueued = earlySteerSessionRef.EnqueueSteering("Switch to Edge", "u_early_steer");
+        });
+        bool earlySteerSafeOk;
+        using (var earlySteerSession = new AgentSession(
+            new ScriptedOutcomeModel(
+                (_, _) => { earlySteerCalls++; return Task.FromResult(new ModelTurnOutcome("Working.\nrelea", null, "incomplete", false, null, 1)); },
+                (_, _) => { earlySteerCalls++; return Task.FromResult(new ModelTurnOutcome("say \"Should not reach\"\ndone\n", null, "completed", true, null, 2)); }),
+            SkydiveWireProtocol.Default,
+            earlySteerDesktop,
+            new StubOverlay(),
+            callbackTelemetry,
+            new StubArchive(),
+            new StubMemory(),
+            new AgentSessionOptions
+            {
+                EnableInterCommandPacing = false,
+                MaxStepsPerTurn = 4,
+                JevMode = JevMode.Off,
+                ReplyActionOrder = ReplyActionOrder.ReplyBeforeAction
+            }))
+        {
+            earlySteerSessionRef = earlySteerSession;
+            earlySteerSession.NarrationUpdated += ev => earlySteerNarration.Add(ev);
+            var r = await earlySteerSession.SubmitTurnAsync("Early steer held stuck", fromVoice: false);
+            earlySteerSafeOk =
+                earlySteerEnqueued &&
+                !r.Completed &&
+                r.StopReason == "held_input_release_failed" &&
+                earlySteerCalls == 1 &&
+                earlySteerNarration.Any(e => e.Text == "Working." && !e.IsStreaming && e.IsTurnContinuing);
+            diagInc += $", earlySteer=(enq={earlySteerEnqueued},{r.Completed},{r.StopReason},calls={earlySteerCalls})";
+        }
+
+        //    (g) Codex R2 P2 #2: Interrupt/Reset during incomplete narration finalization MUST NOT let stale turn overwrite HUD with Thinking!
+        bool resetDuringFinalizeSafe;
+        AgentSession? resetSessionRef = null;
+        bool triggeredReset = false;
+        using (var resetSession = new AgentSession(
+            new ScriptedOutcomeModel(
+                (_, _) => Task.FromResult(new ModelTurnOutcome("Opening Calculator.\nhotkey sea", null, "incomplete", false, null, 1)),
+                (_, _) => Task.FromResult(new ModelTurnOutcome("say \"Should not run\"\ndone\n", null, "completed", true, null, 2))),
+            SkydiveWireProtocol.Default,
+            new StubDesktop(),
+            new StubOverlay(),
+            NullTelemetrySink.Instance,
+            new StubArchive(),
+            new StubMemory(),
+            new AgentSessionOptions
+            {
+                EnableInterCommandPacing = false,
+                MaxStepsPerTurn = 4,
+                ReplyActionOrder = ReplyActionOrder.ReplyBeforeAction
+            }))
+        {
+            resetSessionRef = resetSession;
+            resetSession.NarrationUpdated += ev =>
+            {
+                if (!ev.IsStreaming && !triggeredReset && resetSessionRef is not null)
+                {
+                    triggeredReset = true;
+                    resetSessionRef.ResetSession();
+                }
+            };
+            var r = await resetSession.SubmitTurnAsync("Reset during incomplete finalize", fromVoice: false);
+            resetDuringFinalizeSafe =
+                triggeredReset &&
+                r.Interrupted &&
+                resetSession.Snapshot.State == AgentSessionState.Idle;
+            diagInc += $", resetHud=({triggeredReset},{r.Interrupted},{resetSession.Snapshot.State})";
+        }
+
         check(recoveredContinuationOk &&
               narrationFinalizedBeforeRetry &&
               newlineBoundaryFailedClosed &&
               boundedRetryOk &&
               heldReleasedBeforeRetry &&
               stuckFailedClosed &&
-              lateSteerHonored,
-            $"v1.65 #175: response.incomplete prose-only safety (retry/narration-finalize/cap/held-release/late-steering) ({diagInc}, heldOk={heldReleasedBeforeRetry}, stuckOk={stuckFailedClosed})");
+              lateSteerHonored &&
+              earlySteerSafeOk &&
+              resetDuringFinalizeSafe,
+            $"v1.65 #175: response.incomplete prose-only safety (retry/narration-finalize/cap/held-release/late+early-steering/reset-HUD) ({diagInc}, heldOk={heldReleasedBeforeRetry}, stuckOk={stuckFailedClosed})");
     }
 
-    private static async Task WaitUntilAsync(Func<bool> predicate, int timeoutMs)
+    private static async Task<bool> WaitUntilAsync(Func<bool> predicate, int timeoutMs)
     {
         var deadline = DateTime.UtcNow.AddMilliseconds(timeoutMs);
         while (!predicate() && DateTime.UtcNow < deadline)
             await Task.Delay(15).ConfigureAwait(false);
+        return predicate();
+    }
+
+    private sealed class CallbackTelemetrySink(Action<string, int> onEvent) : ITelemetrySink
+    {
+        private int _seq;
+        public string TelemetryDirectory => string.Empty;
+        public int AllocateTurnId() => Interlocked.Increment(ref _seq);
+        public string AllocateUtteranceId() => $"u_{Interlocked.Increment(ref _seq)}";
+        public void RecordEvent(string eventType, int turnId, IReadOnlyDictionary<string, object?>? fields = null) =>
+            onEvent(eventType, turnId);
+        public string SaveFrame(int turnId, int step, string label, byte[] jpeg) => string.Empty;
+        public string? GenerateHtmlReport() => null;
     }
 
     private sealed record CapturedModelRequest(string Instructions, bool IsStreaming, bool HasImage);
