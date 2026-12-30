@@ -833,7 +833,7 @@ public sealed partial class PersistentVoiceClient : IDisposable
                 (Task Previous, TaskCompletionSource Gate)? sendSlot = null;
                 Dictionary<string, object?>? tentativeCommitTelemetry = null;
                 Dictionary<string, object?>? tentativeContinuedTelemetry = null;
-                (Guid ChainId, Guid Token, string UtteranceId, TentativeChainMetadata? PreviousMetadata)? preallocatedTentative = null;
+                (Guid ChainId, Guid Token, string UtteranceId)? preallocatedTentative = null;
                 (Guid ChainId, Guid Token, string UtteranceId)? preallocatedFinalSeg = null;
                 Guid? noiseClearChainId = null;
                 Guid? pendingPromotionChainId = null;
@@ -881,7 +881,7 @@ public sealed partial class PersistentVoiceClient : IDisposable
                         preCommitSnapshot = _activeShadow.MakePreCommitSnapshotAndReset();
                         Guid segToken = Guid.NewGuid();
                         string segUid = AllocateShadowUtteranceIdLocked(shadowItemId);
-                        var (chainId, tFields, prevMeta) = RecordTentativeSegmentInActiveChainLocked(
+                        var (chainId, tFields) = RecordTentativeSegmentInActiveChainLocked(
                             segToken,
                             segUid,
                             currentTelemetryUid,
@@ -889,7 +889,7 @@ public sealed partial class PersistentVoiceClient : IDisposable
                             preCommitSnapshot,
                             committedAt: now,
                             decision);
-                        preallocatedTentative = (chainId, segToken, segUid, prevMeta);
+                        preallocatedTentative = (chainId, segToken, segUid);
                         tentativeCommitTelemetry = tFields;
                     }
                     else if (decision.ShouldCommit)
@@ -1140,7 +1140,6 @@ public sealed partial class PersistentVoiceClient : IDisposable
                             currentTelemetryUid,
                             decision.UtteranceMetrics,
                             preCommitSnapshot,
-                            tentative.PreviousMetadata,
                             shadowItemId,
                             commitReason: $"tentative_{vad.Configuration.ClampedSmartTurnTentativeCommitMs}ms",
                             ct).ConfigureAwait(false);
@@ -1324,12 +1323,14 @@ public sealed partial class PersistentVoiceClient : IDisposable
                     : HybridVoiceActivityDetector.ComputeEnergy(pcmData).Rms >= HybridVadConfiguration.Default.EffectiveStartRms;
                 (string Text, string? ItemId, SpeechUtteranceMetrics? Metrics)? stableToEmit = null;
                 ulong startGen;
+                ulong startClearEpoch;
                 (Task Previous, TaskCompletionSource Gate)? serverSlot = null;
                 lock (_stateLock)
                 {
                     if (Muted || Volatile.Read(ref _stopped) != 0)
                         return;
                     startGen = _connectionGeneration;
+                    startClearEpoch = _audioBufferClearEpoch;
                     if (IsDirectBufferDirtyLocked(startGen))
                         return;
                     if (standbySpeech)
@@ -1348,15 +1349,17 @@ public sealed partial class PersistentVoiceClient : IDisposable
                 try
                 {
                     await serverSlot.Value.Previous.ConfigureAwait(false);
-                    if (stableToEmit is { } st && Volatile.Read(ref _stopped) == 0)
-                        StablePartialReceived?.Invoke(st.Text, st.ItemId, st.Metrics);
                     bool stillValid;
                     lock (_stateLock)
                         stillValid = _connectionGeneration == startGen &&
+                                     _audioBufferClearEpoch == startClearEpoch &&
                                      !IsDirectBufferDirtyLocked(startGen) &&
                                      !Muted && Volatile.Read(ref _stopped) == 0;
-                    if (stillValid)
-                        await SendAudioAppendDirectAsync(pcmData, ct, startGen).ConfigureAwait(false);
+                    if (!stillValid)
+                        return;
+                    if (stableToEmit is { } st && Volatile.Read(ref _stopped) == 0)
+                        StablePartialReceived?.Invoke(st.Text, st.ItemId, st.Metrics);
+                    await SendAudioAppendDirectAsync(pcmData, ct, startGen).ConfigureAwait(false);
                 }
                 finally
                 {
@@ -3247,8 +3250,14 @@ public sealed partial class PersistentVoiceClient : IDisposable
                         !_pendingCommitSlots.Any(slot => slot.BoundItemId is null))) ||
                     (_hybridVad is { IsDiscardingInterruptedSpeech: true } && _pendingCommitSlots.Count == 0))
                     return false;
+                bool isKnownOrDuplicateItemId =
+                    _committedItemIds.Contains(itemId) ||
+                    _completedItemIds.Contains(itemId) ||
+                    _recentlyFinishedItemIds.Contains(itemId) ||
+                    _suppressedItemIds.Contains(itemId) ||
+                    _timedOutItemIds.Contains(itemId);
                 CommittedTurnContext? boundContext = RecordCommittedItemIdLocked(itemId, ref evictedCts);
-                if (_turnDetectionMode == AzureTurnDetectionMode.ServerVad)
+                if (_turnDetectionMode == AzureTurnDetectionMode.ServerVad && !isKnownOrDuplicateItemId)
                 {
                     if (_serverVadConsumedBySpeechStoppedCount > 0)
                         _serverVadConsumedBySpeechStoppedCount--;

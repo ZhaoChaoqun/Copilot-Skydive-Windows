@@ -21,6 +21,13 @@ public sealed partial class PersistentVoiceClient
         Failed
     }
 
+    private readonly record struct TentativeChainMetadata(
+        double? CommittedAt,
+        double? SpeechEndAt,
+        PartialASRShadowSnapshot? PreCommitSnapshot,
+        string? UtteranceId,
+        SpeechUtteranceMetrics? Metrics);
+
     private readonly record struct ContinuationSegment(
         SegmentResolutionKind Kind,
         Guid SlotToken,
@@ -32,13 +39,18 @@ public sealed partial class PersistentVoiceClient
         double ElapsedMs = 0.0,
         string? ErrorCode = null,
         string? ErrorMessage = null,
-        bool TranscriptRepaired = false)
+        bool TranscriptRepaired = false,
+        TentativeChainMetadata? TentativeMetadata = null)
     {
         public bool IsPending => Kind == SegmentResolutionKind.Pending;
         public bool IsReady => Kind == SegmentResolutionKind.Ready;
 
-        public static ContinuationSegment Pending(Guid slotToken, string utteranceId, SpeechUtteranceMetrics? metrics) =>
-            new(SegmentResolutionKind.Pending, slotToken, utteranceId, Metrics: metrics);
+        public static ContinuationSegment Pending(
+            Guid slotToken,
+            string utteranceId,
+            SpeechUtteranceMetrics? metrics,
+            TentativeChainMetadata? tentativeMetadata = null) =>
+            new(SegmentResolutionKind.Pending, slotToken, utteranceId, Metrics: metrics, TentativeMetadata: tentativeMetadata);
 
         public static ContinuationSegment Ready(string itemId, string utteranceId, string transcript, SpeechUtteranceMetrics? metrics, bool repaired) =>
             new(SegmentResolutionKind.Ready, Guid.Empty, utteranceId, ItemId: itemId, Transcript: transcript,
@@ -50,13 +62,6 @@ public sealed partial class PersistentVoiceClient
         public static ContinuationSegment Failed(string? code, string message, string? itemId) =>
             new(SegmentResolutionKind.Failed, Guid.Empty, string.Empty, ItemId: itemId, ErrorCode: code, ErrorMessage: message);
     }
-
-    private readonly record struct TentativeChainMetadata(
-        double? CommittedAt,
-        double? SpeechEndAt,
-        PartialASRShadowSnapshot? PreCommitSnapshot,
-        string? UtteranceId,
-        SpeechUtteranceMetrics? Metrics);
 
     private sealed class ContinuationUtteranceChain(
         Guid id,
@@ -71,11 +76,6 @@ public sealed partial class PersistentVoiceClient
         public ulong ConnectionGeneration { get; set; } = connectionGeneration;
         public ContinuationChainPhase Phase { get; set; } = phase;
         public List<ContinuationSegment> Segments { get; } = [];
-        public double? LatestTentativeCommittedAt { get; set; }
-        public double? LatestSpeechEndAt { get; set; }
-        public PartialASRShadowSnapshot? LatestTentativePreCommitSnapshot { get; set; }
-        public string? LatestTentativeUtteranceId { get; set; }
-        public SpeechUtteranceMetrics? LatestTentativeMetrics { get; set; }
         public string? StoppedUtteranceId { get; set; }
         public bool PromotionPrepared { get; set; }
         /// <summary>
@@ -86,21 +86,24 @@ public sealed partial class PersistentVoiceClient
         public bool SpeechStoppedDispatched { get; set; }
         public bool TerminalEmitted { get; set; }
 
-        public TentativeChainMetadata CaptureTentativeMetadata() => new(
-            LatestTentativeCommittedAt,
-            LatestSpeechEndAt,
-            LatestTentativePreCommitSnapshot,
-            LatestTentativeUtteranceId,
-            LatestTentativeMetrics);
-
-        public void RestoreTentativeMetadata(TentativeChainMetadata metadata)
+        private TentativeChainMetadata? LatestTentativeMetadata
         {
-            LatestTentativeCommittedAt = metadata.CommittedAt;
-            LatestSpeechEndAt = metadata.SpeechEndAt;
-            LatestTentativePreCommitSnapshot = metadata.PreCommitSnapshot;
-            LatestTentativeUtteranceId = metadata.UtteranceId;
-            LatestTentativeMetrics = metadata.Metrics;
+            get
+            {
+                for (int i = Segments.Count - 1; i >= 0; i--)
+                {
+                    if (Segments[i].TentativeMetadata is { } meta)
+                        return meta;
+                }
+                return null;
+            }
         }
+
+        public double? LatestTentativeCommittedAt => LatestTentativeMetadata?.CommittedAt;
+        public double? LatestSpeechEndAt => LatestTentativeMetadata?.SpeechEndAt;
+        public PartialASRShadowSnapshot? LatestTentativePreCommitSnapshot => LatestTentativeMetadata?.PreCommitSnapshot;
+        public string? LatestTentativeUtteranceId => LatestTentativeMetadata?.UtteranceId;
+        public SpeechUtteranceMetrics? LatestTentativeMetrics => LatestTentativeMetadata?.Metrics;
 
         public int FindPendingSlotIndex(Guid slotToken)
         {
@@ -168,7 +171,7 @@ public sealed partial class PersistentVoiceClient
             {
                 if (Segments[i].IsPending && Segments[i].SlotToken == slotToken)
                 {
-                    Segments[i] = resolution;
+                    Segments[i] = resolution with { TentativeMetadata = Segments[i].TentativeMetadata };
                     return true;
                 }
             }
@@ -512,7 +515,7 @@ public sealed partial class PersistentVoiceClient
         return cancelledUids;
     }
 
-    private (Guid ChainId, Dictionary<string, object?> TelemetryFields, TentativeChainMetadata? PreviousMetadata) RecordTentativeSegmentInActiveChainLocked(
+    private (Guid ChainId, Dictionary<string, object?> TelemetryFields) RecordTentativeSegmentInActiveChainLocked(
         Guid slotToken,
         string utteranceId,
         string? telemetryUtteranceId,
@@ -521,12 +524,12 @@ public sealed partial class PersistentVoiceClient
         double committedAt,
         HybridVadDecision decision)
     {
-        var newSegment = ContinuationSegment.Pending(slotToken, utteranceId, metrics);
         double silenceMs = decision.SmartTurnProbe?.TrailingSilenceMs ?? decision.EndpointLatencyMs ?? 0;
         double speechEndAt = committedAt - silenceMs / 1000;
+        var segmentMeta = new TentativeChainMetadata(committedAt, speechEndAt, preCommitSnapshot, utteranceId, metrics);
+        var newSegment = ContinuationSegment.Pending(slotToken, utteranceId, metrics, segmentMeta);
         int segmentIndex;
         Guid chainId;
-        TentativeChainMetadata? previousMetadata = null;
         // PR #125 Round-1 P1 #6: Require positive root UID match when appending to an active chain so two
         // distinct utterances can NEVER merge across concurrent calls!
         int activeIdx = FindActiveContinuationChainIndexLocked();
@@ -537,14 +540,8 @@ public sealed partial class PersistentVoiceClient
         if (matchesActiveRootUid)
         {
             var chain = _continuationChains[activeIdx];
-            previousMetadata = chain.CaptureTentativeMetadata();
             chain.Phase = ContinuationChainPhase.TentativeGuarded;
             chain.Segments.Add(newSegment);
-            chain.LatestTentativeCommittedAt = committedAt;
-            chain.LatestSpeechEndAt = speechEndAt;
-            chain.LatestTentativePreCommitSnapshot = preCommitSnapshot;
-            chain.LatestTentativeUtteranceId = utteranceId;
-            chain.LatestTentativeMetrics = metrics;
             segmentIndex = chain.Segments.Count;
             chainId = chain.Id;
         }
@@ -556,14 +553,7 @@ public sealed partial class PersistentVoiceClient
                 telemetryUtteranceId,
                 _connectionGeneration,
                 ContinuationChainPhase.TentativeGuarded,
-                _activeDirectCapture)
-            {
-                LatestTentativeCommittedAt = committedAt,
-                LatestSpeechEndAt = speechEndAt,
-                LatestTentativePreCommitSnapshot = preCommitSnapshot,
-                LatestTentativeUtteranceId = utteranceId,
-                LatestTentativeMetrics = metrics
-            };
+                _activeDirectCapture);
             chain.Segments.Add(newSegment);
             _continuationChains.Add(chain);
             while (_continuationChains.Count > MaxTrackedCommittedItemIds)
@@ -585,7 +575,7 @@ public sealed partial class PersistentVoiceClient
         if (metrics is { } m)
             fields["peak_rms"] = Math.Round(m.PeakRms, 4);
 
-        return (chainId, fields, previousMetadata);
+        return (chainId, fields);
     }
 
     private Dictionary<string, object?>? MarkActiveChainContinuedLocked(double? pauseMs)
@@ -797,14 +787,17 @@ public sealed partial class PersistentVoiceClient
         if (!chain.TryResolveSlot(slotToken, resolution))
             return false;
 
-        // Immediate fail-closed abort when the sole tentative segment fails/times out during the guard window
-        // (never hold the user waiting for the remaining guard window on an already-failed/timed-out segment!).
-        if (chain.Phase == ContinuationChainPhase.TentativeGuarded && chain.Segments.Count == 1)
+        // Immediate fail-closed abort when the sole committed prefix segment fails/times out while capture is still
+        // active (TentativeGuarded or SpeakingNextSegment), clearing any residual audio already uploaded after A1!
+        if (chain.IsActiveCapture && chain.Segments.Count == 1)
         {
             if (resolution.Kind is SegmentResolutionKind.Failed or SegmentResolutionKind.TimedOut)
             {
                 _continuationChains.RemoveAt(idx);
                 AbortActiveCaptureOnPrefixLossLocked(chain, chain.ConnectionGeneration);
+                // R3 P1 #2: If any residual audio was already uploaded after the failed prefix, schedule an
+                // ordered residual clear on _directSendTail so no stale audio survives into the next utterance!
+                ScheduleOrderedDirectResidualClearLocked(chain.ConnectionGeneration, "aborted_prefix_clear");
                 terminalToEmit = BuildTerminalEmissionLocked(
                     chain,
                     emitSpeechStoppedFirst: resolution.Kind == SegmentResolutionKind.TimedOut,
@@ -1194,6 +1187,31 @@ public sealed partial class PersistentVoiceClient
         }
     }
 
+    private void ScheduleOrderedDirectResidualClearLocked(ulong expectedGeneration, string reason)
+    {
+        if (_activeOutbox is not null ||
+            Volatile.Read(ref _stopped) != 0 ||
+            _connectionGeneration != expectedGeneration ||
+            _directOutboundAudioBytes <= 0)
+        {
+            return;
+        }
+
+        var clearSlot = ReserveDirectSendSlotLocked();
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                await clearSlot.Previous.ConfigureAwait(false);
+                await SendDirectResidualClearAsync(expectedGeneration, reason, CancellationToken.None).ConfigureAwait(false);
+            }
+            finally
+            {
+                clearSlot.Gate.TrySetResult();
+            }
+        });
+    }
+
     private async Task SendTentativeCommitDirectAsync(
         Guid chainId,
         Guid slotToken,
@@ -1202,7 +1220,6 @@ public sealed partial class PersistentVoiceClient
         string? telemetryUtteranceId,
         SpeechUtteranceMetrics? metrics,
         PartialASRShadowSnapshot? preCommitSnapshot,
-        TentativeChainMetadata? previousMetadata,
         string? preferredItemId,
         string commitReason,
         CancellationToken ct)
@@ -1238,12 +1255,9 @@ public sealed partial class PersistentVoiceClient
                 dirtyRejected = true;
                 if (hasEarlierPrefix)
                 {
+                    // R3 P1 #2/#3: Per-segment TentativeMetadata auto-restores prefix metadata; leave chain.Phase
+                    // intact so neither SpeakingNextSegment (A3 resumed) nor Finalized (Flush) is ever downgraded!
                     chain.RemovePendingSlotToken(slotToken);
-                    if (previousMetadata is { } prev)
-                        chain.RestoreTentativeMetadata(prev);
-                    // R2 P1 #3: Never downgrade an already Finalized/PromotingAfterNoiseClear chain back to TentativeGuarded!
-                    if (chain.Phase == ContinuationChainPhase.SpeakingNextSegment)
-                        chain.Phase = ContinuationChainPhase.TentativeGuarded;
                 }
                 else
                 {
@@ -1267,11 +1281,8 @@ public sealed partial class PersistentVoiceClient
                 dropTelemetryUid = chain.TelemetryUtteranceId ?? telemetryUtteranceId ?? utteranceId;
                 if (hasEarlierPrefix)
                 {
+                    // R3 P1 #2/#3: Per-segment TentativeMetadata auto-restores prefix metadata; leave chain.Phase untouched!
                     chain.RemovePendingSlotToken(slotToken);
-                    if (previousMetadata is { } prev)
-                        chain.RestoreTentativeMetadata(prev);
-                    if (chain.Phase == ContinuationChainPhase.SpeakingNextSegment)
-                        chain.Phase = ContinuationChainPhase.TentativeGuarded;
                     retainedPrefixGuardAfterShortDrop = true;
                 }
                 else
