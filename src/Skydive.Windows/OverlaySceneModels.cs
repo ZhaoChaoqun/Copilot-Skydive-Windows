@@ -285,7 +285,7 @@ internal sealed class ShapeSceneItem(
     public string? CanvasId { get; } = canvasId;
     public nint? DisplayHandle { get; } = displayHandle;
     public int? OwnerPid { get; } = ownerPid;
-    public InkStrokeRecord? SourceInkStroke { get; } = sourceInkStroke;
+    public InkStrokeRecord? SourceInkStroke { get; set; } = sourceInkStroke;
     public Guid? InkStrokeInstanceId => SourceInkStroke?.InstanceId;
     public long Revision { get; private set; } = 1;
     private InkCloseShapeDescriptor? _closeDescriptor;

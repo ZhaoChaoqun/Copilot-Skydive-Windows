@@ -2684,18 +2684,24 @@ public sealed class DesktopCanvasWindow : Window
                 PictureWidth = destPictureWidth is > 0 ? destPictureWidth.Value : lbl.PictureWidth
             };
 
+            void TransformShape(ShapeSceneItem s)
+            {
+                for (int p = 0; p < s.Points.Count; p++)
+                    s.Points[p] = (newX + (s.Points[p].X - target.X) * sx, newY + (s.Points[p].Y - target.Y) * sy);
+                if (s.SourceInkStroke is { } srcStroke)
+                {
+                    var remappedPts = new (double X, double Y)[srcStroke.Points.Count];
+                    for (int p = 0; p < srcStroke.Points.Count; p++)
+                        remappedPts[p] = (newPicX + (srcStroke.Points[p].X - oldPicX) * psx, newPicY + (srcStroke.Points[p].Y - oldPicY) * psy);
+                    s.SourceInkStroke = srcStroke with { Points = remappedPts };
+                }
+                s.MarkMutated();
+            }
+
             foreach (var s in _shapes.Where(s => string.Equals(s.CanvasId, target.Id, StringComparison.OrdinalIgnoreCase)))
-            {
-                for (int p = 0; p < s.Points.Count; p++)
-                    s.Points[p] = (newX + (s.Points[p].X - target.X) * sx, newY + (s.Points[p].Y - target.Y) * sy);
-                s.MarkMutated();
-            }
+                TransformShape(s);
             foreach (var s in _previewShapesByKey.Values.Where(s => string.Equals(s.CanvasId, target.Id, StringComparison.OrdinalIgnoreCase)))
-            {
-                for (int p = 0; p < s.Points.Count; p++)
-                    s.Points[p] = (newX + (s.Points[p].X - target.X) * sx, newY + (s.Points[p].Y - target.Y) * sy);
-                s.MarkMutated();
-            }
+                TransformShape(s);
             for (int l = 0; l < _labels.Count; l++)
             {
                 if (string.Equals(_labels[l].CanvasId, target.Id, StringComparison.OrdinalIgnoreCase))
@@ -3059,7 +3065,7 @@ public sealed class DesktopCanvasWindow : Window
                         PushShapeUndoSnapshotOnUi();
                     _canvases.Clear();
                     _shapes.RemoveAll(s => s.CanvasId != null);
-                    PrunePreviewShapesOnUi(static s => s.CanvasId != null);
+                    PruneShapeHistoryOnUi(static s => s.CanvasId != null);
                     _labels.RemoveAll(l => l.CanvasId != null);
                     _platters.RemoveAll(p => p.CanvasId != null);
                     CommitSceneChangeOnUi();
@@ -3074,7 +3080,7 @@ public sealed class DesktopCanvasWindow : Window
                         PushShapeUndoSnapshotOnUi();
                     _canvases.Remove(target);
                     _shapes.RemoveAll(s => string.Equals(s.CanvasId, target.Id, StringComparison.OrdinalIgnoreCase));
-                    PrunePreviewShapesOnUi(s => string.Equals(s.CanvasId, target.Id, StringComparison.OrdinalIgnoreCase));
+                    PruneShapeHistoryOnUi(s => string.Equals(s.CanvasId, target.Id, StringComparison.OrdinalIgnoreCase));
                     _labels.RemoveAll(l => string.Equals(l.CanvasId, target.Id, StringComparison.OrdinalIgnoreCase));
                     _platters.RemoveAll(p => string.Equals(p.CanvasId, target.Id, StringComparison.OrdinalIgnoreCase));
                     if (_canvases.Count > 0 && !_canvases.Any(c => c.IsFocused))
@@ -3291,9 +3297,14 @@ public sealed class DesktopCanvasWindow : Window
         if (_shapeUndoStack.Count == 0)
             return false;
 
+        var openBoards = _canvases.Select(static c => c.Id).ToHashSet(StringComparer.OrdinalIgnoreCase);
         var snapshot = _shapeUndoStack.Pop();
         _shapes.Clear();
-        _shapes.AddRange(snapshot);
+        foreach (var s in snapshot)
+        {
+            if (s.CanvasId is null || openBoards.Contains(s.CanvasId))
+                _shapes.Add(s);
+        }
         CommitSceneChangeOnUi();
         return true;
     });
@@ -3303,12 +3314,15 @@ public sealed class DesktopCanvasWindow : Window
         var list = new List<(nint DisplayHandle, InkStrokeRecord Stroke)>();
         foreach (var s in _shapes)
         {
-            if (s.SourceInkStroke is { } stroke)
+            if (s.SourceInkStroke is not { } stroke)
+                continue;
+            if (s.CanvasId is null)
             {
-                nint disp = s.CanvasId is null
-                    ? (s.DisplayHandle ?? _activeDisplayHandle)
-                    : (_canvases.FirstOrDefault(c => string.Equals(c.Id, s.CanvasId, StringComparison.OrdinalIgnoreCase))?.DisplayHandle ?? _activeDisplayHandle);
-                list.Add((disp, stroke));
+                list.Add((s.DisplayHandle ?? _activeDisplayHandle, stroke));
+            }
+            else if (_canvases.FirstOrDefault(c => string.Equals(c.Id, s.CanvasId, StringComparison.OrdinalIgnoreCase)) is { } board)
+            {
+                list.Add((board.DisplayHandle ?? _activeDisplayHandle, stroke));
             }
         }
         return list;
@@ -3378,7 +3392,7 @@ public sealed class DesktopCanvasWindow : Window
                 removed = _canvases.Count;
                 _canvases.Clear();
                 removed += _shapes.RemoveAll(s => s.CanvasId != null);
-                PrunePreviewShapesOnUi(static s => s.CanvasId != null);
+                PruneShapeHistoryOnUi(static s => s.CanvasId != null);
                 removed += _labels.RemoveAll(l => l.CanvasId != null);
                 removed += _platters.RemoveAll(p => p.CanvasId != null);
                 break;

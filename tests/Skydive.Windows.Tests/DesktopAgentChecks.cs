@@ -4881,6 +4881,40 @@ internal static class DesktopAgentChecks
         Check(r6CornerMissPreservedCenter && r6NormalizedCenterErased &&
               r6OneShotOverwriteCleanedEngine && r6UndoRestoredEngineStrokeForSelection,
             $"v1.66 R6 regressions: norm-pen+erase={r6CornerMissPreservedCenter}/{r6NormalizedCenterErased}, one-shot-clean={r6OneShotOverwriteCleanedEngine}, undo-select={r6UndoRestoredEngineStrokeForSelection}");
+
+        // 10. v1.66 R7 Codex P1 & P2 regressions:
+        //    (a) R7 P1: Move canvas +100px -> erase moved stroke -> undo_shape restores NEW (+100px) coords in BOTH WPF & InkLayer
+        //        so erasing the old empty location spares the restored stroke and erasing the new location deletes it!
+        await Draw("clear all");
+        Switch(101, 6101);
+        await Draw("canvas open id=mv_b title=\"MoveBoard\" 400 200 300 200",
+                   "ink pen down canvas=mv_b id=mv_s 450,260 510,260", "ink pen up",
+                   "canvas move id mv_b 500 200",
+                   "ink eraser down 580,260", "ink eraser up",
+                   "undo_shape");
+        await Draw("ink eraser down 460,260", "ink eraser up");
+        bool r7OldPosSparedMovedStroke =
+            overlay.InkLayer.Strokes.Count(s => s.Id == "mv_s") == 1 &&
+            canvas.GetVisibleShapeIds().Contains("mv_s");
+        await Draw("ink eraser down 580,260", "ink eraser up");
+        bool r7NewPosErasedMovedStroke =
+            !overlay.InkLayer.Strokes.Any(s => s.Id == "mv_s") &&
+            !canvas.GetVisibleShapeIds().Contains("mv_s");
+
+        //    (b) R7 P2: Close canvas on Display 101 -> switch to Display 202 -> `undo_shape` MUST NOT resurrect closed-canvas stroke onto Display 202!
+        await Draw("clear all");
+        Switch(101, 6101);
+        await Draw("canvas open id=cl_b title=\"CloseBoard\" 400 200 300 200",
+                   "ink pen down canvas=cl_b id=cl_s 450,260 510,260", "ink pen up",
+                   "canvas close id cl_b");
+        Switch(202, 6101);
+        await Draw("undo_shape");
+        bool r7ClosedCanvasNotResurrectedOnB =
+            overlay.InkLayer.Strokes.Count == 0 &&
+            canvas.GetVisibleShapeIds().Count == 0;
+
+        Check(r7OldPosSparedMovedStroke && r7NewPosErasedMovedStroke && r7ClosedCanvasNotResurrectedOnB,
+            $"v1.66 R7 regressions: moved-undo={r7OldPosSparedMovedStroke}/{r7NewPosErasedMovedStroke}, closed-no-resurrect={r7ClosedCanvasNotResurrectedOnB}");
     }
 
     private static async Task CheckReviewHudAsync()
