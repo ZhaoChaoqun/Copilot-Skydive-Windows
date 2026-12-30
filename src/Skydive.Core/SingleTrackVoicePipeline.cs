@@ -379,14 +379,21 @@ public sealed class SingleTrackPlan
         public string? UtteranceId { get; }
         public string Text { get; }
         public bool SpeechConfirmed { get; }
-        public bool IsCompositeNamed { get; }
+        public IReadOnlyList<string>? CoveredUtteranceIds { get; }
+        public bool IsCompositeNamed => UtteranceId is null && CoveredUtteranceIds is { Count: > 0 };
 
-        public GoalSegment(string? utteranceId, string text, bool speechConfirmed, bool isCompositeNamed = false)
+        public GoalSegment(
+            string? utteranceId,
+            string text,
+            bool speechConfirmed,
+            IReadOnlyList<string>? coveredUtteranceIds = null)
         {
             UtteranceId = string.IsNullOrEmpty(utteranceId) ? null : utteranceId;
             Text = (text ?? string.Empty).Trim();
             SpeechConfirmed = speechConfirmed;
-            IsCompositeNamed = UtteranceId is null && isCompositeNamed;
+            CoveredUtteranceIds = UtteranceId is null && coveredUtteranceIds is { Count: > 0 }
+                ? Deduplicate(coveredUtteranceIds)
+                : null;
         }
     }
 
@@ -524,7 +531,7 @@ public sealed class SingleTrackPlan
                     cleanUids.Count == 1 ? cleanUids[0] : null,
                     trimmed,
                     speechConfirmed,
-                    isCompositeNamed: cleanUids.Count > 1));
+                    coveredUtteranceIds: cleanUids.Count > 1 ? cleanUids : null));
                 _trackedAnonymousUtteranceIds.AddRange(cleanUids);
             }
         }
@@ -535,7 +542,7 @@ public sealed class SingleTrackPlan
                 primaryUid,
                 trimmed,
                 speechConfirmed,
-                isCompositeNamed: cleanUids.Count > 1));
+                coveredUtteranceIds: cleanUids.Count > 1 ? cleanUids : null));
             _trackedAnonymousUtteranceIds.AddRange(cleanUids);
         }
 
@@ -577,6 +584,27 @@ public sealed class SingleTrackPlan
 
         if (validIncomingSegments.Count > 0)
         {
+            // If explicit per-UID segments cover ALL UIDs of an existing composite named segment
+            // (e.g. Begin(..., ["A","B"]) -> per-UID [A:"打开", B:"Slack"]), replace that composite
+            // segment cleanly at its original position while leaving true anonymous segments intact!
+            var incomingNamedUids = new HashSet<string>(StringComparer.Ordinal);
+            for (int i = 0; i < validIncomingSegments.Count; i++)
+            {
+                if (validIncomingSegments[i].UtteranceId is { } namedUid)
+                    incomingNamedUids.Add(namedUid);
+            }
+            if (incomingNamedUids.Count > 0)
+            {
+                for (int i = _segments.Count - 1; i >= 0; i--)
+                {
+                    if (_segments[i].CoveredUtteranceIds is { Count: > 0 } covered &&
+                        covered.All(u => incomingNamedUids.Contains(u)))
+                    {
+                        _segments.RemoveAt(i);
+                    }
+                }
+            }
+
             for (int i = 0; i < validIncomingSegments.Count; i++)
                 UpsertSegment(validIncomingSegments[i]);
         }
@@ -606,7 +634,7 @@ public sealed class SingleTrackPlan
                     null,
                     trimmed,
                     speechConfirmed,
-                    isCompositeNamed: true));
+                    coveredUtteranceIds: cleanIncomingUids));
                 for (int i = 0; i < cleanIncomingUids.Count; i++)
                 {
                     if (!ContainsOrdinal(_trackedAnonymousUtteranceIds, cleanIncomingUids[i]))
