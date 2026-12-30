@@ -164,13 +164,18 @@ internal static class V170PromptCacheAndDecisionTests
                           seenReqs[0].UserText.Contains("Cursor speed: deliberate", StringComparison.Ordinal) &&
                           seenReqs[0].UserText.Contains("[Visible overlays: pill_42]", StringComparison.Ordinal);
 
-        // 3. ActionReview expired fail-closed copy
+        // 3. ActionReview expired fail-closed copy + zoomed ROI DIP points_per_pixel check (1920 full, 960 ROI, 960 img, 100% DPI -> ppp=1.0, default_text1_px=20!)
         var expiredRev = new ActionReview(Guid.NewGuid(), 1, ActionReviewMode.HardApproval,
             new LiveFocusIdentity(1, 1, 1), new DesktopPixel(10, 20), 15.0, ActionReviewStatus.Expired);
         bool expiredCopyOk = expiredRev.Summary.Contains("NOT executed; await fresh user instruction or confirm cancel", StringComparison.Ordinal);
+        var zoomedFrame = new CapturedFrame(2, DateTimeOffset.UtcNow, [0xFF, 0xD8, 0xFF, 0xD9], 960, 540,
+            new PixelRect(0, 0, 1920, 1080), 1, 10, "Edge", "Home",
+            IsZoomed: true, ZoomRegionInFullImage: new PixelRect(0, 0, 960, 540), FullImageWidth: 1920, FullImageHeight: 1080, DpiScale: 1.0);
+        double? zoomedPpp = AgentSession.ResolveDisplayPointsPerPixelForTier2(zoomedFrame);
+        bool zoomedDipOk = zoomedPpp is { } zp && Math.Abs(zp - 1.0) < 0.001;
 
-        check(e2eTier2Ok && expiredCopyOk,
-            $"v1.70 #185: AgentSession routes mixed-DPI points_per_pixel/default_text1_px, non-default Cursor speed, and overlays strictly to Tier-2, and ActionReview expired copy is fail-closed (e2e={e2eTier2Ok}, rev={expiredCopyOk})");
+        check(e2eTier2Ok && expiredCopyOk && zoomedDipOk,
+            $"v1.70 #185: AgentSession routes mixed-DPI/zoom points_per_pixel & default_text1_px, non-default Cursor speed, and overlays strictly to Tier-2, and ActionReview expired copy is fail-closed (e2e={e2eTier2Ok}, rev={expiredCopyOk}, zoomPpp={zoomedPpp})");
     }
 
     private static void TestEffectLedgerConfirmedVsUnknownAndOverflow(Action<bool, string> check)
@@ -190,14 +195,19 @@ internal static class V170PromptCacheAndDecisionTests
                             !l2.HasConfirmedExternalExecution &&
                             l2.InterruptedExternalSummary == "confirmed: click (10,20); unknown outcome: text \"hello\"";
 
-        // 3. Bucket overflow (>24 entries) -> sticky flags NEVER forget an earlier external unknown outcome!
+        // 3. Bucket overflow (>24 entries) -> sticky flags AND dedicated external tails NEVER lose OS receipts!
         var l3 = new EffectLedger(maxEntriesPerBucket: 2);
         l3.RecordExecuted("click (1,1)", isExternalAction: true, isVisualAction: false);
+        l3.RecordExecuted("overlay_c1", isExternalAction: false, isVisualAction: true);
+        l3.RecordExecuted("overlay_c2", isExternalAction: false, isVisualAction: true);
+        l3.RecordExecuted("overlay_c3", isExternalAction: false, isVisualAction: true);
         l3.RecordDispatchedOutcomeUnknown("press return", isExternalAction: true, isVisualAction: false);
         l3.RecordDispatchedOutcomeUnknown("overlay_1", isExternalAction: false, isVisualAction: true);
         l3.RecordDispatchedOutcomeUnknown("overlay_2", isExternalAction: false, isVisualAction: true);
         l3.RecordDispatchedOutcomeUnknown("overlay_3", isExternalAction: false, isVisualAction: true);
-        bool overflowSticky = l3.HasExternalSideEffect && !l3.HasConfirmedExternalExecution;
+        bool overflowSticky = l3.HasExternalSideEffect &&
+                              !l3.HasConfirmedExternalExecution &&
+                              l3.InterruptedExternalSummary == "confirmed: click (1,1); unknown outcome: press return";
 
         check(confirmedOnly && mixedUnknown && overflowSticky,
             $"v1.70 #185: EffectLedger splits HasConfirmedExternalExecution from HasExternalSideEffect, sections InterruptedExternalSummary, and survives bucket eviction (c={confirmedOnly}, m={mixedUnknown}, o={overflowSticky})");
@@ -233,6 +243,10 @@ internal static class V170PromptCacheAndDecisionTests
             PartialASRShadowEvaluator.ClassifyEarlyPlannerMismatch("我们打开 teams", "打开 teams") == PartialASRStrictDiffKind.LexicalRewrite &&
             PartialASRShadowEvaluator.ClassifyEarlyPlannerMismatch("我们打开 Teams", "打开 teams 给玉玲发消息") == PartialASRStrictDiffKind.LexicalRewrite &&
             PartialASRShadowEvaluator.ClassifyEarlyPlannerMismatch("我们打开 teams", "打开 teams 算了别开了") == PartialASRStrictDiffKind.LexicalRewrite &&
+            PartialASRShadowEvaluator.ClassifyEarlyPlannerMismatch("please open Mail", "open Mail and cancel that") == PartialASRStrictDiffKind.LexicalRewrite &&
+            PartialASRShadowEvaluator.ClassifyEarlyPlannerMismatch("open Ann", "open Anna") == PartialASRStrictDiffKind.LexicalRewrite &&
+            PartialASRShadowEvaluator.ClassifyEarlyPlannerMismatch("type 1", "type 1.5") == PartialASRStrictDiffKind.LexicalRewrite &&
+            PartialASRShadowEvaluator.ClassifyEarlyPlannerMismatch("open Teams", "open teams now") == PartialASRStrictDiffKind.LexicalRewrite &&
             PartialASRShadowEvaluator.ClassifyEarlyPlannerMismatch("please open Ann", "open Anna now") == PartialASRStrictDiffKind.LexicalRewrite;
 
         // 2. CloudDecisionSidecar reversible-first-step criteria payload & default OFF when deployment unset!

@@ -347,6 +347,9 @@ public sealed class EffectLedger
     private readonly List<EffectLedgerEntry> _unknownOutcome = [];
     private readonly List<EffectLedgerEntry> _failed = [];
     private readonly List<EffectLedgerEntry> _cancelled = [];
+    // Dedicated external-only tails (5 confirmed, 3 unknown) so 24+ overlay strokes can never evict OS receipts (Codex R1 P2 #5).
+    private readonly List<string> _recentExternalConfirmed = [];
+    private readonly List<string> _recentExternalUnknown = [];
     private int _confirmedCount;
     private int _cancelledCount;
     private bool _hasAnyConfirmedExternal;
@@ -382,15 +385,24 @@ public sealed class EffectLedger
         }
     }
 
+    private static void AppendBoundedStringLocked(List<string> list, string value, int maxCount)
+    {
+        list.Add(value);
+        if (list.Count > maxCount)
+            list.RemoveAt(0);
+    }
+
     public void CompleteExecutingExternalAsExecuted(string description)
     {
         lock (_gate)
         {
+            string clean = Sanitize(description);
             _executingExternalAction = false;
             _executingExternalDescription = null;
             _confirmedCount++;
             _hasAnyConfirmedExternal = true;
-            AppendLocked(_confirmed, new EffectLedgerEntry(Sanitize(description), true, false, EffectLedgerStatus.ConfirmedExecuted));
+            AppendBoundedStringLocked(_recentExternalConfirmed, clean, 5);
+            AppendLocked(_confirmed, new EffectLedgerEntry(clean, true, false, EffectLedgerStatus.ConfirmedExecuted));
         }
     }
 
@@ -408,10 +420,12 @@ public sealed class EffectLedger
     {
         lock (_gate)
         {
+            string clean = Sanitize(description);
             _executingExternalAction = false;
             _executingExternalDescription = null;
             _hasAnyUnknownExternal = true;
-            AppendLocked(_unknownOutcome, new EffectLedgerEntry(Sanitize(description), true, false, EffectLedgerStatus.DispatchedOutcomeUnknown));
+            AppendBoundedStringLocked(_recentExternalUnknown, clean, 3);
+            AppendLocked(_unknownOutcome, new EffectLedgerEntry(clean, true, false, EffectLedgerStatus.DispatchedOutcomeUnknown));
         }
     }
 
@@ -431,6 +445,7 @@ public sealed class EffectLedger
             if (_executingExternalAction && !string.IsNullOrEmpty(_executingExternalDescription))
             {
                 _hasAnyUnknownExternal = true;
+                AppendBoundedStringLocked(_recentExternalUnknown, _executingExternalDescription, 3);
                 AppendLocked(_unknownOutcome, new EffectLedgerEntry(
                     _executingExternalDescription,
                     IsExternalAction: true,
@@ -506,19 +521,11 @@ public sealed class EffectLedger
         {
             lock (_gate)
             {
-                var extConfirmed = _confirmed.Where(static e => e.IsExternalAction).Select(static e => e.Description).ToList();
-                var extUnknown = _unknownOutcome.Where(static e => e.IsExternalAction).Select(static e => e.Description).ToList();
                 var sections = new List<string>(2);
-                if (extConfirmed.Count > 0)
-                {
-                    int startC = Math.Max(0, extConfirmed.Count - 5);
-                    sections.Add($"confirmed: {string.Join(", ", extConfirmed.Skip(startC))}");
-                }
-                if (extUnknown.Count > 0)
-                {
-                    int startU = Math.Max(0, extUnknown.Count - 3);
-                    sections.Add($"unknown outcome: {string.Join(", ", extUnknown.Skip(startU))}");
-                }
+                if (_recentExternalConfirmed.Count > 0)
+                    sections.Add($"confirmed: {string.Join(", ", _recentExternalConfirmed)}");
+                if (_recentExternalUnknown.Count > 0)
+                    sections.Add($"unknown outcome: {string.Join(", ", _recentExternalUnknown)}");
                 return sections.Count == 0 ? null : string.Join("; ", sections);
             }
         }
@@ -528,10 +535,14 @@ public sealed class EffectLedger
     {
         lock (_gate)
         {
+            string clean = Sanitize(description);
             _confirmedCount++;
             if (isExternalAction)
+            {
                 _hasAnyConfirmedExternal = true;
-            AppendLocked(_confirmed, new EffectLedgerEntry(Sanitize(description), isExternalAction, isVisualAction, EffectLedgerStatus.ConfirmedExecuted));
+                AppendBoundedStringLocked(_recentExternalConfirmed, clean, 5);
+            }
+            AppendLocked(_confirmed, new EffectLedgerEntry(clean, isExternalAction, isVisualAction, EffectLedgerStatus.ConfirmedExecuted));
         }
     }
 
@@ -556,9 +567,13 @@ public sealed class EffectLedger
     {
         lock (_gate)
         {
+            string clean = Sanitize(description);
             if (isExternalAction)
+            {
                 _hasAnyUnknownExternal = true;
-            AppendLocked(_unknownOutcome, new EffectLedgerEntry(Sanitize(description), isExternalAction, isVisualAction, EffectLedgerStatus.DispatchedOutcomeUnknown));
+                AppendBoundedStringLocked(_recentExternalUnknown, clean, 3);
+            }
+            AppendLocked(_unknownOutcome, new EffectLedgerEntry(clean, isExternalAction, isVisualAction, EffectLedgerStatus.DispatchedOutcomeUnknown));
         }
     }
 

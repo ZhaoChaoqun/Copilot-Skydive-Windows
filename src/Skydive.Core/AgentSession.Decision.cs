@@ -128,6 +128,7 @@ public sealed partial class AgentSession
                 DisplayHandle = onset.Focus.DisplayHandle,
                 MemoryRevision = onset.MemoryRevision,
                 DesktopClearRevision = onset.ClearRevision,
+                LaunchCursorSpeed = _desktop.CursorSpeed,
                 LaunchedAtMonotonic = _monotonicNowProvider(),
                 Decision = plan,
                 Attempt = new SpeculativeAttemptState { DispatchGuard = () => MaySendDecisionPlan(plan) }

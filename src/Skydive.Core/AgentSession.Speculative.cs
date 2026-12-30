@@ -102,6 +102,7 @@ public sealed partial class AgentSession
         public string? PeekedUserClearedNotice { get; set; }
         public long PeekedUserClearedNoticeRevision { get; set; }
         public string? SpeculativeHeaderWithFrame { get; set; }
+        public CursorSpeedPreset LaunchCursorSpeed { get; set; }
         public SpeculativeLaunchStatus LaunchStatus { get; set; } = SpeculativeLaunchStatus.Launching;
         public Guid? HandleId { get; set; }
         public string? FailureReason { get; set; }
@@ -2705,7 +2706,8 @@ public sealed partial class AgentSession
 
         int w = Math.Max(1, frame.ImageWidth);
         int h = Math.Max(1, frame.ImageHeight);
-        double ppp = Math.Round((frame.DesktopBounds.Width / (double)w) * 100.0) / 100.0;
+        double rawPpp = ResolveDisplayPointsPerPixelForTier2(frame) ?? (frame.DesktopBounds.Width / (double)w);
+        double ppp = Math.Round(rawPpp * 100.0) / 100.0;
         CursorSpeedPreset speed = _desktop.CursorSpeed;
         if (_lastSyncedPictureWidth > 0 &&
             _lastSyncedPictureHeight > 0 &&
@@ -3043,6 +3045,7 @@ public sealed partial class AgentSession
                 DisplayHandle = initialDisplay,
                 MemoryRevision = snapshotMemoryRevision,
                 DesktopClearRevision = CurrentDesktopClearRevision,
+                LaunchCursorSpeed = _desktop.CursorSpeed,
                 LaunchedAtMonotonic = launchedAtMonotonic,
                 LaunchStatus = SpeculativeLaunchStatus.Launching
             };
@@ -3203,6 +3206,8 @@ public sealed partial class AgentSession
             string instructions = BuildTurnSystemInstructions(resolvedFrame, summaryOnly: false);
 
             PixelRect? composerPictureRect = ComputeComposerPictureRect(_desktop.GetComposerExclusionRect(), resolvedFrame);
+            CursorSpeedPreset launchCursorSpeed = _desktop.CursorSpeed;
+            pending.LaunchCursorSpeed = launchCursorSpeed;
             string turnHeader = _wire.BuildTurnHeader(
                 _clock(),
                 _sessionClock.Elapsed.TotalSeconds,
@@ -3220,7 +3225,7 @@ public sealed partial class AgentSession
                 interruptedDrawingSummary: peekedVisual,
                 userClearedAnnotationsNotice: peekedClearNotice,
                 displayPointsPerPixel: ResolveDisplayPointsPerPixelForTier2(resolvedFrame),
-                cursorSpeedPreset: _desktop.CursorSpeed,
+                cursorSpeedPreset: launchCursorSpeed,
                 visibleOverlaysSummary: _overlayProjector.DescribeVisibleOverlays());
 
             string requestText = pending.Decision is { } early
@@ -3338,6 +3343,12 @@ public sealed partial class AgentSession
             return "decision_context_changed";
         if (pending.Frame is not null && !ScreenAccessEnabled)
             return "screen_access_changed";
+        // Codex R1 P1 #1: Re-verify cursor speed preset & picture geometry at promotion time now that
+        // SyncPictureGeometry no longer bumps _conversationStateVersion (preserving KV chain!).
+        if (_desktop.CursorSpeed != pending.LaunchCursorSpeed)
+            return "cursor_speed_changed";
+        if (pending.Frame is { } specFrame && !IsPictureGeometryCompatibleForSpeculation(specFrame))
+            return "geometry_changed";
         int livePid = _desktop.ActiveExternalProcessId;
         if (livePid != pending.FrontmostPid)
             return "frontmost_changed";

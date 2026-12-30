@@ -1173,15 +1173,33 @@ public sealed partial class AgentSession : IDisposable
     }
 
     /// <summary>
-    /// Computes DIP points-per-picture-pixel matching WPF <c>OverlayPresenter</c> (<c>(DesktopWidth / dpiScale) / ImageWidth</c>)
-    /// so Tier-2 <c>points_per_pixel</c> and <c>default_text1_px</c> stay accurate across mixed-DPI monitors (macOS PR #185).
+    /// Computes DIP points-per-picture-pixel matching WPF <c>OverlayPresenter</c> (<c>(effectiveDesktopWidth / dpiScale) / ImageWidth</c>,
+    /// using the zoomed ROI's mapped desktop width on zoomed frames) so Tier-2 <c>points_per_pixel</c> and
+    /// <c>default_text1_px</c> stay accurate across mixed-DPI monitors and zoom captures (macOS PR #185 + Codex R1 P2 #2).
     /// </summary>
-    private static double? ResolveDisplayPointsPerPixelForTier2(CapturedFrame? frame)
+    internal static double? ResolveDisplayPointsPerPixelForTier2(CapturedFrame? frame)
     {
         if (frame is null || frame.ImageWidth <= 0 || !frame.DesktopBounds.IsValid)
             return null;
+        double desktopWidth = frame.DesktopBounds.Width;
+        if (frame.IsZoomed &&
+            frame.ZoomRegionInFullImage is { IsValid: true } roi &&
+            frame.FullImageWidth > 0 &&
+            frame.FullImageHeight > 0 &&
+            (roi.Left > 0 || roi.Top > 0 || roi.Width < frame.FullImageWidth || roi.Height < frame.FullImageHeight))
+        {
+            var fullMap = new ScreenshotMap(
+                frame.FullImageWidth,
+                frame.FullImageHeight,
+                frame.DesktopBounds.Left,
+                frame.DesktopBounds.Top,
+                frame.DesktopBounds.Width,
+                frame.DesktopBounds.Height);
+            if (fullMap.TryMapRegion(roi, out var zoomedDesktop) && zoomedDesktop.IsValid)
+                desktopWidth = zoomedDesktop.Width;
+        }
         double dpiScale = double.IsFinite(frame.DpiScale) && frame.DpiScale >= 0.75 ? frame.DpiScale : 1.0;
-        double ppp = (frame.DesktopBounds.Width / dpiScale) / frame.ImageWidth;
+        double ppp = (desktopWidth / dpiScale) / frame.ImageWidth;
         return double.IsFinite(ppp) && ppp > 0 ? ppp : null;
     }
 
@@ -1949,7 +1967,8 @@ public sealed partial class AgentSession : IDisposable
 
         int w = Math.Max(1, frame.ImageWidth);
         int h = Math.Max(1, frame.ImageHeight);
-        double ppp = Math.Round((frame.DesktopBounds.Width / (double)w) * 100.0) / 100.0;
+        double rawPpp = ResolveDisplayPointsPerPixelForTier2(frame) ?? (frame.DesktopBounds.Width / (double)w);
+        double ppp = Math.Round(rawPpp * 100.0) / 100.0;
         CursorSpeedPreset speed = _desktop.CursorSpeed;
         if (_lastSyncedPictureWidth == w &&
             _lastSyncedPictureHeight == h &&

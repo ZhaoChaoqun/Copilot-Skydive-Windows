@@ -375,7 +375,7 @@ public static class TerraKvCacheWarmupTests
         coordinator.Disconnect();
         bool cancelledOnDisconnect = await WaitUntilAsync(() => probe.CancelledCount >= 1);
 
-        check(geoOk && noRewarmOnGeoChange && dedupVoiceConnect && noRepeatOnSameGeo && cancelledOnDisconnect,
+        check(geoOk && warmed1 && noRewarmOnGeoChange && dedupVoiceConnect && noRepeatOnSameGeo && cancelledOnDisconnect,
             "PR49 + #185: ModelPrewarmCoordinator preserves Tier-1 KV across geometry sync and cancels Disconnect in-flight warmup cleanly");
     }
 

@@ -460,45 +460,55 @@ public static class PartialASRShadowEvaluator
     }
 
     /// <summary>
-    /// Early-Planner mismatch classifier (macOS PR #184): falls back to 0 ms case-preserving spoken lead-in
-    /// stripping ONLY when strict <see cref="ClassifySpeculativeMismatch"/> returned <see cref="PartialASRStrictDiffKind.LexicalRewrite"/>.
-    /// Returns <see cref="PartialASRStrictDiffKind.TailAppend"/> strictly when both stripped bodies are non-empty,
-    /// case-preservingly boundary-aligned, have a genuine non-empty tail, and the tail is not a correction/negation.
-    /// Pure lead-in deletion with no appended tail stays <see cref="PartialASRStrictDiffKind.LexicalRewrite"/>.
+    /// Early-Planner mismatch classifier (macOS PR #184 + Codex R1 P2 #3/#4):
+    /// uniformly enforces ordinal case-preserving, boundary-aligned prefix matching and leading-conjunction-aware
+    /// correction-tail rejection across BOTH unstripped and 0 ms spoken-lead-in-stripped bodies!
+    /// Never relaxes <see cref="StrictPromotionKey"/> or <see cref="MatchesForSpeculativePromotion"/>.
     /// </summary>
     internal static PartialASRStrictDiffKind ClassifyEarlyPlannerMismatch(string partial, string final)
     {
         PartialASRStrictDiffKind strictKind = ClassifySpeculativeMismatch(partial, final);
-        if (strictKind != PartialASRStrictDiffKind.LexicalRewrite)
+        if (strictKind is not (PartialASRStrictDiffKind.TailAppend or PartialASRStrictDiffKind.LexicalRewrite))
             return strictKind;
 
         string pKey = StrictPromotionKey(partial);
         string fKey = StrictPromotionKey(final);
         if (pKey.Length == 0 || fKey.Length == 0)
-            return strictKind;
+            return PartialASRStrictDiffKind.LexicalRewrite;
+
+        if (IsCasePreservingBoundaryAlignedAdditiveTail(fKey, pKey))
+            return PartialASRStrictDiffKind.TailAppend;
 
         string strippedP = StrictPromotionKey(StripLeadingSpokenLeadIns(pKey));
         string strippedF = StrictPromotionKey(StripLeadingSpokenLeadIns(fKey));
-        if ((strippedP == pKey && strippedF == fKey) || strippedP.Length == 0 || strippedF.Length == 0)
-            return strictKind;
-
-        if (HasBoundaryAlignedPrefix(strippedF, strippedP) && strippedF.Length > strippedP.Length)
-        {
-            string tail = strippedF[strippedP.Length..].Trim();
-            if (tail.Length > 0 && !IsCorrectionTail(tail))
-                return PartialASRStrictDiffKind.TailAppend;
-            return strictKind;
-        }
-
-        // Allow whitespace-only CJK/Latin separator insertion ONLY while keeping strict ordinal case & boundary alignment!
-        if (TryMatchCasePreservingWhitespaceInsensitivePrefix(strippedF, strippedP, out string? wsTail) &&
-            !string.IsNullOrWhiteSpace(wsTail) &&
-            !IsCorrectionTail(wsTail))
+        if ((strippedP != pKey || strippedF != fKey) &&
+            strippedP.Length > 0 && strippedF.Length > 0 &&
+            IsCasePreservingBoundaryAlignedAdditiveTail(strippedF, strippedP))
         {
             return PartialASRStrictDiffKind.TailAppend;
         }
 
-        return strictKind;
+        return PartialASRStrictDiffKind.LexicalRewrite;
+    }
+
+    private static bool IsCasePreservingBoundaryAlignedAdditiveTail(string finalText, string prefixText)
+    {
+        if (HasBoundaryAlignedPrefix(finalText, prefixText) && finalText.Length > prefixText.Length)
+        {
+            string rawTail = finalText[prefixText.Length..];
+            if (!string.IsNullOrWhiteSpace(rawTail) && !IsCorrectionTail(rawTail))
+                return true;
+            return false;
+        }
+
+        if (TryMatchCasePreservingWhitespaceInsensitivePrefix(finalText, prefixText, out string? wsTail) &&
+            !string.IsNullOrWhiteSpace(wsTail) &&
+            !IsCorrectionTail(wsTail))
+        {
+            return true;
+        }
+
+        return false;
     }
 
     private static bool TryMatchCasePreservingWhitespaceInsensitivePrefix(string text, string prefix, out string? tail)
@@ -526,8 +536,12 @@ public static class PartialASRShadowEvaluator
         if (char.IsAsciiDigit(lastPrefixChar) && (char.IsAsciiLetterOrDigit(nextChar) || nextChar is '.' or '/'))
             return false;
 
-        tail = text[offset..].Trim();
-        return tail.Length > 0;
+        // Preserve leading whitespace so conjunction splitters (" and ", " then ", " but ") match at start of tail!
+        string rawTail = text[offset..];
+        if (string.IsNullOrWhiteSpace(rawTail))
+            return false;
+        tail = rawTail;
+        return true;
     }
 
     private static readonly Regex QuotedSpeech = new(
@@ -545,7 +559,8 @@ public static class PartialASRShadowEvaluator
     internal static bool IsCorrectionTail(string tail)
     {
         // A quoted example or a search object mentioning "don't open" is not a directive.
-        string instructions = QuotedSpeech.Replace(tail, " ");
+        // Pad with a leading space so conjunctions right at start of tail ("and cancel that") split cleanly!
+        string instructions = " " + QuotedSpeech.Replace(tail, " ");
         foreach (string clause in instructions.Split(CorrectionClauses, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
         {
             var segments = ActiveTurnBargeInGuard.NormalizeSegments(clause);
