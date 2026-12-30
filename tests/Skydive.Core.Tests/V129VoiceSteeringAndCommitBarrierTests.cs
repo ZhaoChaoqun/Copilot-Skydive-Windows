@@ -503,7 +503,8 @@ internal static class V129VoiceSteeringAndCommitBarrierTests
         var report = await work.WaitAsync(TimeSpan.FromSeconds(3));
         check(released && accepted && stillBraking && report.Completed && epoch == session.TurnEpoch && oldPermit.IsRevoked &&
               desktop.ExecutedTools.SequenceEqual(["hold"]) && next is { Images.Count: 1 } &&
-              next.UserText.Contains("NACK user-input") && next.UserText.Contains("[Voice steering]") &&
+              next.UserText.Contains("NACK user-input") && next.UserText.Contains("Update: voice_steering") &&
+              next.UserText.Contains("Latest user request:") && !next.UserText.Contains("Ignore any unexecuted") &&
               next.UserText.Contains("Now inspect only") && next.UserText.Split("[EffectLedger]").Length == 2,
             "Input during an idle stream releases a held mouse immediately, preserves voice and goal, and merges steering into one fresh handoff");
     }
@@ -1371,10 +1372,12 @@ internal static class V129VoiceSteeringAndCommitBarrierTests
               report.Completed &&
               session.TurnEpoch == epochBeforeSteer &&
               steeringPrompt.Contains("[EffectLedger]", StringComparison.Ordinal) &&
-              steeringPrompt.Contains("[Voice steering]", StringComparison.Ordinal) &&
+              steeringPrompt.Contains("Update: voice_steering", StringComparison.Ordinal) &&
+              steeringPrompt.Contains("Latest user request:", StringComparison.Ordinal) &&
+              !steeringPrompt.Contains("Ignore any unexecuted", StringComparison.Ordinal) &&
               steeringPrompt.Contains("别发给Bob，改成发给玉林", StringComparison.Ordinal) &&
               !desktop.ExecutedTools.Contains("press"),
-            $"v1.29 PR#120 G3: cooperative steering yields stepCts inside same turn/epoch, injects [EffectLedger]+[Voice steering], and skips old plan tail");
+            $"v1.29 PR#120 G3: cooperative steering yields stepCts inside same turn/epoch, injects [EffectLedger]+Update: voice_steering, and skips old plan tail");
     }
 
     private static async Task TestBoundedSteeringInboxAsync(Action<bool, string> check)

@@ -756,6 +756,13 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
     private ReplyActionOrder _replyActionOrder;
     private bool _includeVoiceAdmissionRules;
 
+    private sealed record UncommittedZeroActionRollbackRecord(
+        ulong Generation,
+        ulong StateVersion,
+        TerraConversationWindow WindowSnapshot,
+        bool CompletedRealTurnInConversation,
+        HashSet<KvWarmupPrefixKey> CompletedRealTurnPrefixes);
+
     private sealed class SpeculativeEntry(
         Guid id,
         ModelTurnRequest request,
@@ -783,6 +790,11 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
         public bool ReceivedResponseCreated { get; set; }
         public string? ResponseId { get; set; }
         public Uri? TargetUri { get; set; }
+        public bool UsedPreviousResponseId { get; set; }
+        public int TransmittedImageCount { get; set; }
+        public ResponseTerminalMetadata? TerminalMetadata { get; set; }
+        public bool TerminalTelemetryLogged { get; set; }
+        public UncommittedZeroActionRollbackRecord? PrePromoteZeroActionSnapshot { get; set; }
         public List<string> BufferedDeltas { get; } = [];
         public string? FullAssistantTextIfNoDeltas { get; set; }
         public StringBuilder AccumulatedText { get; } = new();
@@ -965,6 +977,7 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
     }
 
     private readonly PromotedSpeculativeAdoptionGate _promotedAdoptionGate = new();
+    private UncommittedZeroActionRollbackRecord? _uncommittedZeroActionRollback;
 
     public TerraResponsesClient(
         AzureConnection connection,
@@ -1361,6 +1374,7 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
         lock (_turnGate)
         {
             _isExplicitlyDisconnected = false;
+            _uncommittedZeroActionRollback = null;
             specToCancel = DetachUnpromotedSpeculativeLocked(out rollbackCancels, out abortedUsages);
             visualToCancel = DetachVisualKvWarmupLocked();
             _visualKvWarmupLastWarmedAt.Clear();
@@ -3125,6 +3139,44 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
         EmitRollbackTelemetry(stats);
     }
 
+    /// <inheritdoc />
+    public bool RollbackUncommittedZeroActionGeneration(ulong? expectedGeneration)
+    {
+        if (expectedGeneration is not { } gen)
+            return false;
+
+        TerraConversationWindow.TurnRollbackStats stats;
+        lock (_turnGate)
+        {
+            if (_disposed || _isPreparingResponse || _activeTurnCts is not null ||
+                _uncommittedZeroActionRollback is not { } rec ||
+                rec.Generation != gen ||
+                rec.StateVersion != _conversationStateVersion)
+            {
+                return false;
+            }
+
+            int removedItems = Math.Max(0, _window.ItemCount - rec.WindowSnapshot.ItemCount);
+            int removedImages = Math.Max(0, _window.ImageCount - rec.WindowSnapshot.ImageCount);
+            _window = rec.WindowSnapshot;
+            _completedRealTurnInConversation = rec.CompletedRealTurnInConversation;
+            _kvWarmupCompletedRealTurnPrefixes.Clear();
+            foreach (var pk in rec.CompletedRealTurnPrefixes)
+                _kvWarmupCompletedRealTurnPrefixes.Add(pk);
+            _uncommittedZeroActionRollback = null;
+            unchecked { _conversationStateVersion++; }
+            stats = new TerraConversationWindow.TurnRollbackStats(
+                RolledBack: true,
+                RemovedItems: removedItems,
+                RemovedImages: removedImages,
+                RetainedItems: _window.ItemCount,
+                PreservedChain: !string.IsNullOrEmpty(_window.PreviousResponseId) && !_window.ChainInvalidated);
+        }
+
+        EmitRollbackTelemetry(stats);
+        return true;
+    }
+
     private void CommitTerminalOutcomeLocked(
         ModelTurnOutcome outcome,
         KvWarmupPrefixKey turnPrefixKey,
@@ -3132,13 +3184,16 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
         out int retainedImages,
         out TerraConversationWindow.TurnRollbackStats rollbackStats,
         bool storeDisabledForTurn = false,
-        Uri? responseUri = null)
+        Uri? responseUri = null,
+        ulong? responseGeneration = null,
+        UncommittedZeroActionRollbackRecord? zeroActionSnapshot = null)
     {
         usageToLog = null;
         retainedImages = 0;
         rollbackStats = default;
+        _uncommittedZeroActionRollback = null;
 
-        if (outcome.CompletedCleanly)
+        if (outcome.CompletedCleanly && !outcome.IsHardSafetyOrZeroUsageStop)
         {
             _window.CommitAssistantTurn(
                 outcome.FullText,
@@ -3152,10 +3207,17 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
             usageToLog = outcome.Usage;
             retainedImages = _window.ImageCount;
         }
+        else if (outcome.IsHardSafetyOrZeroUsageStop)
+        {
+            // #179: Filtered, Refused, or explicit 0/0 incomplete atomically rolls back unsynced [user, assistant]
+            // items while preserving the healthy prior PreviousResponseId & PreviousResponseUri!
+            rollbackStats = RollbackPendingTurnLocked();
+            retainedImages = _window.ImageCount;
+        }
         else if (outcome.IsIncomplete)
         {
-            // PR #53 + Grok P0: response.incomplete commits only newline-terminated completed lines
-            // (matching AgentSession's DiscardIncompleteTrailingBuffer), breaks server chain cleanly, and logs usage.
+            // PR #53 + #179 R2 P1: non-hard incomplete commits newline-terminated prefix & breaks server chain,
+            // while storing a generation+version-scoped snapshot so zero-action incomplete turns can roll back cleanly!
             string committedIncomplete = TrimIncompleteTrailingLine(outcome.FullText);
             _window.CommitAssistantTurn(committedIncomplete, responseId: null);
             _window.InvalidateChain();
@@ -3164,11 +3226,20 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
             UpdateLastConnectionActivityLocked(_nowProvider());
             usageToLog = outcome.Usage;
             retainedImages = _window.ImageCount;
+            if (zeroActionSnapshot is not null && responseGeneration is { } gen)
+            {
+                _uncommittedZeroActionRollback = zeroActionSnapshot with
+                {
+                    Generation = gen,
+                    StateVersion = _conversationStateVersion
+                };
+            }
         }
         else
         {
+            // Regular Failed / Cancelled: roll back pending turn cleanly while preserving healthy prior chain!
             rollbackStats = RollbackPendingTurnLocked();
-            _window.InvalidateChain();
+            retainedImages = _window.ImageCount;
         }
     }
 
@@ -3312,7 +3383,9 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
                 utteranceId,
                 attempt ?? new SpeculativeAttemptState())
             {
-                TargetUri = speculativeUri
+                TargetUri = speculativeUri,
+                UsedPreviousResponseId = useDeltaChain,
+                TransmittedImageCount = useDeltaChain ? (request.Images?.Count ?? 0) : snapshotWindow.ImageCount
             };
             _activeSpeculativeEntry = entry;
         }
@@ -3347,13 +3420,21 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
                 return Task.FromResult(SpeculativePromotionResult.Failed("cancelled"));
             }
 
-            if (entry.SawError || entry.IsIncomplete)
+            if (entry.SawError || entry.IsIncomplete || entry.TerminalMetadata?.IsHardSafetyOrZeroUsageStop == true)
             {
-                string failReason = entry.SawError ? "speculative_failed" : "speculative_incomplete";
+                string failReason = entry.TerminalMetadata?.IsHardSafetyOrZeroUsageStop == true
+                    ? entry.TerminalMetadata.TelemetryStatus
+                    : (entry.SawError ? "speculative_failed" : "speculative_incomplete");
+                ResponseTerminalMetadata? failMeta = entry.TerminalMetadata;
+                bool logUnadoptedHardStop = failMeta?.IsHardSafetyOrZeroUsageStop == true && !entry.TerminalTelemetryLogged;
+                if (logUnadoptedHardStop)
+                    entry.TerminalTelemetryLogged = true;
                 entry.IsDiscarded = true;
                 _activeSpeculativeEntry = null;
                 toCancelOnFail = entry.Cts;
-                result = SpeculativePromotionResult.Failed(failReason);
+                result = SpeculativePromotionResult.Failed(failReason, failMeta);
+                if (logUnadoptedHardStop && failMeta is not null)
+                    _telemetry.RecordEvent("response.terminal", 0, failMeta.ToTelemetryFields());
             }
             else if (entry.BaseVersion != _conversationStateVersion ||
                      _disposed ||
@@ -3370,6 +3451,7 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
             {
                 // PR #111: Snapshot pre-promote formal state BEFORE mutating _window so two-phase adoption
                 // can either confirm (immediately releasing rollback) or atomically undo all pre-confirm mutations!
+                _uncommittedZeroActionRollback = null;
                 if (_window.HasPendingTurn)
                     _window.RollbackIncompleteTurnWithStats();
                 TerraConversationWindow prePromoteWindow = _window.CloneSnapshot();
@@ -3394,13 +3476,14 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
                     IsIncomplete: entry.IsIncomplete,
                     ResponseId: entry.ResponseId,
                     Usage: entry.Usage,
-                    ResponseGeneration: promotedGeneration);
+                    ResponseGeneration: promotedGeneration,
+                    TerminalMetadata: entry.TerminalMetadata);
                 entry.BufferedDeltas.Clear();
                 entry.FullAssistantTextIfNoDeltas = null;
 
                 if (entry.IsCompleted)
                 {
-                    if (!entry.IsIncomplete && !entry.SawError)
+                    if (!entry.IsIncomplete && !entry.SawError && entry.TerminalMetadata?.IsHardSafetyOrZeroUsageStop != true)
                     {
                         _window.CommitAssistantTurn(
                             entry.AccumulatedText.ToString(),
@@ -3412,10 +3495,10 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
                         completedEffort = entry.ReasoningEffort;
                         retainedImagesAfterCommit = _window.ImageCount;
                     }
-                    else if (entry.IsIncomplete && !entry.SawError)
+                    else if (entry.IsIncomplete && !entry.SawError && entry.TerminalMetadata?.IsHardSafetyOrZeroUsageStop != true)
                     {
-                        // Align with CommitTerminalOutcomeLocked (PR #108): commit completed newline-terminated prefix
-                        // and invalidate server response chain instead of rolling back delivered visual summaries.
+                        // Align with CommitTerminalOutcomeLocked (PR #108 + #179 R2 P1): commit completed
+                        // newline-terminated prefix & break chain, while storing zero-action rollback snapshot!
                         string committedPrefix = TrimIncompleteTrailingLine(entry.AccumulatedText.ToString());
                         _window.CommitAssistantTurn(committedPrefix, responseId: null);
                         _window.InvalidateChain();
@@ -3424,11 +3507,22 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
                         completedUsageToLog = entry.Usage;
                         completedEffort = entry.ReasoningEffort;
                         retainedImagesAfterCommit = _window.ImageCount;
+                        _uncommittedZeroActionRollback = new UncommittedZeroActionRollbackRecord(
+                            promotedGeneration,
+                            _conversationStateVersion,
+                            prePromoteWindow.CloneSnapshot(),
+                            prePromoteCompletedReal,
+                            new HashSet<KvWarmupPrefixKey>(prePromotePrefixes));
                     }
                     else
                     {
                         _window.RollbackIncompleteTurnWithStats();
-                        _window.InvalidateChain();
+                    }
+
+                    if (entry.TerminalMetadata is { } doneMeta && !entry.TerminalTelemetryLogged)
+                    {
+                        entry.TerminalTelemetryLogged = true;
+                        _telemetry.RecordEvent("response.terminal", 0, doneMeta.ToTelemetryFields());
                     }
 
                     _activeStreamGeneration = promotedGeneration;
@@ -3441,6 +3535,12 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
                     _activeStreamGeneration = promotedGeneration;
                     entry.IsPromoted = true;
                     entry.PromotedGeneration = promotedGeneration;
+                    entry.PrePromoteZeroActionSnapshot = new UncommittedZeroActionRollbackRecord(
+                        promotedGeneration,
+                        postPromoteVersion,
+                        prePromoteWindow.CloneSnapshot(),
+                        prePromoteCompletedReal,
+                        new HashSet<KvWarmupPrefixKey>(prePromotePrefixes));
                     _activePromotedSpeculativeId = entry.Id;
                     _activeTurnCts = entry.Cts;
                     _activeSpeculativeEntry = null;
@@ -3801,6 +3901,13 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
                         return;
                     }
 
+                    if (response.StatusCode == HttpStatusCode.BadRequest &&
+                        TryBuildHttpContentFilterOutcome(response, detail, entry.UsedPreviousResponseId, entry.TransmittedImageCount, retainedImages: 0) is { } specFilterOutcome)
+                    {
+                        HandleSpeculativeTerminalOutcome(entry, specFilterOutcome);
+                        return;
+                    }
+
                     HandleSpeculativeFailure(entry, ServiceError(response.StatusCode, _options.Model, AzureConnection.TryExtractBearerToken(httpRequest)).Message, detail);
                     return;
                 }
@@ -3812,6 +3919,8 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
                     return;
                 }
 
+                string? specRequestId = ExtractRequestId(response);
+                int specHttpStatus = (int)response.StatusCode;
                 await using var stream = await response.Content.ReadAsStreamAsync(linkedToken).ConfigureAwait(false);
                 var decoder = new TerraSseDecoder(delta =>
                 {
@@ -3846,13 +3955,22 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
                         if (decoder.Read(item.Data) is { } outcome)
                         {
                             receivedTerminal = true;
-                            HandleSpeculativeTerminalOutcome(entry, outcome);
+                            ModelTurnOutcome enriched = EnrichTerminalOutcome(
+                                outcome,
+                                specHttpStatus,
+                                specRequestId,
+                                entry.UsedPreviousResponseId,
+                                entry.TransmittedImageCount,
+                                retainedImages: 0);
+                            HandleSpeculativeTerminalOutcome(entry, enriched);
                             return;
                         }
                     }
                 }
                 catch (TerraStreamRateLimitException rateEx)
                 {
+                    if (receivedTerminal)
+                        return;
                     sawRateLimitInAttempt = true;
                     double? hinted = TerraRateLimitGate.ExtractRetryAfterSeconds(response, rateEx.Message);
                     _rateLimitGate.Arm(hinted);
@@ -3889,7 +4007,21 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
                 }
 
                 if (!receivedTerminal)
+                {
+                    if (decoder.TryBuildEofRefusalFallback() is { } refusalFallback)
+                    {
+                        ModelTurnOutcome enrichedFallback = EnrichTerminalOutcome(
+                            refusalFallback,
+                            specHttpStatus,
+                            specRequestId,
+                            entry.UsedPreviousResponseId,
+                            entry.TransmittedImageCount,
+                            retainedImages: 0);
+                        HandleSpeculativeTerminalOutcome(entry, enrichedFallback);
+                        return;
+                    }
                     HandleSpeculativeFailure(entry, "Promoted speculative stream ended before completion.");
+                }
                 return;
             }
         }
@@ -3965,6 +4097,7 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
         bool didAbortAwaitingFailure = false;
         PromotedSpeculativeRollbackSnapshot? abortedAwaitingFail = null;
         List<CancellationTokenSource>? abortedAwaitingCancels = null;
+        ResponseTerminalMetadata? terminalMetaToLog = null;
 
         lock (_turnGate)
         {
@@ -3974,6 +4107,7 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
             entry.ResponseId = outcome.ResponseId;
             entry.Usage = outcome.Usage;
             entry.IsIncomplete = outcome.IsIncomplete;
+            entry.TerminalMetadata = outcome.TerminalMetadata;
             entry.IsCompleted = true;
             if (entry.AccumulatedText.Length == 0 && !string.IsNullOrEmpty(outcome.FullText))
             {
@@ -3984,7 +4118,7 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
 
             if (!entry.IsPromoted)
             {
-                if (!outcome.CompletedCleanly && !outcome.IsIncomplete)
+                if ((!outcome.CompletedCleanly && !outcome.IsIncomplete) || outcome.IsHardSafetyOrZeroUsageStop)
                 {
                     entry.SawError = true;
                     entry.ErrorMessage = $"Speculative response ended with status '{outcome.Status}'.";
@@ -3998,10 +4132,11 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
                 return;
             }
 
-            // PR #111 Round-2 P1 #3: Non-rate-limit terminal failure/cancelled SSE outcomes arriving while
-            // still Phase.AwaitingAdoption MUST atomically abort & restore pre-promote state (preserving chain &
-            // making TryConfirmPromotedSpeculativeAdoption return false) instead of committing a broken rollback!
-            if (!outcome.CompletedCleanly && !outcome.IsIncomplete &&
+            // PR #111 Round-2 P1 #3 + #179: Non-rate-limit regular Failed/Cancelled SSE outcomes arriving
+            // while still Phase.AwaitingAdoption MUST atomically abort & restore pre-promote state.
+            // Hard safety/zero-usage stops instead flow through CommitTerminalOutcomeLocked below so _window
+            // rolls back cleanly (preserving healthy prior chain) AND CompletionTcs delivers typed TerminalMetadata!
+            if (!outcome.CompletedCleanly && !outcome.IsIncomplete && !outcome.IsHardSafetyOrZeroUsageStop &&
                 entry.PromotedGeneration is { } failGen &&
                 _promotedAdoptionGate.AbortAdoption(failGen, entry.Id) is { } awaitingFailRb)
             {
@@ -4013,12 +4148,28 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
                 entry.ErrorMessage = $"Speculative response ended with status '{outcome.Status}'.";
                 abortedAwaitingFail = awaitingFailRb;
                 abortedAwaitingCancels = failCancels;
-                finalOutcome = outcome with { ResponseGeneration = entry.PromotedGeneration };
+                ResponseTerminalMetadata? updatedFailMeta = outcome.TerminalMetadata is { } fm
+                    ? fm with { RetainedImageCount = _window.ImageCount }
+                    : null;
+                if (updatedFailMeta is not null && !entry.TerminalTelemetryLogged)
+                {
+                    entry.TerminalTelemetryLogged = true;
+                    terminalMetaToLog = updatedFailMeta;
+                }
+                finalOutcome = outcome with { ResponseGeneration = entry.PromotedGeneration, TerminalMetadata = updatedFailMeta };
                 didAbortAwaitingFailure = true;
             }
             else
             {
-                CommitTerminalOutcomeLocked(outcome, entry.TurnPrefixKey, out usageToLog, out retainedImages, out rollbackStats, responseUri: entry.TargetUri);
+                CommitTerminalOutcomeLocked(
+                    outcome,
+                    entry.TurnPrefixKey,
+                    out usageToLog,
+                    out retainedImages,
+                    out rollbackStats,
+                    responseUri: entry.TargetUri,
+                    responseGeneration: entry.PromotedGeneration,
+                    zeroActionSnapshot: entry.PrePromoteZeroActionSnapshot);
                 if (usageToLog is { } u)
                 {
                     immediatePromoted = entry.PromotedGeneration is { } pGen
@@ -4031,9 +4182,20 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
                 if (_activePromotedSpeculativeId == entry.Id)
                     _activePromotedSpeculativeId = null;
 
-                finalOutcome = outcome with { ResponseGeneration = entry.PromotedGeneration };
+                ResponseTerminalMetadata? updatedMeta = outcome.TerminalMetadata is { } tm
+                    ? tm with { RetainedImageCount = retainedImages }
+                    : null;
+                if (updatedMeta is not null && !entry.TerminalTelemetryLogged)
+                {
+                    entry.TerminalTelemetryLogged = true;
+                    terminalMetaToLog = updatedMeta;
+                }
+                finalOutcome = outcome with { ResponseGeneration = entry.PromotedGeneration, TerminalMetadata = updatedMeta };
             }
         }
+
+        if (terminalMetaToLog is not null)
+            _telemetry.RecordEvent("response.terminal", 0, terminalMetaToLog.ToTelemetryFields());
 
         if (didAbortAwaitingFailure)
         {
@@ -4198,6 +4360,8 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
         double plannedBackoffSeconds = 0.0;
         bool emittedOutput = false;
         bool appendedCurrentTurn = false;
+        bool sawTerminalEvent = false;
+        UncommittedZeroActionRollbackRecord? preTurnZeroActionSnapshot = null;
 
         try
         {
@@ -4213,8 +4377,15 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
             {
                 if (_activeStreamGeneration != streamGeneration)
                     throw new OperationCanceledException(token);
+                _uncommittedZeroActionRollback = null;
                 if (_window.HasPendingTurn)
                     _window.RollbackIncompleteTurnWithStats();
+                preTurnZeroActionSnapshot = new UncommittedZeroActionRollbackRecord(
+                    streamGeneration,
+                    _conversationStateVersion,
+                    _window.CloneSnapshot(),
+                    _completedRealTurnInConversation,
+                    new HashSet<KvWarmupPrefixKey>(_kvWarmupCompletedRealTurnPrefixes));
                 _window.AppendUserTurn(request.UserText ?? string.Empty, request.Images, request.IsContinuation, _options.ImageDetail);
                 unchecked { _conversationStateVersion++; }
                 appendedCurrentTurn = true;
@@ -4337,6 +4508,48 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
                             throw new AssistantException(RateLimitExhaustedMessage);
                         }
 
+                        int errTransmittedImages;
+                        lock (_turnGate)
+                            errTransmittedImages = useDeltaChain ? (request.Images?.Count ?? 0) : _window.ImageCount;
+
+                        if (response.StatusCode == HttpStatusCode.BadRequest &&
+                            TryBuildHttpContentFilterOutcome(
+                                response,
+                                errorBody,
+                                useDeltaChain,
+                                transmittedImageCount: errTransmittedImages,
+                                retainedImages: 0) is { } httpFilterOutcome)
+                        {
+                            sawTerminalEvent = true;
+                            TerraConversationWindow.TurnRollbackStats filterRb;
+                            int retainedAfterFilter;
+                            lock (_turnGate)
+                            {
+                                if (_activeStreamGeneration != streamGeneration)
+                                    throw new OperationCanceledException(token);
+                                CommitTerminalOutcomeLocked(
+                                    httpFilterOutcome,
+                                    turnPrefixKey,
+                                    out _,
+                                    out retainedAfterFilter,
+                                    out filterRb,
+                                    storeDisabledForTurn: sentWithEphemeralContext,
+                                    responseUri: formalUri,
+                                    responseGeneration: streamGeneration);
+                            }
+                            EmitRollbackTelemetry(filterRb);
+                            ResponseTerminalMetadata finalFilterMeta = httpFilterOutcome.TerminalMetadata! with
+                            {
+                                RetainedImageCount = retainedAfterFilter
+                            };
+                            _telemetry.RecordEvent("response.terminal", 0, finalFilterMeta.ToTelemetryFields());
+                            return httpFilterOutcome with
+                            {
+                                ResponseGeneration = streamGeneration,
+                                TerminalMetadata = finalFilterMeta
+                            };
+                        }
+
                         if (useDeltaChain && !retriedStaleChain &&
                             response.StatusCode is HttpStatusCode.BadRequest or HttpStatusCode.NotFound &&
                             IsStalePreviousResponseError(errorBody))
@@ -4365,6 +4578,12 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
                         throw new AssistantException("Azure Responses did not return a text/event-stream payload.");
                     }
 
+                    string? formalRequestId = ExtractRequestId(response);
+                    int formalHttpStatus = (int)response.StatusCode;
+                    int formalTransmittedImages;
+                    lock (_turnGate)
+                        formalTransmittedImages = useDeltaChain ? (request.Images?.Count ?? 0) : _window.ImageCount;
+
                     await using var stream = await response.Content.ReadAsStreamAsync(token).ConfigureAwait(false);
                     var decoder = new TerraSseDecoder(delta =>
                     {
@@ -4378,6 +4597,55 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
                         onTextDelta(delta);
                     });
 
+                    ModelTurnOutcome? CommitAndFinalizeFormalOutcome(ModelTurnOutcome rawOutcome)
+                    {
+                        token.ThrowIfCancellationRequested();
+                        ModelTokenUsage? usageToLog = null;
+                        int retainedImages = 0;
+                        TerraConversationWindow.TurnRollbackStats rollbackStats = default;
+                        lock (_turnGate)
+                        {
+                            if (_activeStreamGeneration != streamGeneration)
+                                throw new OperationCanceledException(token);
+                            CommitTerminalOutcomeLocked(
+                                rawOutcome,
+                                turnPrefixKey,
+                                out usageToLog,
+                                out retainedImages,
+                                out rollbackStats,
+                                storeDisabledForTurn: sentWithEphemeralContext,
+                                responseUri: formalUri,
+                                responseGeneration: streamGeneration,
+                                zeroActionSnapshot: preTurnZeroActionSnapshot);
+                        }
+
+                        EmitRollbackTelemetry(rollbackStats);
+                        ModelTurnOutcome enriched = EnrichTerminalOutcome(
+                            rawOutcome,
+                            formalHttpStatus,
+                            formalRequestId,
+                            useDeltaChain,
+                            formalTransmittedImages,
+                            retainedImages);
+                        if (enriched.TerminalMetadata is { } tm)
+                            _telemetry.RecordEvent("response.terminal", 0, tm.ToTelemetryFields());
+
+                        if (usageToLog is { } usage)
+                        {
+                            _telemetry.RecordEvent("terra.usage", 0, new Dictionary<string, object?>
+                            {
+                                ["model"] = _options.Model,
+                                ["reasoning_effort"] = reasoningEffort ?? "none",
+                                ["input_tokens"] = usage.InputTokens,
+                                ["cached_tokens"] = usage.CachedTokens,
+                                ["output_tokens"] = usage.OutputTokens,
+                                ["reasoning_tokens"] = usage.ReasoningTokens,
+                                ["active_image_count"] = retainedImages
+                            });
+                        }
+                        return enriched with { ResponseGeneration = streamGeneration };
+                    }
+
                     try
                     {
                         await foreach (var item in SseParser.Create(stream).EnumerateAsync(token).ConfigureAwait(false))
@@ -4390,37 +4658,15 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
 
                             if (decoder.Read(item.Data) is { } outcome)
                             {
-                                token.ThrowIfCancellationRequested();
-                                ModelTokenUsage? usageToLog = null;
-                                int retainedImages = 0;
-                                TerraConversationWindow.TurnRollbackStats rollbackStats = default;
-                                lock (_turnGate)
-                                {
-                                    if (_activeStreamGeneration != streamGeneration)
-                                        throw new OperationCanceledException(token);
-                                    CommitTerminalOutcomeLocked(outcome, turnPrefixKey, out usageToLog, out retainedImages, out rollbackStats, storeDisabledForTurn: sentWithEphemeralContext, responseUri: formalUri);
-                                }
-
-                                EmitRollbackTelemetry(rollbackStats);
-                                if (usageToLog is { } usage)
-                                {
-                                    _telemetry.RecordEvent("terra.usage", 0, new Dictionary<string, object?>
-                                    {
-                                        ["model"] = _options.Model,
-                                        ["reasoning_effort"] = reasoningEffort ?? "none",
-                                        ["input_tokens"] = usage.InputTokens,
-                                        ["cached_tokens"] = usage.CachedTokens,
-                                        ["output_tokens"] = usage.OutputTokens,
-                                        ["reasoning_tokens"] = usage.ReasoningTokens,
-                                        ["active_image_count"] = retainedImages
-                                    });
-                                }
-                                return outcome with { ResponseGeneration = streamGeneration };
+                                sawTerminalEvent = true;
+                                return CommitAndFinalizeFormalOutcome(outcome)!;
                             }
                         }
                     }
                     catch (TerraStreamRateLimitException rateEx)
                     {
+                        if (sawTerminalEvent)
+                            throw;
                         double? hinted = TerraRateLimitGate.ExtractRetryAfterSeconds(response, rateEx.Message);
                         _rateLimitGate.Arm(hinted);
                         double delaySec = 0.0;
@@ -4451,9 +4697,15 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
                         throw new AssistantException(RateLimitExhaustedMessage);
                     }
 
+                    if (!sawTerminalEvent && decoder.TryBuildEofRefusalFallback() is { } eofRefusal)
+                    {
+                        sawTerminalEvent = true;
+                        return CommitAndFinalizeFormalOutcome(eofRefusal)!;
+                    }
+
                     throw new AssistantException("Azure Responses stream ended before a terminal event was received.");
                 }
-                catch (HttpRequestException ex) when (!retriedTransport && !receivedFirstSseEvent &&
+                catch (HttpRequestException ex) when (!sawTerminalEvent && !retriedTransport && !receivedFirstSseEvent &&
                     !token.IsCancellationRequested &&
                     ex.HttpRequestError is HttpRequestError.ConnectionError or HttpRequestError.ResponseEnded)
                 {
@@ -4658,6 +4910,107 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
         });
     }
 
+    private static string? ExtractRequestId(HttpResponseMessage response)
+    {
+        foreach (string header in new[] { "apim-request-id", "x-request-id", "x-ms-request-id" })
+        {
+            if (response.Headers.TryGetValues(header, out var values))
+            {
+                string? first = values.FirstOrDefault(static v => !string.IsNullOrWhiteSpace(v));
+                if (!string.IsNullOrWhiteSpace(first))
+                    return ResponseSafetyHelper.SanitizeTelemetryString(first);
+            }
+        }
+        return null;
+    }
+
+    private static ModelTurnOutcome EnrichTerminalOutcome(
+        ModelTurnOutcome rawOutcome,
+        int httpStatusCode,
+        string? requestId,
+        bool usedPreviousResponseId,
+        int transmittedImageCount,
+        int retainedImages)
+    {
+        ResponseTerminalMetadata baseMeta = rawOutcome.TerminalMetadata ?? new ResponseTerminalMetadata(
+            Outcome: rawOutcome.CompletedCleanly
+                ? ResponseOutcomeKind.Completed
+                : (rawOutcome.IsIncomplete ? ResponseOutcomeKind.IncompleteUnknown : ResponseOutcomeKind.Failed),
+            ResponseId: rawOutcome.ResponseId,
+            ResponseStatus: rawOutcome.Status);
+
+        ResponseTerminalMetadata enriched = baseMeta with
+        {
+            HttpStatusCode = baseMeta.HttpStatusCode ?? httpStatusCode,
+            RequestId = baseMeta.RequestId ?? requestId,
+            UsedPreviousResponseId = usedPreviousResponseId,
+            TransmittedImageCount = transmittedImageCount,
+            RetainedImageCount = retainedImages
+        };
+        return rawOutcome with { TerminalMetadata = enriched };
+    }
+
+    internal static ModelTurnOutcome? TryBuildHttpContentFilterOutcome(
+        HttpResponseMessage response,
+        string errorBody,
+        bool usedPreviousResponseId,
+        int transmittedImageCount,
+        int retainedImages)
+    {
+        if (string.IsNullOrWhiteSpace(errorBody))
+            return null;
+        try
+        {
+            using var doc = JsonDocument.Parse(errorBody);
+            JsonElement root = doc.RootElement;
+            if (root.ValueKind != JsonValueKind.Object)
+                return null;
+            var filters = TerraSseDecoder.ParseContentFilters(root, default);
+            string? filterReason = TerraSseDecoder.ExtractContentFilterErrorReason(root, default, null, filters);
+            if (string.IsNullOrWhiteSpace(filterReason))
+                return null;
+
+            var meta = new ResponseTerminalMetadata(
+                Outcome: ResponseOutcomeKind.Filtered,
+                ReasonDetail: filterReason,
+                ResponseStatus: "filtered",
+                IncompleteReason: filterReason,
+                HttpStatusCode: (int)response.StatusCode,
+                RequestId: ExtractRequestId(response),
+                ContentFilters: filters,
+                UsedPreviousResponseId: usedPreviousResponseId,
+                TransmittedImageCount: transmittedImageCount,
+                RetainedImageCount: retainedImages);
+            return new ModelTurnOutcome(
+                FullText: string.Empty,
+                ResponseId: null,
+                Status: "filtered",
+                CompletedCleanly: false,
+                Usage: null,
+                ResponseGeneration: null,
+                TerminalMetadata: meta);
+        }
+        catch (JsonException)
+        {
+            if (errorBody.Contains("ResponsibleAIPolicyViolation", StringComparison.OrdinalIgnoreCase) ||
+                errorBody.Contains("content_filter", StringComparison.OrdinalIgnoreCase))
+            {
+                var meta = new ResponseTerminalMetadata(
+                    Outcome: ResponseOutcomeKind.Filtered,
+                    ReasonDetail: "content_filter",
+                    ResponseStatus: "filtered",
+                    IncompleteReason: "content_filter",
+                    HttpStatusCode: (int)response.StatusCode,
+                    RequestId: ExtractRequestId(response),
+                    UsedPreviousResponseId: usedPreviousResponseId,
+                    TransmittedImageCount: transmittedImageCount,
+                    RetainedImageCount: retainedImages);
+                return new ModelTurnOutcome(string.Empty, null, "filtered", CompletedCleanly: false, TerminalMetadata: meta);
+            }
+            return null;
+        }
+    }
+
     private sealed class TerraSseDecoder(Action<string> onTextDelta)
     {
         private sealed class PartState
@@ -4666,11 +5019,44 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
             public bool Done { get; set; }
         }
 
+        private readonly record struct ParsedUsageInfo(
+            ModelTokenUsage? Usage,
+            bool UsagePresent,
+            bool InputTokensPresent,
+            bool OutputTokensPresent,
+            int? InputTokens,
+            int? OutputTokens,
+            int? CachedTokens,
+            int? ReasoningTokens);
+
         private readonly StringBuilder _text = new();
         private readonly Dictionary<string, PartState> _parts = new(StringComparer.Ordinal);
         private string? _activePartKey;
         private string? _responseId;
         private int _events;
+        private int _firstDeltaChars;
+        private int _deltaCount;
+        private int _refusalChars;
+        private bool _hasRefusalContent;
+        private bool _sawTerminal;
+
+        public ModelTurnOutcome? TryBuildEofRefusalFallback()
+        {
+            if (_sawTerminal || !_hasRefusalContent)
+                return null;
+            _sawTerminal = true;
+            var meta = new ResponseTerminalMetadata(
+                Outcome: ResponseOutcomeKind.Refused,
+                ReasonDetail: "refusal",
+                ResponseId: _responseId,
+                ResponseStatus: "refused",
+                HasRefusalContent: true,
+                FirstDeltaChars: _firstDeltaChars,
+                DeltaCount: _deltaCount,
+                TotalTextChars: _text.Length,
+                RefusalChars: _refusalChars);
+            return new ModelTurnOutcome(string.Empty, _responseId, "refused", CompletedCleanly: false, TerminalMetadata: meta);
+        }
 
         public ModelTurnOutcome? Read(string data)
         {
@@ -4737,58 +5123,136 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
                     return null;
                 }
 
+                case "response.refusal.delta":
+                {
+                    string refusalDelta = Field(root, "delta") ?? string.Empty;
+                    _hasRefusalContent = true;
+                    _refusalChars += refusalDelta.Length;
+                    return null;
+                }
+
+                case "response.refusal.done":
+                {
+                    string refusalText = Field(root, "refusal") ?? Field(root, "text") ?? string.Empty;
+                    _hasRefusalContent = true;
+                    if (_refusalChars == 0 && refusalText.Length > 0)
+                        _refusalChars = refusalText.Length;
+                    return null;
+                }
+
                 case "response.completed":
                 {
                     string? status = Field(response, "status");
                     if (status is not null && !string.Equals(status, "completed", StringComparison.Ordinal))
                         throw InvalidEvent($"response.completed carried unexpected status '{status}'.");
 
-                    if (response.ValueKind == JsonValueKind.Object &&
-                        response.TryGetProperty("output", out var output) &&
-                        output.ValueKind == JsonValueKind.Array)
+                    var outputContentTypes = new List<string>();
+                    InspectOutputContent(response, outputContentTypes, out string? fallbackOutputText, out bool outputHasRefusal, out int outputRefusalChars);
+                    if (outputHasRefusal)
                     {
-                        var combined = new StringBuilder();
-                        bool sawOutputText = false;
-                        foreach (var item in output.EnumerateArray())
-                        {
-                            string? itemType = Field(item, "type");
-                            if (itemType == "reasoning")
-                                continue;
-                            if (itemType != "message" ||
-                                !item.TryGetProperty("content", out var parts) ||
-                                parts.ValueKind != JsonValueKind.Array)
-                            {
-                                continue;
-                            }
-
-                            foreach (var part in parts.EnumerateArray())
-                            {
-                                string? partType = Field(part, "type");
-                                if (partType == "refusal")
-                                    throw new AssistantException("Model refused the request.");
-                                if (partType != "output_text")
-                                    continue;
-                                string partText = Field(part, "text") ?? string.Empty;
-                                if (combined.Length > 0 && partText.Length > 0 &&
-                                    combined[^1] != '\n' && partText[0] != '\n')
-                                {
-                                    combined.Append('\n');
-                                }
-                                combined.Append(partText);
-                                sawOutputText = true;
-                            }
-                        }
-
-                        if (sawOutputText && _text.Length == 0)
-                            AppendDelta(combined.ToString());
+                        _hasRefusalContent = true;
+                        _refusalChars = Math.Max(_refusalChars, outputRefusalChars);
                     }
+                    if (!string.IsNullOrEmpty(fallbackOutputText) && _text.Length == 0 && !_hasRefusalContent)
+                        AppendDelta(fallbackOutputText);
+
+                    var contentFilters = ParseContentFilters(root, response);
+                    string? incompleteReason = ExtractIncompleteReason(root, response);
+                    string? filterReason = ExtractContentFilterErrorReason(root, response, incompleteReason, contentFilters);
+                    ParsedUsageInfo usageInfo = ParseUsageInfo(root, response);
+
+                    var (kind, reasonDetail) = ClassifyOutcome(
+                        isIncomplete: false,
+                        isFailed: false,
+                        isCancelled: false,
+                        incompleteReason: incompleteReason,
+                        filterReason: filterReason,
+                        contentFilters: contentFilters,
+                        hasRefusalContent: _hasRefusalContent,
+                        failedMessage: null);
 
                     string finalText = _text.ToString();
-                    if (string.IsNullOrWhiteSpace(finalText))
+                    if (kind == ResponseOutcomeKind.Completed && string.IsNullOrWhiteSpace(finalText))
                         throw InvalidEvent("response.completed contained empty output text.");
 
-                    ModelTokenUsage? usage = ParseUsage(response);
-                    return new ModelTurnOutcome(finalText, _responseId, "completed", CompletedCleanly: true, Usage: usage);
+                    _sawTerminal = true;
+                    var meta = BuildMetadata(
+                        kind,
+                        reasonDetail,
+                        responseStatus: status ?? "completed",
+                        incompleteReason: incompleteReason,
+                        contentFilters: contentFilters,
+                        outputContentTypes: outputContentTypes,
+                        usageInfo: usageInfo,
+                        totalTextChars: finalText.Length);
+
+                    string wireStatus = kind switch
+                    {
+                        ResponseOutcomeKind.Filtered => "filtered",
+                        ResponseOutcomeKind.Refused => "refused",
+                        _ => "completed"
+                    };
+                    return new ModelTurnOutcome(
+                        finalText,
+                        _responseId,
+                        wireStatus,
+                        CompletedCleanly: kind == ResponseOutcomeKind.Completed,
+                        Usage: usageInfo.Usage,
+                        TerminalMetadata: meta);
+                }
+
+                case "response.incomplete":
+                {
+                    var outputContentTypes = new List<string>();
+                    InspectOutputContent(response, outputContentTypes, out string? fallbackOutputText, out bool outputHasRefusal, out int outputRefusalChars);
+                    if (outputHasRefusal)
+                    {
+                        _hasRefusalContent = true;
+                        _refusalChars = Math.Max(_refusalChars, outputRefusalChars);
+                    }
+                    if (!string.IsNullOrEmpty(fallbackOutputText) && _text.Length == 0 && !_hasRefusalContent)
+                        AppendDelta(fallbackOutputText);
+
+                    var contentFilters = ParseContentFilters(root, response);
+                    string? incompleteReason = ExtractIncompleteReason(root, response);
+                    string? filterReason = ExtractContentFilterErrorReason(root, response, incompleteReason, contentFilters);
+                    ParsedUsageInfo usageInfo = ParseUsageInfo(root, response);
+
+                    var (kind, reasonDetail) = ClassifyOutcome(
+                        isIncomplete: true,
+                        isFailed: false,
+                        isCancelled: false,
+                        incompleteReason: incompleteReason,
+                        filterReason: filterReason,
+                        contentFilters: contentFilters,
+                        hasRefusalContent: _hasRefusalContent,
+                        failedMessage: null);
+
+                    _sawTerminal = true;
+                    string finalText = _text.ToString();
+                    var meta = BuildMetadata(
+                        kind,
+                        reasonDetail,
+                        responseStatus: Field(response, "status") ?? "incomplete",
+                        incompleteReason: incompleteReason,
+                        contentFilters: contentFilters,
+                        outputContentTypes: outputContentTypes,
+                        usageInfo: usageInfo,
+                        totalTextChars: finalText.Length);
+
+                    string wireStatus = kind switch
+                    {
+                        ResponseOutcomeKind.Filtered => "filtered",
+                        ResponseOutcomeKind.Refused => "refused",
+                        _ => "incomplete"
+                    };
+                    return new ModelTurnOutcome(
+                        finalText,
+                        _responseId,
+                        wireStatus,
+                        CompletedCleanly: false,
+                        Usage: usageInfo.Usage,
+                        TerminalMetadata: meta);
                 }
 
                 case "response.failed":
@@ -4796,30 +5260,431 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
                     string? failedDetail = ExtractSseErrorMessage(root, response);
                     if (TerraRateLimitGate.IsRateLimitMessage(failedDetail))
                         throw new TerraStreamRateLimitException(failedDetail!);
-                    return new ModelTurnOutcome(_text.ToString(), _responseId, "failed", CompletedCleanly: false);
+
+                    var contentFilters = ParseContentFilters(root, response);
+                    string? incompleteReason = ExtractIncompleteReason(root, response);
+                    string? filterReason = ExtractContentFilterErrorReason(root, response, incompleteReason, contentFilters);
+                    ParsedUsageInfo usageInfo = ParseUsageInfo(root, response);
+                    var (kind, reasonDetail) = ClassifyOutcome(
+                        isIncomplete: false,
+                        isFailed: true,
+                        isCancelled: false,
+                        incompleteReason: incompleteReason,
+                        filterReason: filterReason,
+                        contentFilters: contentFilters,
+                        hasRefusalContent: _hasRefusalContent,
+                        failedMessage: failedDetail);
+
+                    _sawTerminal = true;
+                    string finalText = _text.ToString();
+                    var meta = BuildMetadata(
+                        kind,
+                        reasonDetail,
+                        responseStatus: Field(response, "status") ?? "failed",
+                        incompleteReason: incompleteReason ?? filterReason,
+                        contentFilters: contentFilters,
+                        outputContentTypes: Array.Empty<string>(),
+                        usageInfo: usageInfo,
+                        totalTextChars: finalText.Length);
+
+                    string wireStatus = kind == ResponseOutcomeKind.Filtered ? "filtered" : "failed";
+                    return new ModelTurnOutcome(
+                        finalText,
+                        _responseId,
+                        wireStatus,
+                        CompletedCleanly: false,
+                        Usage: usageInfo.Usage,
+                        TerminalMetadata: meta);
                 }
 
-                case "response.incomplete":
-                    return new ModelTurnOutcome(_text.ToString(), _responseId, "incomplete", CompletedCleanly: false, Usage: ParseUsage(response));
-
                 case "response.cancelled":
-                    return new ModelTurnOutcome(_text.ToString(), _responseId, "cancelled", CompletedCleanly: false);
-
-                case "response.refusal.delta":
-                case "response.refusal.done":
-                    throw new AssistantException("Model refused the request.");
+                {
+                    _sawTerminal = true;
+                    ParsedUsageInfo usageInfo = ParseUsageInfo(root, response);
+                    string finalText = _text.ToString();
+                    var meta = BuildMetadata(
+                        ResponseOutcomeKind.Cancelled,
+                        reasonDetail: null,
+                        responseStatus: "cancelled",
+                        incompleteReason: null,
+                        contentFilters: Array.Empty<ResponseContentFilterSummary>(),
+                        outputContentTypes: Array.Empty<string>(),
+                        usageInfo: usageInfo,
+                        totalTextChars: finalText.Length);
+                    return new ModelTurnOutcome(finalText, _responseId, "cancelled", CompletedCleanly: false, Usage: usageInfo.Usage, TerminalMetadata: meta);
+                }
 
                 case "error":
                 {
                     string? errDetail = ExtractSseErrorMessage(root, response);
                     if (TerraRateLimitGate.IsRateLimitMessage(errDetail))
                         throw new TerraStreamRateLimitException(errDetail!);
+
+                    var contentFilters = ParseContentFilters(root, response);
+                    string? filterReason = ExtractContentFilterErrorReason(root, response, null, contentFilters);
+                    if (!string.IsNullOrWhiteSpace(filterReason))
+                    {
+                        _sawTerminal = true;
+                        string finalText = _text.ToString();
+                        var meta = BuildMetadata(
+                            ResponseOutcomeKind.Filtered,
+                            reasonDetail: filterReason,
+                            responseStatus: "filtered",
+                            incompleteReason: filterReason,
+                            contentFilters: contentFilters,
+                            outputContentTypes: Array.Empty<string>(),
+                            usageInfo: ParseUsageInfo(root, response),
+                            totalTextChars: finalText.Length);
+                        return new ModelTurnOutcome(finalText, _responseId, "filtered", CompletedCleanly: false, TerminalMetadata: meta);
+                    }
                     throw new AssistantException("Azure Responses stream returned an error event.");
                 }
 
                 default:
                     return null;
             }
+        }
+
+        private ResponseTerminalMetadata BuildMetadata(
+            ResponseOutcomeKind outcome,
+            string? reasonDetail,
+            string? responseStatus,
+            string? incompleteReason,
+            IReadOnlyList<ResponseContentFilterSummary> contentFilters,
+            IReadOnlyList<string> outputContentTypes,
+            ParsedUsageInfo usageInfo,
+            int totalTextChars) =>
+            new(
+                Outcome: outcome,
+                ReasonDetail: reasonDetail,
+                ResponseId: _responseId,
+                ResponseStatus: responseStatus,
+                IncompleteReason: incompleteReason,
+                ContentFilters: contentFilters,
+                OutputContentTypes: outputContentTypes,
+                HasRefusalContent: _hasRefusalContent,
+                UsagePresent: usageInfo.UsagePresent,
+                InputTokensPresent: usageInfo.InputTokensPresent,
+                OutputTokensPresent: usageInfo.OutputTokensPresent,
+                InputTokens: usageInfo.InputTokens,
+                OutputTokens: usageInfo.OutputTokens,
+                CachedTokens: usageInfo.CachedTokens,
+                ReasoningTokens: usageInfo.ReasoningTokens,
+                FirstDeltaChars: _firstDeltaChars,
+                DeltaCount: _deltaCount,
+                TotalTextChars: totalTextChars,
+                RefusalChars: _refusalChars);
+
+        private static (ResponseOutcomeKind Kind, string? Reason) ClassifyOutcome(
+            bool isIncomplete,
+            bool isFailed,
+            bool isCancelled,
+            string? incompleteReason,
+            string? filterReason,
+            IReadOnlyList<ResponseContentFilterSummary> contentFilters,
+            bool hasRefusalContent,
+            string? failedMessage)
+        {
+            if (!string.IsNullOrWhiteSpace(filterReason))
+                return (ResponseOutcomeKind.Filtered, filterReason);
+            foreach (var cf in contentFilters)
+            {
+                if (cf.IsFilteredOrBlocked)
+                    return (ResponseOutcomeKind.Filtered, cf.EffectiveFilteredCategories.FirstOrDefault() ?? cf.SourceType ?? "content_filter");
+            }
+            if (hasRefusalContent)
+                return (ResponseOutcomeKind.Refused, "refusal");
+            if (isIncomplete)
+            {
+                if (string.Equals(incompleteReason, "max_output_tokens", StringComparison.OrdinalIgnoreCase))
+                    return (ResponseOutcomeKind.OutputLimit, "max_output_tokens");
+                return (ResponseOutcomeKind.IncompleteUnknown, incompleteReason);
+            }
+            if (isFailed)
+                return (ResponseOutcomeKind.Failed, ResponseSafetyHelper.SanitizeTelemetryString(failedMessage));
+            if (isCancelled)
+                return (ResponseOutcomeKind.Cancelled, null);
+            return (ResponseOutcomeKind.Completed, null);
+        }
+
+        private static void InspectOutputContent(
+            JsonElement response,
+            List<string> contentTypes,
+            out string? fallbackOutputText,
+            out bool hasRefusal,
+            out int refusalChars)
+        {
+            fallbackOutputText = null;
+            hasRefusal = false;
+            refusalChars = 0;
+            if (response.ValueKind != JsonValueKind.Object ||
+                !response.TryGetProperty("output", out var output) ||
+                output.ValueKind != JsonValueKind.Array)
+            {
+                return;
+            }
+
+            var combined = new StringBuilder();
+            var seenTypes = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var item in output.EnumerateArray())
+            {
+                string? itemType = Field(item, "type");
+                if (itemType == "reasoning")
+                    continue;
+                if (itemType != "message" ||
+                    !item.TryGetProperty("content", out var parts) ||
+                    parts.ValueKind != JsonValueKind.Array)
+                {
+                    continue;
+                }
+
+                foreach (var part in parts.EnumerateArray())
+                {
+                    string? partType = Field(part, "type");
+                    if (!string.IsNullOrWhiteSpace(partType) && seenTypes.Add(partType))
+                        contentTypes.Add(partType);
+
+                    if (string.Equals(partType, "refusal", StringComparison.OrdinalIgnoreCase))
+                    {
+                        hasRefusal = true;
+                        string rText = Field(part, "refusal") ?? Field(part, "text") ?? string.Empty;
+                        refusalChars = Math.Max(refusalChars, rText.Length);
+                        continue;
+                    }
+                    if (!string.Equals(partType, "output_text", StringComparison.OrdinalIgnoreCase))
+                        continue;
+                    string partText = Field(part, "text") ?? string.Empty;
+                    if (combined.Length > 0 && partText.Length > 0 &&
+                        combined[^1] != '\n' && partText[0] != '\n')
+                    {
+                        combined.Append('\n');
+                    }
+                    combined.Append(partText);
+                }
+            }
+
+            if (combined.Length > 0)
+                fallbackOutputText = combined.ToString();
+        }
+
+        private static string? ExtractIncompleteReason(JsonElement root, JsonElement response)
+        {
+            static string? FromContainer(JsonElement obj)
+            {
+                if (obj.ValueKind == JsonValueKind.Object &&
+                    obj.TryGetProperty("incomplete_details", out var details) &&
+                    details.ValueKind == JsonValueKind.Object)
+                {
+                    string? r = Field(details, "reason");
+                    if (!string.IsNullOrWhiteSpace(r))
+                        return r.Trim().ToLowerInvariant();
+                }
+                return null;
+            }
+            return FromContainer(response) ?? FromContainer(root);
+        }
+
+        internal static List<ResponseContentFilterSummary> ParseContentFilters(JsonElement root, JsonElement response)
+        {
+            var summaries = new List<ResponseContentFilterSummary>();
+
+            void AppendElement(JsonElement raw)
+            {
+                if (raw.ValueKind == JsonValueKind.Array)
+                {
+                    foreach (var entry in raw.EnumerateArray())
+                    {
+                        if (ParseSingleContentFilter(entry) is { } s)
+                            summaries.Add(s);
+                    }
+                }
+                else if (raw.ValueKind == JsonValueKind.Object)
+                {
+                    if (ParseSingleContentFilter(raw) is { } s)
+                        summaries.Add(s);
+                }
+            }
+
+            void AppendProp(JsonElement container, string name)
+            {
+                if (container.ValueKind == JsonValueKind.Object && container.TryGetProperty(name, out var prop))
+                    AppendElement(prop);
+            }
+
+            AppendProp(response, "content_filters");
+            if (summaries.Count == 0)
+                AppendProp(root, "content_filters");
+            if (response.ValueKind == JsonValueKind.Object &&
+                response.TryGetProperty("output", out var output) &&
+                output.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var item in output.EnumerateArray())
+                    AppendProp(item, "content_filters");
+            }
+            foreach (var errHost in new[] { response, root })
+            {
+                if (errHost.ValueKind == JsonValueKind.Object &&
+                    errHost.TryGetProperty("error", out var errObj) &&
+                    errObj.ValueKind == JsonValueKind.Object)
+                {
+                    AppendProp(errObj, "content_filters");
+                    AppendProp(errObj, "content_filter_result");
+                    AppendProp(errObj, "content_filter_results");
+                    if (errObj.TryGetProperty("innererror", out var inner) && inner.ValueKind == JsonValueKind.Object)
+                    {
+                        AppendProp(inner, "content_filters");
+                        AppendProp(inner, "content_filter_result");
+                        AppendProp(inner, "content_filter_results");
+                    }
+                }
+            }
+            return summaries;
+        }
+
+        private static ResponseContentFilterSummary? ParseSingleContentFilter(JsonElement entry)
+        {
+            if (entry.ValueKind != JsonValueKind.Object)
+                return null;
+
+            bool? blocked = entry.TryGetProperty("blocked", out var blockedProp) &&
+                            blockedProp.ValueKind is JsonValueKind.True or JsonValueKind.False
+                ? blockedProp.GetBoolean()
+                : null;
+            string? sourceType = Field(entry, "source_type");
+            var filtered = new List<string>();
+            var detected = new List<string>();
+
+            void ParseCategoryMap(JsonElement map)
+            {
+                if (map.ValueKind != JsonValueKind.Object)
+                    return;
+                foreach (var prop in map.EnumerateObject())
+                {
+                    if (prop.Value.ValueKind != JsonValueKind.Object)
+                        continue;
+                    bool isFiltered = (prop.Value.TryGetProperty("filtered", out var fProp) && fProp.ValueKind == JsonValueKind.True) ||
+                                      (prop.Value.TryGetProperty("blocked", out var bProp) && bProp.ValueKind == JsonValueKind.True);
+                    bool isDetected = prop.Value.TryGetProperty("detected", out var dProp) && dProp.ValueKind == JsonValueKind.True;
+                    if (isFiltered)
+                        filtered.Add(prop.Name);
+                    if (isDetected)
+                        detected.Add(prop.Name);
+                }
+            }
+
+            if (entry.TryGetProperty("content_filter_results", out var cfr))
+                ParseCategoryMap(cfr);
+            else if (entry.TryGetProperty("content_filter_result", out var cfrSingle))
+                ParseCategoryMap(cfrSingle);
+            else
+                ParseCategoryMap(entry);
+
+            if (!blocked.HasValue && string.IsNullOrWhiteSpace(sourceType) && filtered.Count == 0 && detected.Count == 0)
+                return null;
+            return new ResponseContentFilterSummary(blocked, sourceType, filtered, detected);
+        }
+
+        internal static string? ExtractContentFilterErrorReason(
+            JsonElement root,
+            JsonElement response,
+            string? incompleteReason,
+            IReadOnlyList<ResponseContentFilterSummary> contentFilters)
+        {
+            if (!string.IsNullOrWhiteSpace(incompleteReason) &&
+                incompleteReason.Contains("content_filter", StringComparison.OrdinalIgnoreCase))
+            {
+                return incompleteReason;
+            }
+            foreach (var cf in contentFilters)
+            {
+                if (cf.IsFilteredOrBlocked)
+                    return cf.EffectiveFilteredCategories.FirstOrDefault() ?? cf.SourceType ?? "content_filter";
+            }
+
+            static string? CheckErrorCode(JsonElement obj)
+            {
+                if (obj.ValueKind != JsonValueKind.Object)
+                    return null;
+                string? code = Field(obj, "code");
+                if (!string.IsNullOrWhiteSpace(code))
+                {
+                    string lower = code.Trim().ToLowerInvariant();
+                    if (lower == "responsibleaipolicyviolation" || lower.Contains("content_filter", StringComparison.Ordinal))
+                        return lower == "responsibleaipolicyviolation" ? "content_filter" : lower;
+                }
+                if (obj.TryGetProperty("innererror", out var inner) && inner.ValueKind == JsonValueKind.Object)
+                {
+                    string? innerCode = Field(inner, "code");
+                    if (!string.IsNullOrWhiteSpace(innerCode))
+                    {
+                        string lower = innerCode.Trim().ToLowerInvariant();
+                        if (lower == "responsibleaipolicyviolation" || lower.Contains("content_filter", StringComparison.Ordinal))
+                            return "content_filter";
+                    }
+                }
+                return null;
+            }
+
+            if (response.ValueKind == JsonValueKind.Object && response.TryGetProperty("error", out var respErr) &&
+                CheckErrorCode(respErr) is { } rCode)
+                return rCode;
+            if (root.ValueKind == JsonValueKind.Object && root.TryGetProperty("error", out var rootErr) &&
+                CheckErrorCode(rootErr) is { } eCode)
+                return eCode;
+            return CheckErrorCode(root);
+        }
+
+        private static ParsedUsageInfo ParseUsageInfo(JsonElement root, JsonElement response)
+        {
+            JsonElement usage = default;
+            if (response.ValueKind == JsonValueKind.Object &&
+                response.TryGetProperty("usage", out var ru) &&
+                ru.ValueKind == JsonValueKind.Object)
+            {
+                usage = ru;
+            }
+            else if (root.ValueKind == JsonValueKind.Object &&
+                     root.TryGetProperty("usage", out var topU) &&
+                     topU.ValueKind == JsonValueKind.Object)
+            {
+                usage = topU;
+            }
+            if (usage.ValueKind != JsonValueKind.Object)
+                return new ParsedUsageInfo(null, false, false, false, null, null, null, null);
+
+            bool hasIn = TryIntField(usage, "input_tokens", out int inputTokens);
+            bool hasOut = TryIntField(usage, "output_tokens", out int outputTokens);
+            int? cachedTokens = usage.TryGetProperty("input_tokens_details", out var inDetails) &&
+                                TryIntField(inDetails, "cached_tokens", out int c) ? c : null;
+            int? reasoningTokens = usage.TryGetProperty("output_tokens_details", out var outDetails) &&
+                                   TryIntField(outDetails, "reasoning_tokens", out int rt) ? rt : null;
+            var modelUsage = new ModelTokenUsage(
+                hasIn ? inputTokens : 0,
+                cachedTokens ?? 0,
+                hasOut ? outputTokens : 0,
+                reasoningTokens ?? 0);
+            return new ParsedUsageInfo(
+                modelUsage,
+                UsagePresent: true,
+                InputTokensPresent: hasIn,
+                OutputTokensPresent: hasOut,
+                InputTokens: hasIn ? inputTokens : null,
+                OutputTokens: hasOut ? outputTokens : null,
+                CachedTokens: cachedTokens,
+                ReasoningTokens: reasoningTokens);
+        }
+
+        private static bool TryIntField(JsonElement obj, string name, out int value)
+        {
+            if (obj.ValueKind == JsonValueKind.Object &&
+                obj.TryGetProperty(name, out var f) &&
+                f.ValueKind == JsonValueKind.Number &&
+                f.TryGetInt32(out value))
+            {
+                return true;
+            }
+            value = 0;
+            return false;
         }
 
         private static string? ExtractSseErrorMessage(JsonElement root, JsonElement response)
@@ -4884,29 +5749,15 @@ public sealed class TerraResponsesClient : IAgentModelClient, IDisposable
                 throw new AssistantException("Azure Responses output exceeded maximum length.");
             if (delta.Length == 0)
                 return;
+            if (_deltaCount == 0)
+                _firstDeltaChars = delta.Length;
+            _deltaCount++;
             _text.Append(delta);
             onTextDelta(delta);
         }
 
-        internal static ModelTokenUsage? ParseUsage(JsonElement response)
-        {
-            if (response.ValueKind != JsonValueKind.Object ||
-                !response.TryGetProperty("usage", out var usage) ||
-                usage.ValueKind != JsonValueKind.Object)
-            {
-                return null;
-            }
-
-            int inputTokens = IntField(usage, "input_tokens");
-            int outputTokens = IntField(usage, "output_tokens");
-            int cachedTokens = usage.TryGetProperty("input_tokens_details", out var inDetails)
-                ? IntField(inDetails, "cached_tokens")
-                : 0;
-            int reasoningTokens = usage.TryGetProperty("output_tokens_details", out var outDetails)
-                ? IntField(outDetails, "reasoning_tokens")
-                : 0;
-            return new ModelTokenUsage(inputTokens, cachedTokens, outputTokens, reasoningTokens);
-        }
+        internal static ModelTokenUsage? ParseUsage(JsonElement response) =>
+            ParseUsageInfo(default, response).Usage;
 
         private static string? Field(JsonElement item, string name) =>
             item.ValueKind == JsonValueKind.Object &&

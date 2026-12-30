@@ -320,9 +320,11 @@ public sealed record ModelTurnOutcome(
     string Status,
     bool CompletedCleanly,
     ModelTokenUsage? Usage = null,
-    ulong? ResponseGeneration = null)
+    ulong? ResponseGeneration = null,
+    ResponseTerminalMetadata? TerminalMetadata = null)
 {
     public bool IsIncomplete => string.Equals(Status, "incomplete", StringComparison.OrdinalIgnoreCase);
+    public bool IsHardSafetyOrZeroUsageStop => TerminalMetadata?.IsHardSafetyOrZeroUsageStop == true;
 }
 
 /// <summary>
@@ -372,7 +374,8 @@ public sealed record SpeculativePromotionSnapshot(
     bool IsIncomplete = false,
     string? ResponseId = null,
     ModelTokenUsage? Usage = null,
-    ulong? ResponseGeneration = null)
+    ulong? ResponseGeneration = null,
+    ResponseTerminalMetadata? TerminalMetadata = null)
 {
     public int BufferedCharCount
     {
@@ -472,13 +475,14 @@ public sealed class SpeculativeAttemptState
 public sealed record SpeculativePromotionResult(
     bool Promoted,
     SpeculativePromotionSnapshot? Snapshot,
-    string? FailureReason)
+    string? FailureReason,
+    ResponseTerminalMetadata? TerminalMetadata = null)
 {
     public static SpeculativePromotionResult Success(SpeculativePromotionSnapshot snapshot) =>
-        new(true, snapshot, null);
+        new(true, snapshot, null, snapshot.TerminalMetadata);
 
-    public static SpeculativePromotionResult Failed(string reason) =>
-        new(false, null, reason);
+    public static SpeculativePromotionResult Failed(string reason, ResponseTerminalMetadata? terminalMetadata = null) =>
+        new(false, null, reason, terminalMetadata);
 }
 
 public enum ModelStreamEventKind
@@ -902,6 +906,13 @@ public interface IAgentModelClient
     /// without downgrading environment-configured policies.
     /// </summary>
     void SyncSystemPromptOptions(ReplyActionOrder replyActionOrder, bool includeVoiceAdmissionRules) { }
+
+    /// <summary>
+    /// Rolls back a non-hard incomplete generation confirmed to have executed zero effective actions so
+    /// uncommitted <c>[user, assistant]</c> items never poison subsequent turns (macOS PR #179 Round-2 P1).
+    /// Returns <see langword="true"/> when the exact matching generation was rolled back.
+    /// </summary>
+    bool RollbackUncommittedZeroActionGeneration(ulong? expectedGeneration) => false;
     /// <summary>
     /// Synchronizes transport geometry metadata without concrete Terra* downcasts (PR #41).
     /// Returns updated prompt character count, or <c>null</c> when unsupported.

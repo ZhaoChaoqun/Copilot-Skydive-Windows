@@ -3629,6 +3629,10 @@ public sealed partial class AgentSession
                     ClearPrefetchedFrame();
                 if (!IsStillEligibleToSubmit())
                     return null;
+                if (promotionResult.TerminalMetadata is { IsHardSafetyOrZeroUsageStop: true } hardMeta)
+                {
+                    return CompleteHardStoppedSpeculativeWithoutRetry(resolved, effectiveUid, finalPrompt, hardMeta);
+                }
                 return await SubmitTurnCoreAsync(finalPrompt, fromVoice: true, promotionCts.Token, promotedSpeculative: null, forceFreshCapture: contextDrifted, voiceUtteranceId: voiceUtteranceId, entryStillValid: entryStillValid, expectedEpochForFallback: verifyEpoch, ownedPromotionTaskId: promotionTaskId).ConfigureAwait(false);
             }
 
@@ -3694,5 +3698,99 @@ public sealed partial class AgentSession
             ReleasePromotionState();
             promotionCts.Dispose();
         }
+    }
+
+    private AgentTurnReport CompleteHardStoppedSpeculativeWithoutRetry(
+        PendingSpeculativeTurn resolved,
+        string? effectiveUid,
+        string finalPrompt,
+        ResponseTerminalMetadata hardMeta)
+    {
+        bool preserveNewerActiveVoice = false;
+        bool voiceSessionLive;
+        bool voiceMutedLive;
+        CancellationTokenSource? watchdogToCancel = null;
+        lock (_voiceStateGate)
+        {
+            voiceSessionLive = _voiceSessionActive;
+            voiceMutedLive = _voiceMuted;
+            // Ban further Early-Planner re-dispatch on this chain without breaking future utterances.
+            _cloudDecision?.Reset();
+            _decisionOnset = null;
+
+            string? liveUid = _activeVoiceTelemetryUtteranceId ?? _activeUtteranceId;
+            bool matchesThisUtterance = string.IsNullOrEmpty(effectiveUid) ||
+                                        string.IsNullOrEmpty(liveUid) ||
+                                        string.Equals(liveUid, effectiveUid, StringComparison.Ordinal);
+            if (matchesThisUtterance)
+            {
+                _voiceUtteranceActive = false;
+                _awaitingVoiceUtteranceFinal = false;
+                _activeUtteranceId = null;
+                _activeVoiceTelemetryUtteranceId = null;
+                _transcriptBuffer = string.Empty;
+                watchdogToCancel = DetachSpeechStoppedWatchdogLocked();
+            }
+            else if (_voiceSessionActive && (_voiceUtteranceActive || _awaitingVoiceUtteranceFinal))
+            {
+                preserveNewerActiveVoice = true;
+            }
+
+            lock (_turnControlGate)
+            {
+                if (!preserveNewerActiveVoice)
+                {
+                    _unactedVoiceBuffer.Clear();
+                    _hasDeferredPreemptedVoiceFragments = false;
+                }
+            }
+        }
+        TryCancel(watchdogToCancel);
+        ClearPrefetchedFrame();
+        if (!preserveNewerActiveVoice)
+            _transcriptFeedback.Clear();
+
+        int turnId = Interlocked.Increment(ref _turnCounter);
+        string notice = ResponseSafetyHelper.LocalizedNonCompletedNotice(hardMeta.Outcome);
+        string stopReason = hardMeta.TelemetryStatus;
+
+        _telemetry.RecordEvent("turn.done", turnId, new Dictionary<string, object?>
+        {
+            ["completed"] = false,
+            ["interrupted"] = false,
+            ["budget_exhausted"] = false,
+            ["steps"] = 1,
+            ["tool_calls"] = 0,
+            ["final_say"] = notice,
+            ["stop_reason"] = stopReason,
+            ["speculative_hard_stop"] = true,
+            ["early_planner"] = resolved.Decision is not null
+        });
+
+        EmitSay(notice);
+        bool keepListening = preserveNewerActiveVoice && voiceSessionLive;
+        UpdateSnapshotIf(
+            () => TurnEpoch == resolved.TurnEpoch,
+            s => s with
+            {
+                State = keepListening ? AgentSessionState.Listening : AgentSessionState.Idle,
+                StatusText = keepListening ? (voiceMutedLive ? "已静音" : "正在聆听…") : "Ready",
+                LiveSayText = notice,
+                StepCount = 1,
+                VoiceActive = keepListening,
+                HeldInputs = _desktop.HeldInputs.ToArray()
+            });
+
+        return new AgentTurnReport(
+            TurnId: turnId,
+            Completed: false,
+            Interrupted: false,
+            BudgetExhausted: false,
+            FinalSay: notice,
+            StepsExecuted: 1,
+            ToolCallsExecuted: 0,
+            StopReason: stopReason,
+            EffectiveUserInput: finalPrompt,
+            EffectiveUtteranceId: effectiveUid);
     }
 }

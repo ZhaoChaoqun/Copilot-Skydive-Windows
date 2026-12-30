@@ -102,6 +102,7 @@ await Skydive.Core.Tests.V165ReplyActionOrderTests.RunAsync(Check);
 Skydive.Core.Tests.V166InputIsolationAndOverlayScopeTests.Run(Check);
 await Skydive.Core.Tests.V167VoiceReliabilityTests.RunAsync(Check);
 await Skydive.Core.Tests.V168EnvConfigIsolationTests.RunAsync(Check);
+await Skydive.Core.Tests.V169ResponseTerminalTests.RunAsync(Check);
 await Skydive.Core.Tests.ArchitectureContractTests.RunAsync(Check);
 
 // Eval suite dry-run & storage isolation verification

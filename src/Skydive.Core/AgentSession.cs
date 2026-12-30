@@ -2688,6 +2688,11 @@ public sealed partial class AgentSession : IDisposable
 
             string nextUserText = effectivePrompt;
             bool isContinuation = false;
+            string retryBaselineUserText = effectivePrompt;
+            List<FrameAttachment> retryBaselineImages = new(nextImages);
+            long? retryBaselineImagesAccessRevision = nextImagesAccessRevision;
+            string? retryBaselineInitialFrameSummary = initialFrameSummaryForStep0;
+            bool retryBaselineIsContinuation = false;
             int maxSteps = _options.MaxStepsPerTurn <= 0 ? int.MaxValue : _options.MaxStepsPerTurn;
             int maxBatchCommands = _options.MaxCommandsPerBatch <= 0 ? int.MaxValue : _options.MaxCommandsPerBatch;
             int consecutiveParseErrorSteps = 0;
@@ -3061,15 +3066,20 @@ public sealed partial class AgentSession : IDisposable
                         if (!string.IsNullOrWhiteSpace(nextUserText))
                             sbSteer.AppendLine(nextUserText);
                         sbSteer.AppendLine(currentTurn.EffectLedger.BuildSummary());
-                        sbSteer.AppendLine("[Voice steering] Continue compatible work or redirect according to the latest user input. Ignore any unexecuted tail of the previous plan. Check the fresh screen; never blindly repeat a send or submission.");
+                        sbSteer.AppendLine("Update: voice_steering");
                         if (steeringInterruptedDrawing is null && !string.IsNullOrWhiteSpace(priorGoal))
                         {
                             string clippedPrior = priorGoal.Length <= 320 ? priorGoal : priorGoal[..320];
                             sbSteer.Append("Prior goal (context only): ").AppendLine(clippedPrior);
                         }
-                        sbSteer.AppendLine("User request:");
+                        sbSteer.AppendLine("Latest user request:");
                         sbSteer.Append(steeringRequest);
                         nextUserText = sbSteer.ToString();
+                        retryBaselineUserText = nextUserText;
+                        retryBaselineImages = new(nextImages);
+                        retryBaselineImagesAccessRevision = nextImagesAccessRevision;
+                        retryBaselineInitialFrameSummary = null;
+                        retryBaselineIsContinuation = isContinuation;
 
                         lock (_turnControlGate)
                             _activeTurnInputSource = "voice";
@@ -3177,7 +3187,25 @@ public sealed partial class AgentSession : IDisposable
                 var parsedCommands = new List<WireCommand>();
                 var stepProseLines = new List<string>();
                 string? latestStepProse = null;
+                bool holdingPartialRefusalProse = false;
+                string? heldFirstProseLine = null;
                 var liveSayBuilder = new StringBuilder();
+
+                void ReleaseHeldFirstProseLineIfAny(bool isTurnContinuing = true)
+                {
+                    if (heldFirstProseLine is not { } held)
+                        return;
+                    heldFirstProseLine = null;
+                    latestStepProse = held;
+                    EmitNarration(DesktopOverlayProjector.BuildProseNarrationEvent(
+                        text: held,
+                        isStreaming: isTurnContinuing,
+                        hasFormalVisualAnswer: turnHasFormalVisualAnswer,
+                        isTurnContinuing: isTurnContinuing,
+                        activeFrame: activeFrame,
+                        uncomposedBackdropJpeg: _captureCoordinator.LatestBackdropJpeg));
+                    EmitTurnTtfMeaningfulIfNeeded(currentTurn.TurnId, kind: "prose", streamed: false);
+                }
                 bool suppressLiveSay = false;
                 bool liveSayEmittedInStep = false;
                 string lastEmittedSay = string.Empty;
@@ -3278,6 +3306,13 @@ public sealed partial class AgentSession : IDisposable
                             string trimmedPartial = preview.ProseText!.Trim();
                             if (trimmedPartial.Length == 0)
                                 return;
+                            if (parsedCommands.Count == 0 && stepProseLines.Count == 0 && heldFirstProseLine is null &&
+                                ResponseSafetyHelper.ShouldHoldRefusalProsePreview(trimmedPartial, holdingPartialRefusalProse))
+                            {
+                                holdingPartialRefusalProse = true;
+                                return;
+                            }
+                            holdingPartialRefusalProse = false;
                             lock (_streamingPreviewGate)
                             {
                                 if (string.Equals(_streamedPartialProse, trimmedPartial, StringComparison.Ordinal))
@@ -3335,12 +3370,26 @@ public sealed partial class AgentSession : IDisposable
                                 _streamedPartialProse = null;
                             }
                             CancelActiveStreamingInkPreviewIfAny();
-                            parsedCommands.Add(cmd);
+                            holdingPartialRefusalProse = false;
 
                             string trimmedProse = prose.Text.Trim();
+                            if (heldFirstProseLine is not null)
+                                ReleaseHeldFirstProseLineIfAny(isTurnContinuing: true);
+
+                            bool isFirstProseLine = parsedCommands.Count == 0 && stepProseLines.Count == 0;
+                            parsedCommands.Add(cmd);
+
                             if (!string.IsNullOrEmpty(trimmedProse))
                             {
                                 stepProseLines.Add(trimmedProse);
+                                if (isFirstProseLine &&
+                                    previouslyStreamed is null &&
+                                    ResponseSafetyHelper.IsStandardizedRefusalLine(trimmedProse))
+                                {
+                                    heldFirstProseLine = trimmedProse;
+                                    continue;
+                                }
+
                                 latestStepProse = trimmedProse;
                                 if (!string.Equals(previouslyStreamed, trimmedProse, StringComparison.Ordinal))
                                 {
@@ -3356,6 +3405,10 @@ public sealed partial class AgentSession : IDisposable
                             }
                             continue;
                         }
+
+                        holdingPartialRefusalProse = false;
+                        if (heldFirstProseLine is not null)
+                            ReleaseHeldFirstProseLineIfAny(isTurnContinuing: true);
 
                         if (cmd.Action is ApplyPatchAction or InvalidCommandAction)
                         {
@@ -3758,30 +3811,38 @@ public sealed partial class AgentSession : IDisposable
                                 turnDoneMs: turnStopwatch.ElapsedMilliseconds);
                         }
                         var snap = promotedStep.Snapshot;
-                        foreach (string bufferedDelta in snap.BufferedDeltas)
+                        bool snapHardStop = snap.IsCompleted && snap.TerminalMetadata?.IsHardSafetyOrZeroUsageStop == true;
+                        if (!snapHardStop)
                         {
-                            if (!IsCurrentTurn(currentTurn.Epoch, turnCt) || IsSteeringYieldRequested())
-                                break;
-                            HandleIncomingModelDelta(bufferedDelta);
-                        }
-                        if (snap.BufferedDeltas.Count == 0 &&
-                            !string.IsNullOrEmpty(snap.FullAssistantTextIfNoDeltas) &&
-                            IsCurrentTurn(currentTurn.Epoch, turnCt) &&
-                            !IsSteeringYieldRequested())
-                        {
-                            HandleIncomingModelDelta(snap.FullAssistantTextIfNoDeltas);
+                            foreach (string bufferedDelta in snap.BufferedDeltas)
+                            {
+                                if (!IsCurrentTurn(currentTurn.Epoch, turnCt) || IsSteeringYieldRequested())
+                                    break;
+                                HandleIncomingModelDelta(bufferedDelta);
+                            }
+                            if (snap.BufferedDeltas.Count == 0 &&
+                                !string.IsNullOrEmpty(snap.FullAssistantTextIfNoDeltas) &&
+                                IsCurrentTurn(currentTurn.Epoch, turnCt) &&
+                                !IsSteeringYieldRequested())
+                            {
+                                HandleIncomingModelDelta(snap.FullAssistantTextIfNoDeltas);
+                            }
                         }
 
                         if (snap.IsCompleted)
                         {
-                            string replayedText = stepRawWire.ToString();
+                            string replayedText = snapHardStop ? string.Empty : stepRawWire.ToString();
+                            string snapStatus = snapHardStop && snap.TerminalMetadata is { } snapMeta
+                                ? snapMeta.TelemetryStatus
+                                : (snap.IsIncomplete ? "incomplete" : "completed");
                             outcome = new ModelTurnOutcome(
                                 FullText: replayedText,
                                 ResponseId: snap.ResponseId,
-                                Status: snap.IsIncomplete ? "incomplete" : "completed",
-                                CompletedCleanly: !snap.IsIncomplete,
+                                Status: snapStatus,
+                                CompletedCleanly: !snap.IsIncomplete && !snapHardStop,
                                 Usage: snap.Usage,
-                                ResponseGeneration: snap.ResponseGeneration);
+                                ResponseGeneration: snap.ResponseGeneration,
+                                TerminalMetadata: snap.TerminalMetadata);
                         }
                         else
                         {
@@ -3883,17 +3944,92 @@ public sealed partial class AgentSession : IDisposable
                 if (!IsPromotedStepScreenAccessValid())
                     return await CompletePromotedScreenAccessRevokedAsync().ConfigureAwait(false);
 
+                bool outcomeCommittedToHistory =
+                    (outcome.CompletedCleanly || outcome.IsIncomplete) &&
+                    !outcome.IsHardSafetyOrZeroUsageStop;
+
                 if (!IsCurrentTurn(currentTurn.Epoch, turnCt) ||
-                    currentTurn.PhysicalInput?.FinishPicture(outcome.ResponseGeneration, outcome.CompletedCleanly || outcome.IsIncomplete) == false)
+                    currentTurn.PhysicalInput?.FinishPicture(outcome.ResponseGeneration, outcomeCommittedToHistory) == false)
                 {
                     _overlayProjector.CancelAllStreamingInkTextsSafe();
                     return BuildInterruptedReport(currentTurn, stepsExecuted, totalToolCalls, turnStopwatch.ElapsedMilliseconds);
                 }
 
+                // PR #179: Unified hard safety / native refusal / explicit 0/0 incomplete cutoff gate.
+                // Never execute commands, never retry, never leak buffered English refusal prose,
+                // never acknowledge steering or write turn.done(completed=true), release held inputs, and show localized notice.
+                if (outcome.IsHardSafetyOrZeroUsageStop)
+                {
+                    lock (overlayChainGate)
+                        liveOverlayChainAborted = true;
+                    CancelActiveStreamingInkPreviewIfAny();
+                    _overlayProjector.CancelAllStreamingInkTextsSafe();
+                    _ = parser.DiscardIncompleteTrailingBuffer();
+                    holdingPartialRefusalProse = false;
+                    heldFirstProseLine = null;
+                    lock (_streamingPreviewGate)
+                        _streamedPartialProse = null;
+                    try { await liveOverlayChain.ConfigureAwait(false); } catch { }
+
+                    bool hardHeldReleaseFailed = false;
+                    if (_desktop.HeldInputs.Count > 0)
+                    {
+                        await SafeReleaseAllHeldInputsAsync().ConfigureAwait(false);
+                        lastKnownInputTick = _desktop.GetLastInputTick();
+                        if (!IsCurrentTurn(currentTurn.Epoch, turnCt))
+                            return BuildInterruptedReport(currentTurn, stepsExecuted, totalToolCalls, turnStopwatch.ElapsedMilliseconds);
+                        hardHeldReleaseFailed = _desktop.HeldInputs.Count > 0;
+                    }
+
+                    ResponseTerminalMetadata? hardMeta = outcome.TerminalMetadata;
+                    ResponseOutcomeKind hardKind = hardMeta?.Outcome ?? ResponseOutcomeKind.Filtered;
+                    string hardWireStatus = hardMeta?.TelemetryStatus ?? outcome.Status;
+                    string hardStopReason = hardHeldReleaseFailed ? "held_input_release_failed" : hardWireStatus;
+                    string hardNotice = hardHeldReleaseFailed
+                        ? string.Empty
+                        : ResponseSafetyHelper.LocalizedNonCompletedNotice(hardKind);
+
+                    _telemetry.RecordEvent("model.turn", currentTurn.TurnId, new Dictionary<string, object?>
+                    {
+                        ["step"] = round,
+                        ["round"] = round,
+                        ["call_id"] = callId,
+                        ["is_continuation"] = isContinuation,
+                        ["ttfb_ms"] = stepTtfbMs >= 0 ? stepTtfbMs : modelSw.ElapsedMilliseconds,
+                        ["model_ms"] = modelSw.ElapsedMilliseconds,
+                        ["status"] = hardWireStatus,
+                        ["outcome"] = hardWireStatus,
+                        ["reason"] = hardMeta?.EffectiveReasonDetail,
+                        ["hard_safety_stop"] = true,
+                        ["zero_usage_signature"] = hardMeta?.IsZeroUsageSignature == true,
+                        ["response_id"] = outcome.ResponseId,
+                        ["images_count"] = nextImages.Count,
+                        ["commands_parsed"] = 0
+                    });
+
+                    if (!string.IsNullOrEmpty(hardNotice))
+                        EmitSay(hardNotice);
+                    else if (liveSayEmittedInStep)
+                        EmitSay(string.Empty);
+
+                    return CompleteTurn(
+                        currentTurn,
+                        completed: false,
+                        budgetExhausted: false,
+                        finalSay: hardNotice,
+                        stepsExecuted: stepsExecuted,
+                        totalToolCalls: totalToolCalls,
+                        stopReason: hardStopReason,
+                        totalCaptureMs: totalCaptureMs,
+                        firstTtfbMs: firstTtfbMs,
+                        totalToolExecMs: totalToolExecMs,
+                        turnDoneMs: turnStopwatch.ElapsedMilliseconds);
+                }
+
                 // PR #120 Playbook A + Round-1 P2 #12: Acknowledge committed model history STRICTLY BEFORE
                 // yielding to steering; when versioned (`stepGeneration` non-null), require exact generation match
                 // (never letting untagged null outcome ack versioned steering!).
-                if (outcome.CompletedCleanly || outcome.IsIncomplete)
+                if (outcomeCommittedToHistory)
                 {
                     ulong? committedGen = stepGeneration.HasValue ? outcome.ResponseGeneration : null;
                     bool generationMatches = !stepGeneration.HasValue || committedGen == stepGeneration;
@@ -4054,6 +4190,10 @@ public sealed partial class AgentSession : IDisposable
                     // retries, finalize any streaming narration pill, and preserve late-arriving steering atomically.
                     if (outcome.IsIncomplete)
                     {
+                        heldFirstProseLine = null;
+                        holdingPartialRefusalProse = false;
+                        bool rolledBackZeroAction = _model.RollbackUncommittedZeroActionGeneration(outcome.ResponseGeneration);
+
                         bool heldInputReleaseFailed = false;
                         if (_desktop.HeldInputs.Count > 0)
                         {
@@ -4089,10 +4229,52 @@ public sealed partial class AgentSession : IDisposable
                                 });
                             if (!IsCurrentTurn(currentTurn.Epoch, turnCt))
                                 return BuildInterruptedReport(currentTurn, stepsExecuted, totalToolCalls, turnStopwatch.ElapsedMilliseconds);
-                            nextUserText = "[INCOMPLETE_RESPONSE] Your previous response was truncated before completing. Continue from the current screen.";
-                            nextImages = [];
-                            nextImagesAccessRevision = null;
-                            isContinuation = true;
+
+                            if (rolledBackZeroAction)
+                            {
+                                List<FrameAttachment> rebuiltImages = retryBaselineImages;
+                                long? rebuiltAccessRev = retryBaselineImagesAccessRevision;
+                                string? rebuiltSummary = retryBaselineInitialFrameSummary;
+                                if (rebuiltImages.Count == 0 &&
+                                    promotedStep?.Frame is not null &&
+                                    activeFrame is not null &&
+                                    promotedStep.FrameScreenAccessRevision is { } promoRev &&
+                                    IsScreenAccessStillValid(promoRev))
+                                {
+                                    rebuiltImages =
+                                    [
+                                        new FrameAttachment(
+                                            activeFrame.Jpeg,
+                                            activeFrame.ImageWidth,
+                                            activeFrame.ImageHeight,
+                                            string.Empty)
+                                    ];
+                                    rebuiltAccessRev = promoRev;
+                                    rebuiltSummary = BuildInitialFrameCaption(activeFrame, seq: 0);
+                                }
+
+                                if (rebuiltImages.Count > 0 && AreOutboundImagesAuthorized(rebuiltImages, rebuiltAccessRev))
+                                {
+                                    nextImages = new(rebuiltImages);
+                                    nextImagesAccessRevision = rebuiltAccessRev;
+                                    initialFrameSummaryForStep0 = rebuiltSummary;
+                                }
+                                else
+                                {
+                                    nextImages = [];
+                                    nextImagesAccessRevision = null;
+                                    initialFrameSummaryForStep0 = null;
+                                }
+                                nextUserText = $"{retryBaselineUserText}\n\n[INCOMPLETE_RESPONSE] Your previous response was truncated before completing. Continue from the current screen.";
+                                isContinuation = retryBaselineIsContinuation;
+                            }
+                            else
+                            {
+                                nextUserText = "[INCOMPLETE_RESPONSE] Your previous response was truncated before completing. Continue from the current screen.";
+                                nextImages = [];
+                                nextImagesAccessRevision = null;
+                                isContinuation = true;
+                            }
                             continue;
                         }
 
@@ -4117,11 +4299,16 @@ public sealed partial class AgentSession : IDisposable
                         FinalizeIncompleteNarration(turnContinuing: false);
                         if (!IsCurrentTurn(currentTurn.Epoch, turnCt))
                             return BuildInterruptedReport(currentTurn, stepsExecuted, totalToolCalls, turnStopwatch.ElapsedMilliseconds);
+                        string incompleteFinalSay = heldInputReleaseFailed
+                            ? string.Empty
+                            : ResponseSafetyHelper.IncompleteResponseNoticeZh;
+                        if (!string.IsNullOrEmpty(incompleteFinalSay))
+                            EmitSay(incompleteFinalSay);
                         return CompleteTurn(
                             currentTurn,
                             completed: false,
                             budgetExhausted: false,
-                            finalSay: string.Empty,
+                            finalSay: incompleteFinalSay,
                             stepsExecuted: stepsExecuted,
                             totalToolCalls: totalToolCalls,
                             stopReason: heldInputReleaseFailed ? "held_input_release_failed" : "incomplete_response",
@@ -4130,6 +4317,9 @@ public sealed partial class AgentSession : IDisposable
                             totalToolExecMs: totalToolExecMs,
                             turnDoneMs: turnStopwatch.ElapsedMilliseconds);
                     }
+
+                    heldFirstProseLine = null;
+                    holdingPartialRefusalProse = false;
 
                     bool yieldBeforePlainDone;
                     lock (_turnControlGate)
@@ -4203,6 +4393,7 @@ public sealed partial class AgentSession : IDisposable
                 bool observedForegroundAppSwitch = false;
                 int batchExternalOsActionsExecuted = 0;
                 int batchCommandsRun = 0;
+                int effectiveCompletedCommandCount = 0;
                 // Intermediate captures (e.g. sleep) were not visible to the model that chose this batch.
                 nint observedWindow = activeFrame?.WindowHandle ?? 0;
                 bool continuingQuery = awaitingLauncherVerification && preHotkeyLauncherSnapshot?.QueryFocus is not null;
@@ -6412,6 +6603,8 @@ public sealed partial class AgentSession : IDisposable
 
                     executedCommands.Add(cmd);
                     lineResults.Add(new WireLineResult(cmd.RawLine, cmd.ToolName, result.Ok, result.SummaryJson));
+                    if (result.Ok && cmd.Action is not InvalidCommandAction)
+                        effectiveCompletedCommandCount++;
 
                     lock (_memoryGate)
                     {
@@ -7257,11 +7450,37 @@ public sealed partial class AgentSession : IDisposable
                     });
                 }
 
+                bool rolledBackZeroActionBatch = outcome.IsIncomplete &&
+                                                 effectiveCompletedCommandCount == 0 &&
+                                                 _model.RollbackUncommittedZeroActionGeneration(outcome.ResponseGeneration);
+
                 nextImages = continuationImages;
                 nextImagesAccessRevision = continuationImages.Count > 0 ? continuationImagesAccessRev : null;
                 nextLivePictureTime = lastSelectedIsLiveFrame && hasScreenshot && continuationImages[^1].Jpeg.Length != 0
                     ? lastAttachedSourceFrame?.CapturedAtMonotonic : null;
-                isContinuation = true;
+                if (rolledBackZeroActionBatch)
+                {
+                    if (!string.IsNullOrWhiteSpace(retryBaselineUserText))
+                        nextUserText = $"{retryBaselineUserText}\n\n{nextUserText}";
+                    if (nextImages.Count == 0 &&
+                        retryBaselineImages.Count > 0 &&
+                        AreOutboundImagesAuthorized(retryBaselineImages, retryBaselineImagesAccessRevision))
+                    {
+                        nextImages = new(retryBaselineImages);
+                        nextImagesAccessRevision = retryBaselineImagesAccessRevision;
+                        initialFrameSummaryForStep0 = retryBaselineInitialFrameSummary;
+                    }
+                    isContinuation = retryBaselineIsContinuation;
+                }
+                else
+                {
+                    isContinuation = true;
+                    retryBaselineUserText = nextUserText;
+                    retryBaselineImages = new(nextImages);
+                    retryBaselineImagesAccessRevision = nextImagesAccessRevision;
+                    retryBaselineInitialFrameSummary = null;
+                    retryBaselineIsContinuation = true;
+                }
 
                 // PR #120 Round-2 P1: Before exiting the step loop into budget exhaustion, atomically check
                 // under _turnControlGate whether any steering was accepted during settle/capture on the last step!
@@ -7375,17 +7594,45 @@ public sealed partial class AgentSession : IDisposable
             if (!IsCurrentTurn(currentTurn.Epoch, turnCt))
                 return BuildInterruptedReport(currentTurn, stepsExecuted, totalToolCalls, turnStopwatch.ElapsedMilliseconds);
 
-            foreach (WireCommand cmd in summaryParser.Finish())
+            if (summaryOutcome.IsHardSafetyOrZeroUsageStop)
             {
-                if (cmd.Action is SayAction say)
-                    summarySayLines.Add(say.Text);
-                else
-                    summaryNonSayCommands++;
+                _ = summaryParser.DiscardIncompleteTrailingBuffer();
+                ResponseOutcomeKind summaryHardKind = summaryOutcome.TerminalMetadata?.Outcome ?? ResponseOutcomeKind.Filtered;
+                string summaryHardNotice = ResponseSafetyHelper.LocalizedNonCompletedNotice(summaryHardKind);
+                string summaryHardStopReason = summaryOutcome.TerminalMetadata?.TelemetryStatus ?? summaryOutcome.Status;
+                EmitSay(summaryHardNotice);
+                return CompleteTurn(
+                    currentTurn,
+                    completed: false,
+                    budgetExhausted: true,
+                    finalSay: summaryHardNotice,
+                    stepsExecuted: stepsExecuted,
+                    totalToolCalls: totalToolCalls,
+                    stopReason: summaryHardStopReason,
+                    totalCaptureMs: totalCaptureMs,
+                    firstTtfbMs: firstTtfbMs,
+                    totalToolExecMs: totalToolExecMs,
+                    turnDoneMs: turnStopwatch.ElapsedMilliseconds);
+            }
+
+            if (summaryOutcome.CompletedCleanly)
+            {
+                foreach (WireCommand cmd in summaryParser.Finish())
+                {
+                    if (cmd.Action is SayAction say)
+                        summarySayLines.Add(say.Text);
+                    else
+                        summaryNonSayCommands++;
+                }
+            }
+            else
+            {
+                _ = summaryParser.DiscardIncompleteTrailingBuffer();
             }
 
             string budgetSummary = summarySayLines.Count > 0
                 ? string.Join("\n", summarySayLines)
-                : (summaryNonSayCommands == 0 && !string.IsNullOrWhiteSpace(summaryOutcome.FullText) && !LooksLikeToolOnlyOutput(summaryOutcome.FullText)
+                : (summaryOutcome.CompletedCleanly && summaryNonSayCommands == 0 && !string.IsNullOrWhiteSpace(summaryOutcome.FullText) && !LooksLikeToolOnlyOutput(summaryOutcome.FullText)
                     ? summaryOutcome.FullText.Trim()
                     : $"Reached the maximum step budget ({maxSteps} steps) for this turn. Stopped safely without executing further actions.");
 
@@ -8060,26 +8307,46 @@ public sealed partial class AgentSession : IDisposable
         long totalToolExecMs,
         long turnDoneMs)
     {
-        // PR #120 Round-2 P0 #1 + Round-3 P1: Revoke ONLY `turn`'s own permit, verify turn ownership, and
-        // record `turn`'s memory trajectory atomically inside `_turnControlGate -> _memoryGate` — NEVER call
-        // global `ReleaseVoiceHolds` and NEVER record/clear a newer replacement turn's trajectory or live HUD!
+        // PR #120 Round-2 P0 #1 + Round-3 P1 + PR #179: Revoke ONLY `turn`'s own permit, verify turn ownership,
+        // preserve newer active voice speech on non-completed ends (matching live utterance ID != turn's UID),
+        // and acquire strictly in canonical lock order `_voiceStateGate -> _turnControlGate -> _memoryGate`!
         List<TaskCompletionSource<bool>>? completedPermitWaiters;
         TaskCompletionSource<bool>? completedHoldWaiter;
         bool stillOwner;
-        lock (_turnControlGate)
+        bool preserveNewerActiveVoice = false;
+        bool voiceSessionLive;
+        bool voiceMutedLive;
+        lock (_voiceStateGate)
         {
-            turn.AcceptingSteering = false;
-            completedPermitWaiters = turn.Permit.RevokeDetachingWaiters();
-            completedHoldWaiter = DetachContinuationHoldWaiterLocked(turn, clearFollowUpUids: true);
-            stillOwner = ReferenceEquals(_activeTurn, turn);
-            if (stillOwner)
+            voiceSessionLive = _voiceSessionActive;
+            voiceMutedLive = _voiceMuted;
+            lock (_turnControlGate)
             {
-                RecordActiveTurnTrajectoryIfNonEmpty(interrupted: false);
-                _unactedVoiceBuffer.Clear();
-                _activePromotedSpeculativeId = null;
-                _activePromotedSpeculativeHasFrame = false;
-                _focusDriftedDuringVoiceHold = false;
-                _activeTurn = null;
+                if (!completed && _voiceSessionActive)
+                {
+                    bool newerIdleVoice = (_voiceUtteranceActive || _awaitingVoiceUtteranceFinal) &&
+                        (string.IsNullOrEmpty(turn.EffectiveUtteranceId) ||
+                         string.IsNullOrEmpty(_activeVoiceTelemetryUtteranceId ?? _activeUtteranceId) ||
+                         !string.Equals(_activeVoiceTelemetryUtteranceId ?? _activeUtteranceId, turn.EffectiveUtteranceId, StringComparison.Ordinal));
+                    bool newerBusyVoice = _pendingBargeIns.Keys.Any(k =>
+                        string.IsNullOrEmpty(turn.EffectiveUtteranceId) ||
+                        !string.Equals(k, turn.EffectiveUtteranceId, StringComparison.Ordinal));
+                    preserveNewerActiveVoice = newerIdleVoice || newerBusyVoice;
+                }
+                turn.AcceptingSteering = false;
+                completedPermitWaiters = turn.Permit.RevokeDetachingWaiters();
+                completedHoldWaiter = DetachContinuationHoldWaiterLocked(turn, clearFollowUpUids: !preserveNewerActiveVoice);
+                stillOwner = ReferenceEquals(_activeTurn, turn);
+                if (stillOwner)
+                {
+                    RecordActiveTurnTrajectoryIfNonEmpty(interrupted: false);
+                    if (!preserveNewerActiveVoice)
+                        _unactedVoiceBuffer.Clear();
+                    _activePromotedSpeculativeId = null;
+                    _activePromotedSpeculativeHasFrame = false;
+                    _focusDriftedDuringVoiceHold = false;
+                    _activeTurn = null;
+                }
             }
         }
         ExecutionPermit.ResumeWaiters(completedPermitWaiters);
@@ -8090,7 +8357,8 @@ public sealed partial class AgentSession : IDisposable
             _overlayProjector.CancelAllStreamingInkTextsSafe();
             FinishTurnVisualActions(turn, interrupted: !completed);
             ResetTurnLatencyMilestones();
-            _transcriptFeedback.Clear();
+            if (!preserveNewerActiveVoice)
+                _transcriptFeedback.Clear();
             _ = _model.CompactAfterCompletedTurnAsync();
             _ = ScheduleMemoryConsolidationIfNeeded(isSessionEnding: false);
         }
@@ -8114,17 +8382,22 @@ public sealed partial class AgentSession : IDisposable
         {
             bool heldReleaseFailed = string.Equals(stopReason, "held_input_release_failed", StringComparison.Ordinal);
             string[] liveHeld = _desktop.HeldInputs.ToArray();
+            bool keepListening = preserveNewerActiveVoice && voiceSessionLive;
             UpdateSnapshotIf(
                 () => turn.Epoch == TurnEpoch,
                 s => s with
                 {
-                    State = heldReleaseFailed ? AgentSessionState.Error : AgentSessionState.Idle,
+                    State = heldReleaseFailed
+                        ? AgentSessionState.Error
+                        : (keepListening ? AgentSessionState.Listening : AgentSessionState.Idle),
                     StatusText = heldReleaseFailed
                         ? "Error: Failed to release held input"
-                        : budgetExhausted ? "Step budget reached" : "Ready",
+                        : keepListening
+                            ? (voiceMutedLive ? "已静音" : "正在聆听…")
+                            : (budgetExhausted ? "Step budget reached" : "Ready"),
                     LiveSayText = finalSay,
                     StepCount = stepsExecuted,
-                    VoiceActive = false,
+                    VoiceActive = keepListening,
                     HeldInputs = liveHeld
                 });
         }
