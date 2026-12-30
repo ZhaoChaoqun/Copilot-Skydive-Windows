@@ -199,18 +199,6 @@ public static class ResponseSafetyHelper
     public const string IncompleteResponseNoticeZh =
         "模型响应未完整返回，已安全暂停，未执行操作。请再说一次或稍后重试。";
 
-    private static readonly string[] RefusalFirstChunkLeadIns =
-    [
-        "i'm",
-        "i am",
-        "i can",
-        "i cannot",
-        "i can't",
-        "sorry",
-        "i apologize",
-        "as an ai"
-    ];
-
     private static readonly string[] RefusalTemplatePrefixes =
     [
         "i'm sorry, but i can't",
@@ -250,33 +238,17 @@ public static class ResponseSafetyHelper
     };
 
     /// <summary>
-    /// Returns <see langword="true"/> while a streaming first-line prose preview could still be a
-    /// standardized English refusal sentence, adding 0 ms delay to normal Chinese/English prose and commands.
+    /// Returns <see langword="true"/> strictly while a streaming first-line prose preview is either a prefix
+    /// of, or starts with, a standardized English refusal template — giving 0 ms latency to normal Chinese/English
+    /// prose (including "I can open Settings" and "I'm opening Chrome").
     /// </summary>
-    public static bool ShouldHoldRefusalProsePreview(string? text, bool alreadyHolding)
+    public static bool ShouldHoldRefusalProsePreview(string? text, bool alreadyHolding = false)
     {
+        _ = alreadyHolding;
         string normalized = NormalizeRefusalCandidate(text);
         if (normalized.Length == 0)
             return false;
 
-        if (!alreadyHolding)
-        {
-            foreach (string lead in RefusalFirstChunkLeadIns)
-            {
-                if (normalized.StartsWith(lead, StringComparison.Ordinal) ||
-                    lead.StartsWith(normalized, StringComparison.Ordinal))
-                    return true;
-            }
-            foreach (string template in RefusalTemplatePrefixes)
-            {
-                if (template.StartsWith(normalized, StringComparison.Ordinal) ||
-                    normalized.StartsWith(template, StringComparison.Ordinal))
-                    return true;
-            }
-            return false;
-        }
-
-        // Once a second chunk extends the held prefix, keep holding ONLY while it still matches a known template.
         foreach (string template in RefusalTemplatePrefixes)
         {
             if (template.StartsWith(normalized, StringComparison.Ordinal) ||

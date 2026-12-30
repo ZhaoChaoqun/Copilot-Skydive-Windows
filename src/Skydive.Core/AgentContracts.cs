@@ -908,6 +908,12 @@ public interface IAgentModelClient
     void SyncSystemPromptOptions(ReplyActionOrder replyActionOrder, bool includeVoiceAdmissionRules) { }
 
     /// <summary>
+    /// Atomically reads the latest terminal metadata for a promoted speculative response (if already settled
+    /// during <c>AwaitingAdoption</c> or prior to delta replay), returning <c>null</c> while still streaming (PR #179).
+    /// </summary>
+    ResponseTerminalMetadata? TryGetPromotedSpeculativeTerminalMetadata(Guid id, ulong? expectedGeneration = null) => null;
+
+    /// <summary>
     /// Rolls back a non-hard incomplete generation confirmed to have executed zero effective actions so
     /// uncommitted <c>[user, assistant]</c> items never poison subsequent turns (macOS PR #179 Round-2 P1).
     /// Returns <see langword="true"/> when the exact matching generation was rolled back.

@@ -3631,18 +3631,22 @@ public sealed partial class AgentSession
                     return null;
                 if (promotionResult.TerminalMetadata is { IsHardSafetyOrZeroUsageStop: true } hardMeta)
                 {
-                    return CompleteHardStoppedSpeculativeWithoutRetry(resolved, effectiveUid, finalPrompt, hardMeta);
+                    return CompleteHardStoppedSpeculativeWithoutRetry(resolved, effectiveUid, finalPrompt, hardMeta, promotionTaskId);
                 }
                 return await SubmitTurnCoreAsync(finalPrompt, fromVoice: true, promotionCts.Token, promotedSpeculative: null, forceFreshCapture: contextDrifted, voiceUtteranceId: voiceUtteranceId, entryStillValid: entryStillValid, expectedEpochForFallback: verifyEpoch, ownedPromotionTaskId: promotionTaskId).ConfigureAwait(false);
             }
 
-            // PR #111: Fail-closed post-await context re-verification AFTER PromoteSpeculativeResponseAsync
-            // BEFORE confirming formal adoption; if focus/window/display/memory drifted, atomically abort & rollback!
+            // PR #111 + PR #179: Fail-closed post-await context re-verification AFTER PromoteSpeculativeResponseAsync
+            // BEFORE confirming formal adoption; if hard safety/zero-usage stop already settled during AwaitingAdoption,
+            // abort promotion and stop cleanly WITHOUT falling back to a duplicate formal POST!
             if (VerifySpeculativeContextInvariants(resolved) is { } postPromoteContextMiss)
             {
                 bool dispatched = resolved.Attempt.CancelAndQueryDispatched() ||
                                   snapshot.ReceivedResponseCreated ||
                                   snapshot.IsCompleted;
+                ResponseTerminalMetadata? liveTermMeta =
+                    snapshot.TerminalMetadata ??
+                    _model.TryGetPromotedSpeculativeTerminalMetadata(handleId, snapshot.ResponseGeneration);
                 await _model.AbortSpeculativePromotionAsync(handleId, snapshot.ResponseGeneration).ConfigureAwait(false);
                 resolvedHandleIdForCleanup = null;
                 promotedGenerationForCleanup = null;
@@ -3652,6 +3656,9 @@ public sealed partial class AgentSession
 
                 if (!IsStillEligibleToSubmit())
                     return null;
+
+                if (liveTermMeta is { IsHardSafetyOrZeroUsageStop: true })
+                    return CompleteHardStoppedSpeculativeWithoutRetry(resolved, effectiveUid, finalPrompt, liveTermMeta, promotionTaskId);
 
                 return await SubmitTurnCoreAsync(finalPrompt, fromVoice: true, promotionCts.Token, promotedSpeculative: null, forceFreshCapture: true, voiceUtteranceId: voiceUtteranceId, entryStillValid: entryStillValid, expectedEpochForFallback: verifyEpoch, ownedPromotionTaskId: promotionTaskId).ConfigureAwait(false);
             }
@@ -3704,7 +3711,8 @@ public sealed partial class AgentSession
         PendingSpeculativeTurn resolved,
         string? effectiveUid,
         string finalPrompt,
-        ResponseTerminalMetadata hardMeta)
+        ResponseTerminalMetadata hardMeta,
+        ulong promotionTaskId)
     {
         bool preserveNewerActiveVoice = false;
         bool voiceSessionLive;
@@ -3719,10 +3727,12 @@ public sealed partial class AgentSession
             _decisionOnset = null;
 
             string? liveUid = _activeVoiceTelemetryUtteranceId ?? _activeUtteranceId;
-            bool matchesThisUtterance = string.IsNullOrEmpty(effectiveUid) ||
-                                        string.IsNullOrEmpty(liveUid) ||
+            bool hasActiveIdleSpeech = _voiceSessionActive && (_voiceUtteranceActive || _awaitingVoiceUtteranceFinal);
+            // Grok R1 P1 #2: An empty effectiveUid MUST NEVER clobber a newer active utterance; only an exact UID match clears it!
+            bool matchesThisUtterance = !string.IsNullOrEmpty(effectiveUid) &&
+                                        !string.IsNullOrEmpty(liveUid) &&
                                         string.Equals(liveUid, effectiveUid, StringComparison.Ordinal);
-            if (matchesThisUtterance)
+            if (matchesThisUtterance || !hasActiveIdleSpeech)
             {
                 _voiceUtteranceActive = false;
                 _awaitingVoiceUtteranceFinal = false;
@@ -3731,13 +3741,43 @@ public sealed partial class AgentSession
                 _transcriptBuffer = string.Empty;
                 watchdogToCancel = DetachSpeechStoppedWatchdogLocked();
             }
-            else if (_voiceSessionActive && (_voiceUtteranceActive || _awaitingVoiceUtteranceFinal))
+            else
             {
                 preserveNewerActiveVoice = true;
             }
 
             lock (_turnControlGate)
             {
+                // Codex R1 P1 #5: Rebind any newer unresolved PTT/busy speech onsets bound to this promotionTaskId
+                // to the current idle TurnEpoch so clearing promotion state never orphans newer utterance B!
+                long currentEpoch = TurnEpoch;
+                lock (_speculativeGate)
+                {
+                    foreach (var (uid, entry) in _pendingBargeIns)
+                    {
+                        if (!string.IsNullOrEmpty(effectiveUid) && string.Equals(uid, effectiveUid, StringComparison.Ordinal))
+                            continue;
+                        if (_voiceUtteranceLedger.Contains(uid, VoiceUtteranceFlags.Resolved))
+                            continue;
+                        if (entry.PromotionTaskId == promotionTaskId)
+                        {
+                            entry.PromotionTaskId = null;
+                            entry.TurnEpoch = currentEpoch;
+                            if (_voiceUtteranceLedger.Onset(uid) is { } onset && onset.PromotionId == promotionTaskId)
+                            {
+                                onset.PromotionId = null;
+                                onset.Epoch = currentEpoch;
+                            }
+                            if (_voiceSessionActive)
+                                preserveNewerActiveVoice = true;
+                        }
+                        else if (_voiceSessionActive)
+                        {
+                            preserveNewerActiveVoice = true;
+                        }
+                    }
+                }
+
                 if (!preserveNewerActiveVoice)
                 {
                     _unactedVoiceBuffer.Clear();
@@ -3767,19 +3807,25 @@ public sealed partial class AgentSession
             ["early_planner"] = resolved.Decision is not null
         });
 
-        EmitSay(notice);
         bool keepListening = preserveNewerActiveVoice && voiceSessionLive;
+        bool updatedHud = false;
         UpdateSnapshotIf(
             () => TurnEpoch == resolved.TurnEpoch,
-            s => s with
+            s =>
             {
-                State = keepListening ? AgentSessionState.Listening : AgentSessionState.Idle,
-                StatusText = keepListening ? (voiceMutedLive ? "已静音" : "正在聆听…") : "Ready",
-                LiveSayText = notice,
-                StepCount = 1,
-                VoiceActive = keepListening,
-                HeldInputs = _desktop.HeldInputs.ToArray()
+                updatedHud = true;
+                return s with
+                {
+                    State = keepListening ? AgentSessionState.Listening : AgentSessionState.Idle,
+                    StatusText = keepListening ? (voiceMutedLive ? "已静音" : "正在聆听…") : "Ready",
+                    LiveSayText = notice,
+                    StepCount = 1,
+                    VoiceActive = keepListening,
+                    HeldInputs = _desktop.HeldInputs.ToArray()
+                };
             });
+        if (updatedHud)
+            SayUpdated?.Invoke(notice);
 
         return new AgentTurnReport(
             TurnId: turnId,

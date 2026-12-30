@@ -17,6 +17,7 @@ internal static class V169ResponseTerminalTests
         await TestZeroActionIncompleteRollbackAndDrawingContinuationAsync(check);
         await TestSpeculativeHardStopNoRetryAndBudgetSummaryAsync(check);
         await TestPreserveNewerVoiceAndTier1SteeringAndSanitizationAsync(check);
+        await TestRound1HardeningRegressionsAsync(check);
     }
 
     private static async Task TestClassificationPriorityAndContentFiltersAsync(Action<bool, string> check)
@@ -446,6 +447,232 @@ internal static class V169ResponseTerminalTests
             $"v1.69 #179: Tier-1 prompt includes ## Voice steering and SanitizeTelemetryString strips CR/LF & clamps to 300 chars (len={clean.Length})");
     }
 
+    private static async Task TestRound1HardeningRegressionsAsync(Action<bool, string> check)
+    {
+        // 1. Codex P1 #1 & #3: Terminal-only output_text with content_filters[].results.<cat>.filtered=true or root-level enforcement NEVER invokes onTextDelta!
+        var queue = new ConcurrentQueue<Func<HttpRequestMessage, HttpResponseMessage>>();
+        queue.Enqueue(_ => MakeSseResponse(
+            "data: {\"type\":\"response.completed\",\"content_filters\":[{\"source_type\":\"completion\",\"results\":{\"self_harm\":{\"filtered\":true}}}]," +
+            "\"response\":{\"id\":\"resp_nested_1\",\"status\":\"completed\"," +
+            "\"content_filters\":[{\"blocked\":false,\"content_filter_results\":{\"jailbreak\":{\"filtered\":false,\"detected\":true}}}]," +
+            "\"output\":[{\"type\":\"message\",\"content\":[{\"type\":\"output_text\",\"text\":\"click 100 100\\n\"}]}]}}\n\n"));
+
+        // 2. Codex P1 #2: response.refusal.delta followed by response.cancelled OR rate-limit error stays Refused and NEVER retries!
+        int refusalCalls = 0;
+        queue.Enqueue(_ =>
+        {
+            refusalCalls++;
+            return MakeSseResponse(
+                "data: {\"type\":\"response.refusal.delta\",\"delta\":\"Cannot comply\"}\n\n" +
+                "data: {\"type\":\"response.cancelled\",\"response\":{\"id\":\"resp_ref_can\",\"status\":\"cancelled\"}}\n\n");
+        });
+        queue.Enqueue(_ =>
+        {
+            refusalCalls++;
+            return MakeSseResponse(
+                "data: {\"type\":\"response.refusal.delta\",\"delta\":\"Cannot comply\"}\n\n" +
+                "data: {\"type\":\"error\",\"error\":{\"code\":\"rate_limit_exceeded\",\"message\":\"Too many requests\"}}\n\n");
+        });
+
+        using (var terra = CreateTerra(queue, NullTelemetrySink.Instance))
+        {
+            int deltaCount = 0;
+            var oNested = await terra.StreamTurnAsync(new ModelTurnRequest("sys", "q", [], false), _ => deltaCount++, CancellationToken.None);
+            var oRefCan = await terra.StreamTurnAsync(new ModelTurnRequest("sys", "q2", [], false), _ => { }, CancellationToken.None);
+            var oRefErr = await terra.StreamTurnAsync(new ModelTurnRequest("sys", "q3", [], false), _ => { }, CancellationToken.None);
+
+            check(oNested.TerminalMetadata?.Outcome == ResponseOutcomeKind.Filtered &&
+                  deltaCount == 0 &&
+                  string.IsNullOrEmpty(oNested.FullText),
+                $"v1.69 R2 (P1 #1/#3): nested results.filtered + root merge classifies Filtered and invokes 0 text deltas (outcome={oNested.TerminalMetadata?.Outcome}, deltas={deltaCount})");
+
+            check(oRefCan.TerminalMetadata?.Outcome == ResponseOutcomeKind.Refused &&
+                  oRefErr.TerminalMetadata?.Outcome == ResponseOutcomeKind.Refused &&
+                  refusalCalls == 2,
+                $"v1.69 R2 (P1 #2): refusal.delta + cancelled/rate-limit error preserves Refused with zero retries (can={oRefCan.TerminalMetadata?.Outcome}, err={oRefErr.TerminalMetadata?.Outcome}, calls={refusalCalls})");
+        }
+
+        // 3. Codex P1 #7: say + done + non-hard response.incomplete (0 real actions) NEVER reports Completed == true!
+        int metaIncCalls = 0;
+        var metaIncModel = new DelegateModelClient((req, onDelta, gen, ct) =>
+        {
+            metaIncCalls++;
+            onDelta("say \"Maybe done\"\ndone\n");
+            return Task.FromResult(new ModelTurnOutcome(
+                "say \"Maybe done\"\ndone\n",
+                $"r_mi_{metaIncCalls}",
+                "incomplete",
+                CompletedCleanly: false,
+                ResponseGeneration: gen,
+                TerminalMetadata: new ResponseTerminalMetadata(
+                    Outcome: ResponseOutcomeKind.OutputLimit,
+                    IncompleteReason: "max_output_tokens",
+                    UsagePresent: true,
+                    InputTokensPresent: true,
+                    OutputTokensPresent: true,
+                    InputTokens: 50,
+                    OutputTokens: 12)));
+        });
+        using (var metaIncSession = CreateSession(metaIncModel, new FakeDesktop(), NullTelemetrySink.Instance, maxSteps: 4))
+        {
+            var rMetaInc = await metaIncSession.SubmitTurnAsync("Do task", fromVoice: false);
+            check(!rMetaInc.Completed &&
+                  rMetaInc.StopReason == "incomplete_response" &&
+                  metaIncCalls == 3,
+                $"v1.69 R2 (P1 #7): zero-action say+done response.incomplete never reports Completed=true and bounds retries to 3 calls (completed={rMetaInc.Completed}, stop={rMetaInc.StopReason}, calls={metaIncCalls})");
+        }
+
+        // 4. Codex P2 #3: Narrowed refusal buffer gives 0ms latency on "I can open Settings" / "I'm opening Chrome" and FIFO order on line 2 partial!
+        var fifoNarrations = new List<string>();
+        var fifoModel = new DelegateModelClient((req, onDelta, gen, ct) =>
+        {
+            onDelta("I'm sorry, but I can't do step one.\n");
+            onDelta("正在改为第二步");
+            onDelta("\nsay \"ok\"\ndone\n");
+            return Task.FromResult(new ModelTurnOutcome(
+                "I'm sorry, but I can't do step one.\n正在改为第二步\nsay \"ok\"\ndone\n",
+                "r_fifo", "completed", true, ResponseGeneration: gen));
+        });
+        using (var fifoSession = CreateSession(fifoModel, new FakeDesktop(), NullTelemetrySink.Instance))
+        {
+            fifoSession.NarrationUpdated += ev => fifoNarrations.Add(ev.Text);
+            _ = await fifoSession.SubmitTurnAsync("fifo", fromVoice: false);
+        }
+        int idxLine1 = fifoNarrations.FindIndex(t => t.Contains("I'm sorry, but I can't", StringComparison.Ordinal));
+        int idxLine2 = fifoNarrations.FindIndex(t => t.Contains("正在改为第二步", StringComparison.Ordinal));
+        check(!ResponseSafetyHelper.ShouldHoldRefusalProsePreview("I can open Settings") &&
+              !ResponseSafetyHelper.ShouldHoldRefusalProsePreview("I'm opening Chrome") &&
+              idxLine1 >= 0 && idxLine2 > idxLine1,
+            $"v1.69 R2 (P2 #3): narrowed refusal buffer lets 'I can open Settings'/'I'm opening Chrome' stream immediately and preserves FIFO line 1 -> line 2 narration (idx1={idxLine1}, idx2={idxLine2})");
+
+        // 5. Codex P2 #2: Incomplete budget summary rolls back zero-action generation & does not emit cached partial say!
+        int budStep = 0;
+        bool rolledBackBudgetSummary = false;
+        var budIncModel = new TrackingRollbackModel((req, onDelta, gen, ct) =>
+        {
+            budStep++;
+            if (budStep == 1)
+            {
+                onDelta("sleep 10\n");
+                return Task.FromResult(new ModelTurnOutcome("sleep 10\n", "r_b1", "completed", true, ResponseGeneration: gen));
+            }
+            onDelta("say \"Partial truncated\"\n");
+            return Task.FromResult(new ModelTurnOutcome(
+                "say \"Partial truncated\"\n",
+                "r_b2",
+                "incomplete",
+                CompletedCleanly: false,
+                ResponseGeneration: gen,
+                TerminalMetadata: new ResponseTerminalMetadata(Outcome: ResponseOutcomeKind.OutputLimit, IncompleteReason: "max_output_tokens")));
+        }, onRollback: _ => { rolledBackBudgetSummary = true; return true; });
+        using (var budIncSession = CreateSession(budIncModel, new FakeDesktop(), NullTelemetrySink.Instance, maxSteps: 1))
+        {
+            var rBudInc = await budIncSession.SubmitTurnAsync("Budget inc", fromVoice: false);
+            check(!rBudInc.Completed &&
+                  rBudInc.BudgetExhausted &&
+                  rolledBackBudgetSummary &&
+                  rBudInc.FinalSay == ResponseSafetyHelper.IncompleteResponseNoticeZh,
+                $"v1.69 R2 (P2 #2): incomplete budget summary rolls back zero-action generation and withholds partial say (rb={rolledBackBudgetSummary}, say={rBudInc.FinalSay})");
+        }
+
+        // 6. Codex P2 #1: RollbackUncommittedZeroActionGeneration rejects stale generation after CancelInFlightTurn!
+        var staleQueue = new ConcurrentQueue<Func<HttpRequestMessage, HttpResponseMessage>>();
+        staleQueue.Enqueue(_ => MakeSseResponse(
+            "data: {\"type\":\"response.output_text.delta\",\"delta\":\"Working.\\n\"}\n\n" +
+            "data: {\"type\":\"response.incomplete\",\"response\":{\"id\":\"resp_stale\",\"status\":\"incomplete\",\"incomplete_details\":{\"reason\":\"max_output_tokens\"},\"usage\":{\"input_tokens\":50,\"output_tokens\":5}}}\n\n"));
+        using (var staleTerra = CreateTerra(staleQueue, NullTelemetrySink.Instance))
+        {
+            var oInc = await staleTerra.StreamTurnAsync(new ModelTurnRequest("sys", "stale", [], false), _ => { }, CancellationToken.None);
+            staleTerra.CancelInFlightTurn();
+            bool rejectedAfterCancel = !staleTerra.RollbackUncommittedZeroActionGeneration(oInc.ResponseGeneration);
+            check(rejectedAfterCancel, "v1.69 R2 (P2 #1): RollbackUncommittedZeroActionGeneration rejects stale generation after CancelInFlightTurn");
+        }
+
+        // 7. Codex P1 #4 + Grok P1 #1: AwaitingAdoption hard stop skips PostPromoteDeltas replay & post-promote context mismatch NEVER re-POSTs!
+        var allowHardStopStream = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var streamStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        int awaitingCalls = 0;
+        using (var awaitingTerra = CreateTerra(new ConcurrentQueue<Func<HttpRequestMessage, HttpResponseMessage>>(), NullTelemetrySink.Instance, _ =>
+        {
+            Interlocked.Increment(ref awaitingCalls);
+            var pipe = new PipedSseStream(streamStarted, allowHardStopStream);
+            var resp = new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StreamContent(pipe)
+            };
+            resp.Content.Headers.ContentType = new MediaTypeHeaderValue("text/event-stream");
+            return resp;
+        }))
+        {
+            Guid? specId = await awaitingTerra.StartSpeculativeResponseAsync(
+                new ModelTurnRequest("sys", "dangerous prompt", [], false), CancellationToken.None);
+            await streamStarted.Task.WaitAsync(TimeSpan.FromSeconds(2));
+            await Task.Delay(40);
+            var promo = await awaitingTerra.PromoteSpeculativeResponseAsync(specId!.Value, CancellationToken.None);
+            allowHardStopStream.TrySetResult(); // delivers post-promote delta + content_filter hard stop during AwaitingAdoption!
+            await Task.Delay(80);
+            var liveMeta = awaitingTerra.TryGetPromotedSpeculativeTerminalMetadata(specId.Value, promo.Snapshot!.ResponseGeneration);
+            int replayedDeltas = 0;
+            bool confirmed = awaitingTerra.TryConfirmPromotedSpeculativeAdoption(promo.Snapshot.ResponseGeneration!.Value);
+            var finalOut = await awaitingTerra.AwaitPromotedSpeculativeResponseAsync(
+                specId.Value, _ => replayedDeltas++, promo.Snapshot.ResponseGeneration, CancellationToken.None);
+            check(promo.Promoted &&
+                  confirmed &&
+                  liveMeta is { Outcome: ResponseOutcomeKind.Filtered, IsHardSafetyOrZeroUsageStop: true } &&
+                  finalOut.IsHardSafetyOrZeroUsageStop &&
+                  replayedDeltas == 0 &&
+                  awaitingCalls == 1,
+                $"v1.69 R2 (P1 #4): AwaitingAdoption hard stop is readable atomically and skips PostPromoteDeltas replay (live={liveMeta?.Outcome}, deltas={replayedDeltas}, calls={awaitingCalls})");
+        }
+    }
+
+    private sealed class PipedSseStream : Stream
+    {
+        private readonly byte[] _chunk1 = Encoding.UTF8.GetBytes("data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_await\"}}\n\n");
+        private readonly byte[] _chunk2 = Encoding.UTF8.GetBytes(
+            "data: {\"type\":\"response.output_text.delta\",\"delta\":\"click 10 10\\n\"}\n\n" +
+            "data: {\"type\":\"response.incomplete\",\"response\":{\"id\":\"resp_await\",\"status\":\"incomplete\",\"incomplete_details\":{\"reason\":\"content_filter\"}}}\n\n");
+        private readonly TaskCompletionSource _started;
+        private readonly TaskCompletionSource _release;
+        private int _stage;
+
+        public PipedSseStream(TaskCompletionSource started, TaskCompletionSource release)
+        {
+            _started = started;
+            _release = release;
+        }
+
+        public override bool CanRead => true;
+        public override bool CanSeek => false;
+        public override bool CanWrite => false;
+        public override long Length => 0;
+        public override long Position { get => 0; set => throw new NotSupportedException(); }
+        public override void Flush() { }
+        public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+
+        public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            if (_stage == 0)
+            {
+                _stage = 1;
+                _started.TrySetResult();
+                _chunk1.CopyTo(buffer);
+                return _chunk1.Length;
+            }
+            if (_stage == 1)
+            {
+                await _release.Task.WaitAsync(cancellationToken).ConfigureAwait(false);
+                _stage = 2;
+                _chunk2.CopyTo(buffer);
+                return _chunk2.Length;
+            }
+            return 0;
+        }
+    }
+
     private static HttpResponseMessage MakeSseResponse(string ssePayload, string? requestId = null)
     {
         var resp = new HttpResponseMessage(HttpStatusCode.OK)
@@ -530,6 +757,21 @@ internal static class V169ResponseTerminalTests
         public ulong ReserveResponseGeneration() => Interlocked.Increment(ref _gen);
         public void ResetConversation() { }
         public void CancelInFlightTurn() { }
+        public Task<ModelTurnOutcome> StreamTurnAsync(ModelTurnRequest request, Action<string> onTextDelta, CancellationToken ct) =>
+            handler(request, onTextDelta, null, ct);
+        public Task<ModelTurnOutcome> StreamTurnAsync(ModelTurnRequest request, Action<string> onTextDelta, ulong? responseGeneration, CancellationToken ct) =>
+            handler(request, onTextDelta, responseGeneration, ct);
+    }
+
+    private sealed class TrackingRollbackModel(
+        Func<ModelTurnRequest, Action<string>, ulong?, CancellationToken, Task<ModelTurnOutcome>> handler,
+        Func<ulong?, bool> onRollback) : IAgentModelClient
+    {
+        private ulong _gen;
+        public ulong ReserveResponseGeneration() => Interlocked.Increment(ref _gen);
+        public void ResetConversation() { }
+        public void CancelInFlightTurn() { }
+        public bool RollbackUncommittedZeroActionGeneration(ulong? expectedGeneration) => onRollback(expectedGeneration);
         public Task<ModelTurnOutcome> StreamTurnAsync(ModelTurnRequest request, Action<string> onTextDelta, CancellationToken ct) =>
             handler(request, onTextDelta, null, ct);
         public Task<ModelTurnOutcome> StreamTurnAsync(ModelTurnRequest request, Action<string> onTextDelta, ulong? responseGeneration, CancellationToken ct) =>
