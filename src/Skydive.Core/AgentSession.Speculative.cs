@@ -855,11 +855,12 @@ public sealed partial class AgentSession
                             _pendingSemanticVerify = null;
                             interruptedSemanticCts = sv.Cts;
                             interruptedSemanticVerify = true;
-                            // Codex R1 #8: Only re-buffer an interrupted Final if it still belongs to the
-                            // current live TurnEpoch and was NOT already revoked/cancelled (e.g. by EmergencyStop)!
+                            // Codex R1 #8 + R2 P1 #1: Re-buffer an interrupted Final only when it still belongs
+                            // to the current live TurnEpoch and was NOT revoked/cancelled for turn abort
+                            // (allowing CTS cancellation strictly caused by InvalidatedSpeculativeOnly!).
                             if (!_disposed &&
                                 sv.Pending.TurnEpoch == TurnEpoch &&
-                                !sv.Cts.IsCancellationRequested &&
+                                (!sv.Cts.IsCancellationRequested || sv.InvalidatedSpeculativeOnly) &&
                                 !string.IsNullOrWhiteSpace(sv.FinalPrompt) &&
                                 !ActiveTurnBargeInGuard.IsExplicitCancelOrStopUtterance(sv.FinalPrompt) &&
                                 !VoiceBargeInPolicy.ShouldDropNoiseFinalTranscript(sv.FinalPrompt, hasActiveTurn: false))
@@ -4095,12 +4096,18 @@ public sealed partial class AgentSession
                 return null;
             }
 
+            bool HasSemanticRescueInputOrAccessDrift() =>
+                (semanticRescueInputTick is { } tick &&
+                 (_desktop.GetLastInputTick() != tick || _desktop.HeldInputs.Count != 0)) ||
+                (semanticRescueAccessRev is { } rev &&
+                 rev != Volatile.Read(ref _decisionAccessRevision));
+
             if (!promotionResult.Promoted || promotionResult.Snapshot is not { } snapshot)
             {
                 resolvedHandleIdForCleanup = null;
                 promotedGenerationForCleanup = null;
                 bool dispatched = resolved.Attempt.CancelAndQueryDispatched();
-                bool contextDrifted = VerifySpeculativeContextInvariants(resolved) is not null;
+                bool contextDrifted = VerifySpeculativeContextInvariants(resolved) is not null || HasSemanticRescueInputOrAccessDrift();
                 RecordSpeculativeMiss(promotionResult.FailureReason ?? "speculative_failed", effectiveUid, dispatched, resolved.TurnEpoch,
                     trigger: resolved.Attempt.TriggerSource);
                 if (contextDrifted)
@@ -4114,15 +4121,11 @@ public sealed partial class AgentSession
                 return await SubmitTurnCoreAsync(finalPrompt, fromVoice: true, promotionCts.Token, promotedSpeculative: null, forceFreshCapture: contextDrifted, voiceUtteranceId: voiceUtteranceId, entryStillValid: entryStillValid, expectedEpochForFallback: verifyEpoch, ownedPromotionTaskId: promotionTaskId).ConfigureAwait(false);
             }
 
-            // PR #111 + PR #179 R3 + v1.72 R1 P1 #3: Fail-closed post-await context & physical input re-verification
+            // PR #111 + PR #179 R3 + v1.72 R1 P1 #3 + R2 P1 #2: Fail-closed post-await context & physical input re-verification
             // AFTER PromoteSpeculativeResponseAsync BEFORE confirming formal adoption; atomically abort AND read
             // terminal metadata under the SAME lock so a hard stop settling in the window can NEVER fall through to a duplicate POST!
             string? postPromoteContextMiss = VerifySpeculativeContextInvariants(resolved);
-            if (postPromoteContextMiss is null &&
-                ((semanticRescueInputTick is { } postPromoteTick &&
-                  (_desktop.GetLastInputTick() != postPromoteTick || _desktop.HeldInputs.Count != 0)) ||
-                 (semanticRescueAccessRev is { } postPromoteAccessRev &&
-                  postPromoteAccessRev != Volatile.Read(ref _decisionAccessRevision))))
+            if (postPromoteContextMiss is null && HasSemanticRescueInputOrAccessDrift())
             {
                 postPromoteContextMiss = "context_changed";
             }

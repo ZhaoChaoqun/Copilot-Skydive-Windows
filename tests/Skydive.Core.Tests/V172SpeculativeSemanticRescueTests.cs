@@ -91,11 +91,15 @@ internal static class V172SpeculativeSemanticRescueTests
         var allCapsAcronym = SpeculativeSemanticRescueGate.Evaluate(
             "Open the UM admissions page",
             "Open the UH admissions page");
+        var dictationPunct = SpeculativeSemanticRescueGate.Evaluate(
+            "please type Ready?",
+            "type Ready!");
         check(!chainDict.IsEligible && chainDict.Reason == "chain_dictation_mismatch" &&
               !chainPrefixSwap.IsEligible && chainPrefixSwap.Reason == "chain_prefix_mismatch" &&
               !chainRecipientSwap.IsEligible &&
-              !allCapsAcronym.IsEligible && allCapsAcronym.Reason == "ascii_entity_mismatch",
-            $"v1.72 gate: blocks cross-fragment dictation, prefix swap, mid-sentence recipient swap, and UM/UH acronyms (dict={chainDict.Reason}, pref={chainPrefixSwap.Reason}, recip={chainRecipientSwap.Reason}, acro={allCapsAcronym.Reason})");
+              !allCapsAcronym.IsEligible && allCapsAcronym.Reason == "ascii_entity_mismatch" &&
+              !dictationPunct.IsEligible && dictationPunct.Reason == "dictation_mismatch",
+            $"v1.72 gate: blocks cross-fragment dictation, prefix swap, mid-sentence recipient swap, UM/UH acronyms, and dictation trailing punct (dict={chainDict.Reason}, pref={chainPrefixSwap.Reason}, recip={chainRecipientSwap.Reason}, acro={allCapsAcronym.Reason}, dpunct={dictationPunct.Reason})");
     }
 
     private static async Task TestEndToEndLocalActiveRescueAndShadowCloudBypassAsync(Action<bool, string> check)
@@ -572,6 +576,46 @@ internal static class V172SpeculativeSemanticRescueTests
               afterDispVerdict.Kind == LocalHandoffVerdictKind.Abstain &&
               afterDispVerdict.AbstainReason == "unsupported",
             $"v1.72 R1 P2#6: concurrent & post-Dispose VerifyEarlyHandoffCompatibilityAsync abstain cleanly with zero ObjectDisposedException (during={dispVerdict.AbstainReason}, after={afterDispVerdict.AbstainReason})");
+
+        // 5. ClearDesktopAnnotations followed immediately by OnVoiceSpeechStarted before verify wakes MUST still preserve Final in buffer (Codex R2 P1#1)!
+        var enteredClrOnset = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseClrOnset = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var stubClrOnset = new ControlledLocalPredictor
+        {
+            HandoffVerdictFactory = async (_, _, _) =>
+            {
+                enteredClrOnset.TrySetResult();
+                await releaseClrOnset.Task.ConfigureAwait(false); // stays suspended until after Clear + OnVoiceSpeechStarted!
+                return LocalHandoffVerdict.Abstain("cancelled");
+            }
+        };
+        var telClrOnset = new RecordingTelemetry();
+        using var sidecarClrOnset = CloudDecisionSidecar.Create(
+            () => throw new InvalidOperationException("No Azure"),
+            telClrOnset, () => "TestApp",
+            k => k switch
+            {
+                SkydiveEnvConfig.DecisionBackendEnvVar => "local",
+                "SKYDIVE_CLOUD_DECISION_MODE" => "active",
+                _ => null
+            },
+            nowMs: () => 0, localPredictor: stubClrOnset)!;
+        int clrOnsetReqs = 0;
+        using var terraClrOnset = CreateTerra(() => { Interlocked.Increment(ref clrOnsetReqs); return CompletedReply("ok"); });
+        using var sessClrOnset = CreateSession(terraClrOnset, new ControllableDesktop(), telClrOnset, sidecarClrOnset);
+        sessClrOnset.OnVoiceSessionStarted();
+        sessClrOnset.OnVoiceSpeechStarted("u_co_1");
+        sessClrOnset.OnVoicePartialTranscript("嗯，打开设置", "u_co_1", Near, identityVerified: true);
+        sessClrOnset.OnVoiceSpeechStopped(Near, "u_co_1", "嗯，打开设置");
+        await WaitUntilAsync(() => Volatile.Read(ref clrOnsetReqs) == 1 && sessClrOnset.HasActiveSpeculativeTurnForTesting);
+        Task<AgentTurnReport?> coTask = sessClrOnset.HandleVoiceFinalTranscriptAsync("打开设置", Near, "u_co_1");
+        await enteredClrOnset.Task.WaitAsync(TimeSpan.FromSeconds(2));
+        sessClrOnset.ClearDesktopAnnotationsByUser();
+        sessClrOnset.OnVoiceSpeechStarted("u_co_2"); // arrives BEFORE verify task resumes!
+        releaseClrOnset.TrySetResult();
+        var coRep = await coTask.WaitAsync(TimeSpan.FromSeconds(2));
+        check(coRep is null && sessClrOnset.HasDeferredPreemptedVoiceFragmentsForTesting,
+            $"v1.72 R2 P1#1: ClearDesktopAnnotations + immediate OnVoiceSpeechStarted preserves Final in unacted buffer (buf={sessClrOnset.HasDeferredPreemptedVoiceFragmentsForTesting})");
     }
 
     private static TerraResponsesClient CreateTerra(Func<HttpResponseMessage> reply) =>

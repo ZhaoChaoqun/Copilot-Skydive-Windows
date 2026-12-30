@@ -287,8 +287,9 @@ public static class SpeculativeSemanticRescueGate
         int start = 0;
         while (start < remainder.Length && (char.IsWhiteSpace(remainder[start]) || remainder[start] is '：' or ':' or '，' or ',' or '、'))
             start++;
-        string key = PartialASRShadowEvaluator.StrictPromotionKey(remainder[start..].ToString());
-        return key.Length == 0 ? null : key;
+        // Preserve verbatim dictation payload including trailing punctuation (e.g. "Ready?" != "Ready!", Codex R2 P1 #3)!
+        string verbatim = remainder[start..].ToString().Trim();
+        return verbatim.Length == 0 ? null : verbatim;
     }
 
     internal static string[] ExtractQuotedLiterals(string text)
