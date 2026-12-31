@@ -696,22 +696,56 @@ public static class SpeakerModelPaths
     /// Computes SHA-256 of <paramref name="filePath"/> and compares it in constant time against
     /// <paramref name="expectedHexSha256"/>. Returns <c>false</c> on I/O errors or digest mismatch.
     /// </summary>
-    public static bool VerifyFileSha256(string filePath, string expectedHexSha256)
+    public static bool VerifyFileSha256(string filePath, string expectedHexSha256) =>
+        TryReadVerifiedBytes(filePath, expectedHexSha256) is not null;
+
+    /// <summary>
+    /// P1 #1: Reads <paramref name="filePath"/> ONCE (bounded to <paramref name="maxBytes"/>), verifies SHA-256
+    /// against that exact in-memory buffer when <paramref name="expectedHexSha256"/> is specified, and returns
+    /// the verified <c>byte[]</c> for direct in-memory <c>CreateSessionFromArray</c> loading (zero file-swap TOCTOU!).
+    /// </summary>
+    public static byte[]? TryReadVerifiedBytes(
+        string filePath,
+        string? expectedHexSha256,
+        long maxBytes = 64L * 1024 * 1024)
     {
-        if (string.IsNullOrWhiteSpace(filePath) || string.IsNullOrWhiteSpace(expectedHexSha256))
-            return false;
+        if (string.IsNullOrWhiteSpace(filePath) || maxBytes <= 0)
+            return null;
         try
         {
             if (!File.Exists(filePath))
-                return false;
+                return null;
             using FileStream fs = new(filePath, FileMode.Open, FileAccess.Read, FileShare.Read);
-            byte[] actual = SHA256.HashData(fs);
-            byte[] expected = Convert.FromHexString(expectedHexSha256.Trim());
-            return actual.Length == expected.Length && CryptographicOperations.FixedTimeEquals(actual, expected);
+            if (!fs.CanSeek || fs.Length <= 0 || fs.Length > maxBytes)
+                return null;
+
+            int length = checked((int)fs.Length);
+            var buffer = new byte[length];
+            int totalRead = 0;
+            while (totalRead < length)
+            {
+                int n = fs.Read(buffer, totalRead, length - totalRead);
+                if (n <= 0)
+                    return null;
+                totalRead += n;
+            }
+            // Reject if file grew concurrently beyond the expected length.
+            if (fs.ReadByte() != -1)
+                return null;
+
+            if (!string.IsNullOrWhiteSpace(expectedHexSha256))
+            {
+                byte[] expected = Convert.FromHexString(expectedHexSha256.Trim());
+                byte[] actual = SHA256.HashData(buffer);
+                if (actual.Length != expected.Length || !CryptographicOperations.FixedTimeEquals(actual, expected))
+                    return null;
+            }
+
+            return buffer;
         }
         catch
         {
-            return false;
+            return null;
         }
     }
 

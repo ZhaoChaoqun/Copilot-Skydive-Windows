@@ -167,17 +167,17 @@ public sealed class OnnxSpeakerEmbeddingBackend : ISpeakerEmbeddingBackend, IDis
         if ((Volatile.Read(ref _refAndFlags) & DisposedBit) != 0)
             return;
 
-        string? modelPath = null;
-        if (_inMemoryModelBytesForTesting is null)
+        byte[]? modelBytes = _inMemoryModelBytesForTesting;
+        if (modelBytes is null)
         {
-            modelPath = _modelPathResolver();
-            if (string.IsNullOrWhiteSpace(modelPath) || !Path.IsPathFullyQualified(modelPath) || !File.Exists(modelPath))
+            string? modelPath = _modelPathResolver();
+            if (string.IsNullOrWhiteSpace(modelPath) || !Path.IsPathFullyQualified(modelPath))
                 return;
-            if (!string.IsNullOrWhiteSpace(_expectedSha256) &&
-                !SpeakerModelPaths.VerifyFileSha256(modelPath, _expectedSha256))
-            {
+            // P1 #1: Read ONCE (bounded) and SHA-256 verify the EXACT in-memory byte[] passed to CreateSessionFromArray
+            // so concurrent file replacement between verify and load is impossible!
+            modelBytes = SpeakerModelPaths.TryReadVerifiedBytes(modelPath, _expectedSha256);
+            if (modelBytes is null || modelBytes.Length == 0)
                 return;
-            }
         }
 
         OnnxRuntimeNativeApi? api = OnnxRuntimeNativeApi.TryLoadSystemInbox();
@@ -227,37 +227,26 @@ public sealed class OnnxSpeakerEmbeddingBackend : ISpeakerEmbeddingBackend, IDis
             _ = api.CheckAndReleaseStatus(api.DisableMemPattern(opts));
             _ = api.CheckAndReleaseStatus(api.SetSessionGraphOptimizationLevel(opts, OnnxRuntimeNativeApi.OrtGraphOptAll));
 
-            if (_inMemoryModelBytesForTesting is { Length: > 0 } rawModel)
+            GCHandle pinnedModel = GCHandle.Alloc(modelBytes, GCHandleType.Pinned);
+            try
             {
-                GCHandle pinnedModel = GCHandle.Alloc(rawModel, GCHandleType.Pinned);
-                try
-                {
-                    if (!CheckOrt(api.CreateSessionFromArray(
-                            env,
-                            pinnedModel.AddrOfPinnedObject(),
-                            (nuint)rawModel.Length,
-                            opts,
-                            out session), "CreateSessionFromArray") ||
-                        session == nint.Zero)
-                    {
-                        return;
-                    }
-                }
-                finally
-                {
-                    pinnedModel.Free();
-                }
-            }
-            else
-            {
-                if (!CheckOrt(api.CreateSession(env, modelPath!, opts, out session), "CreateSession") ||
+                if (!CheckOrt(api.CreateSessionFromArray(
+                        env,
+                        pinnedModel.AddrOfPinnedObject(),
+                        (nuint)modelBytes.Length,
+                        opts,
+                        out session), "CreateSessionFromArray") ||
                     session == nint.Zero)
                 {
                     return;
                 }
             }
+            finally
+            {
+                pinnedModel.Free();
+            }
 
-            // SessionOptions is no longer needed once CreateSession returns — release immediately before publishing!
+            // SessionOptions is no longer needed once CreateSessionFromArray returns — release immediately before publishing!
             api.ReleaseSessionOptions(opts);
             opts = nint.Zero;
 

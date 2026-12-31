@@ -63,7 +63,12 @@ try {
         throw "SHA-256 verification failed! Expected $ExpectedSha256, got $actualHash"
     }
 
-    [System.IO.File]::Move($tempPath, $targetPath, $true)
+    # Compatible with both Windows PowerShell 5.1 (.NET Framework) and PowerShell 7+
+    if (Test-Path -LiteralPath $targetPath -PathType Leaf) {
+        [System.IO.File]::Replace($tempPath, $targetPath, $null)
+    } else {
+        [System.IO.File]::Move($tempPath, $targetPath)
+    }
     Write-Host "Installed and verified CAM++ v2 ONNX model:"
     Write-Host "  Path:   $targetPath"
     Write-Host "  SHA256: $actualHash"

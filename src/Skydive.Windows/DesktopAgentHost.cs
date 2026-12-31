@@ -1849,6 +1849,9 @@ public sealed class DesktopAgentHost : IDisposable
         AgentSession createdOrExisting;
         lock (_sync)
         {
+            // P1 #3: Strictly reject post-Dispose session/native-backend creation inside _sync
+            // (serialized atomically with Dispose's `_disposed = true` + backend detachment!).
+            ObjectDisposedException.ThrowIf(_disposed, this);
             if (_session != null) return _session;
 
             string telemetryDir = _qaIsolatedTelemetryDir ?? Path.Combine(
@@ -2252,8 +2255,14 @@ public sealed class DesktopAgentHost : IDisposable
 
     public void Dispose()
     {
-        if (_disposed) return;
-        _disposed = true;
+        OnnxSpeakerEmbeddingBackend? detachedOnnxBackend;
+        lock (_sync)
+        {
+            if (_disposed) return;
+            _disposed = true;
+            detachedOnnxBackend = _onnxSpeakerBackend;
+            _onnxSpeakerBackend = null;
+        }
         CancelAccessCheck();
         _onboarding.Dispose();
         if (_desktop is not null)
@@ -2279,7 +2288,7 @@ public sealed class DesktopAgentHost : IDisposable
         try { _voiceClient?.Dispose(); } catch { }
         try { _voiceCts?.Dispose(); } catch { }
         try { _speakerAudioTap?.Dispose(); } catch { }
-        try { _onnxSpeakerBackend?.Dispose(); } catch { }
+        try { detachedOnnxBackend?.Dispose(); } catch { }
         try { _dualRailClient?.Dispose(); } catch { }
         try { _voiceCuePlayer.Dispose(); } catch { }
         _partialTranscriptTracker.Reset(clearSpeechActive: true);
