@@ -1004,6 +1004,11 @@ public sealed class ScreenCaptureService : IDisposable
 
         try
         {
+            // Atomically consume any pending arrival signal upon acquiring `_captureLock`, BEFORE any
+            // early return or DrainAvailableFrames so: (1) early returns never spin-reschedule on unlock,
+            // and (2) any frame arriving while `_captureLock` is held sets the flag again for one clean follow-up.
+            Interlocked.Exchange(ref _faceTrackingFramePending, 0);
+
             if (Volatile.Read(ref _disposed) != 0 ||
                 Volatile.Read(ref _faceTrackingEnabledFlag) == 0 ||
                 IsCaptureBlocked?.Invoke() == true ||
@@ -1040,7 +1045,6 @@ public sealed class ScreenCaptureService : IDisposable
             }
 
             DrainAvailableFrames(_framePool, ref frame);
-            Volatile.Write(ref _faceTrackingFramePending, 0);
             if (frame is null)
             {
                 LastFaceSampleStatusForTesting = "pool_empty";
