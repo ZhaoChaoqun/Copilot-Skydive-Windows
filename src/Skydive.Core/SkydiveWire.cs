@@ -212,15 +212,15 @@ public sealed class SkydiveWireProtocol : IWireProtocol
             sb.AppendLine("- clear_highlights");
         if (enabled.Contains("label"))
         {
-            sb.AppendLine("- label X,Y [color ...] [style ...] [size N] [emphasized] [bg=off|glass|dark|white|<color>] [id ...] [canvas ...] : TEXT  (use \\n for line breaks and \\\\ for literal backslashes such as Windows paths)");
-            sb.AppendLine("- ink text1 [COLOR] [SIZE] X,Y [id NAME]:TEXT  (emit ONE `ink text1` for both single-line and multi-line answers/lists/summaries using escaped \\n; unnamed pills auto-dismiss after reading dwell or next turn, while named `id NAME` pills persist until `clear id NAME`. Use \\\\ for literal backslashes such as Windows paths; match pill contrast to backdrop: `ink text1 black` for white pill on dark windows, `ink text1 white` for black pill on light windows; `ink bg on [COLOR]` / `ink bg off` tints or hides the per-label pill)");
+            sb.AppendLine("- label X,Y [color ...] [style ...] [size N] [emphasized] [bg=off|glass|dark|white|<color>] [id ...] [canvas ...] [track=face] : TEXT  (use \\n for line breaks and \\\\ for literal backslashes such as Windows paths)");
+            sb.AppendLine("- ink text1 [COLOR] [SIZE] X,Y [id NAME] [track=face]:TEXT  (emit ONE `ink text1` for both single-line and multi-line answers/lists/summaries using escaped \\n; unnamed pills auto-dismiss after reading dwell or next turn, while named `id NAME` pills persist until `clear id NAME`. Use \\\\ for literal backslashes such as Windows paths; match pill contrast to backdrop: `ink text1 black` for white pill on dark windows, `ink text1 white` for black pill on light windows; `ink bg on [COLOR]` / `ink bg off` tints or hides the per-label pill)");
         }
         if (enabled.Contains("clear_labels"))
             sb.AppendLine("- clear_labels");
         if (enabled.Contains("draw_shape"))
         {
-            sb.AppendLine("- UI callouts & shapes: rect|box|fill x1,y1,x2,y2 [color fill w id group canvas] | circle cx cy r [color fill w id group] | arc cx cy r start end | line|arrow x1 y1 x2 y2 | polyline x1,y1 x2,y2 ...");
-            sb.AppendLine("- Freehand sketching (flowers, doodles, handwriting): pen|pen2..pen7 [color=...] [w=...] [@1..@10000] [group=...] [id=...] [canvas=...] x1,y1 x2,y2 ... (NEVER mix 'pen' with 'polyline' or 'line'; optional @SPEED is pt/s, default 800)");
+            sb.AppendLine("- UI callouts & shapes: rect|box|fill x1,y1,x2,y2 [color fill w id group canvas track=face] | circle cx cy r [color fill w id group track=face] | arc cx cy r start end [track=face] | line|arrow x1 y1 x2 y2 [track=face] | polyline x1,y1 x2,y2 ... [track=face]");
+            sb.AppendLine("- Freehand sketching (flowers, doodles, handwriting): pen|pen2..pen7 [color=...] [w=...] [@1..@10000] [group=...] [id=...] [canvas=...] [track=face] x1,y1 x2,y2 ... (NEVER mix 'pen' with 'polyline' or 'line'; optional @SPEED is pt/s, default 800; `track=face` follows moving on-screen faces on desktop overlays only, never on canvases)");
         }
         if (enabled.Contains("eraser"))
             sb.AppendLine("- eraser [w=N] x1,y1 ... | eraser <id|group>");
@@ -834,6 +834,7 @@ public sealed class SkydiveWireProtocol : IWireProtocol
         string? canvasId = null;
         double? speed = null;
         bool closed = false;
+        bool trackFace = false;
 
         for (int i = startIndex; i < tokens.Count; i++)
         {
@@ -856,7 +857,7 @@ public sealed class SkydiveWireProtocol : IWireProtocol
                 var (key, val, nextIndex) = ReadAttribute(tokens, i, verb);
                 i = nextIndex;
                 int beforeCount = points.Count;
-                ApplyShapeAttribute(verb, key, val, ref color, ref fill, ref strokeWidth, ref id, ref group, ref canvasId, ref closed, points);
+                ApplyShapeAttribute(verb, key, val, ref color, ref fill, ref strokeWidth, ref id, ref group, ref canvasId, ref closed, ref trackFace, points);
                 for (int p = beforeCount; p < points.Count; p++)
                     inkPoints.Add(new InkPoint(points[p].X, points[p].Y));
                 continue;
@@ -888,7 +889,8 @@ public sealed class SkydiveWireProtocol : IWireProtocol
             CanvasId: canvasId,
             Speed: speed,
             Gesture: gesture,
-            InkPoints: inkPoints);
+            InkPoints: inkPoints,
+            TrackFace: trackFace && string.IsNullOrWhiteSpace(canvasId));
     }
 
     private static EraserAction ParseInkEraser(string rest)
@@ -1105,7 +1107,8 @@ public sealed class SkydiveWireProtocol : IWireProtocol
         bool Emphasized,
         string? Background,
         string? Id,
-        string? CanvasId);
+        string? CanvasId,
+        bool TrackFace);
 
     private static ParsedInkText1Header ParseInkText1Header(
         string header,
@@ -1123,6 +1126,7 @@ public sealed class SkydiveWireProtocol : IWireProtocol
         string? bg = null;
         string? id = null;
         string? canvasId = null;
+        bool trackFace = false;
 
         for (int i = 0; i < tokens.Count; i++)
         {
@@ -1176,6 +1180,11 @@ public sealed class SkydiveWireProtocol : IWireProtocol
                 case "bg": bg = ValidateBackground(val, "ink text1 bg"); break;
                 case "id": id = RequireNonEmpty(val, "ink text1 id"); break;
                 case "canvas": canvasId = RequireNonEmpty(val, "ink text1 canvas"); break;
+                case "track": trackFace = ParseTrackFaceMode(val, "ink text1 track"); break;
+                case "track_face":
+                case "trackface":
+                    trackFace = ParseBool(val, "ink text1 track_face");
+                    break;
                 default: throw new AssistantException($"Unknown ink text1 option '{key}'.");
             }
         }
@@ -1189,7 +1198,7 @@ public sealed class SkydiveWireProtocol : IWireProtocol
             throw new AssistantException("ink text1 absolute coordinates are out of picture bounds.");
         }
 
-        return new ParsedInkText1Header(x.Value, y.Value, color, size, emphasized, bg, id, canvasId);
+        return new ParsedInkText1Header(x.Value, y.Value, color, size, emphasized, bg, id, canvasId, trackFace && string.IsNullOrWhiteSpace(canvasId));
     }
 
     /// <summary>
@@ -1268,7 +1277,8 @@ public sealed class SkydiveWireProtocol : IWireProtocol
             HasExplicitPixelSize: parsed.Size.HasValue,
             IsInkText: true,
             BackgroundEnabled: !string.Equals(parsed.Background, "off", StringComparison.OrdinalIgnoreCase),
-            ExplicitBackground: !string.IsNullOrWhiteSpace(parsed.Background) && !string.Equals(parsed.Background, "off", StringComparison.OrdinalIgnoreCase));
+            ExplicitBackground: !string.IsNullOrWhiteSpace(parsed.Background) && !string.Equals(parsed.Background, "off", StringComparison.OrdinalIgnoreCase),
+            TrackFace: parsed.TrackFace);
     }
 
     internal static string BuildUsageHint(string rawLine)
@@ -2141,8 +2151,9 @@ public sealed class SkydiveWireProtocol : IWireProtocol
 
         string? id = obj.TryGetProperty("id", out var idProp) && idProp.ValueKind == JsonValueKind.String ? RequireNonEmpty(idProp.GetString()!, "polyline id") : null;
         string? canvasId = ParseStrictJsonCanvasId(obj, ["canvas", "canvas_id", "canvasID"]);
+        bool trackFace = ParseOptionalJsonTrackFace(obj, "polyline") && string.IsNullOrWhiteSpace(canvasId);
         return new WireCommand(lineIndex, json, "draw_shape",
-            new DrawShapeAction("polyline", points, Color: stroke ?? color, Fill: fill, StrokeWidth: strokeWidth, Id: id, CanvasId: canvasId));
+            new DrawShapeAction("polyline", points, Color: stroke ?? color, Fill: fill, StrokeWidth: strokeWidth, Id: id, CanvasId: canvasId, TrackFace: trackFace));
     }
 
     private static WireCommand ParseAppActionCircle(JsonElement obj, string json, int lineIndex)
@@ -2161,8 +2172,9 @@ public sealed class SkydiveWireProtocol : IWireProtocol
             throw new AssistantException("circle width must be positive.");
         string? id = obj.TryGetProperty("id", out var idProp) && idProp.ValueKind == JsonValueKind.String ? RequireNonEmpty(idProp.GetString()!, "circle id") : null;
         string? canvasId = ParseStrictJsonCanvasId(obj, ["canvas", "canvas_id", "canvasID"]);
+        bool trackFace = ParseOptionalJsonTrackFace(obj, "circle") && string.IsNullOrWhiteSpace(canvasId);
         return new WireCommand(lineIndex, json, "draw_shape",
-            new DrawShapeAction("circle", [(cx.Value, cy.Value)], Radius: r.Value, Color: stroke ?? color, Fill: fill, StrokeWidth: strokeWidth, Id: id, CanvasId: canvasId));
+            new DrawShapeAction("circle", [(cx.Value, cy.Value)], Radius: r.Value, Color: stroke ?? color, Fill: fill, StrokeWidth: strokeWidth, Id: id, CanvasId: canvasId, TrackFace: trackFace));
     }
 
     private static WriteClipboardAction ParseWriteClipboard(string rest)
@@ -2420,6 +2432,7 @@ public sealed class SkydiveWireProtocol : IWireProtocol
         string? bg = null;
         string? id = null;
         string? canvasId = null;
+        bool trackFace = false;
 
         for (int i = idx; i < tokens.Count; i++)
         {
@@ -2435,7 +2448,7 @@ public sealed class SkydiveWireProtocol : IWireProtocol
                 color = t;
                 continue;
             }
-            if (!t.Contains('=') && !IsKnownAttributeStart(tokens, i, ["color", "style", "size", "emphasized", "bold", "bg", "id", "canvas"]) && color is null)
+            if (!t.Contains('=') && !IsKnownAttributeStart(tokens, i, ["color", "style", "size", "emphasized", "bold", "bg", "id", "canvas", "track", "track_face", "trackface"]) && color is null)
             {
                 color = RequireValidColor(t, null, "label");
                 continue;
@@ -2455,6 +2468,11 @@ public sealed class SkydiveWireProtocol : IWireProtocol
                 case "bg": bg = ValidateBackground(val, "label bg"); break;
                 case "id": id = RequireNonEmpty(val, "label id"); break;
                 case "canvas": canvasId = RequireNonEmpty(val, "label canvas"); break;
+                case "track": trackFace = ParseTrackFaceMode(val, "label track"); break;
+                case "track_face":
+                case "trackface":
+                    trackFace = ParseBool(val, "label track_face");
+                    break;
                 default: throw new AssistantException($"Unknown label option '{key}'.");
             }
         }
@@ -2465,7 +2483,8 @@ public sealed class SkydiveWireProtocol : IWireProtocol
             HasExplicitPixelSize: hasExplicitPixelSize,
             IsInkText: false,
             BackgroundEnabled: !string.Equals(bg, "off", StringComparison.OrdinalIgnoreCase),
-            ExplicitBackground: !string.IsNullOrWhiteSpace(bg) && !string.Equals(bg, "off", StringComparison.OrdinalIgnoreCase));
+            ExplicitBackground: !string.IsNullOrWhiteSpace(bg) && !string.Equals(bg, "off", StringComparison.OrdinalIgnoreCase),
+            TrackFace: trackFace && string.IsNullOrWhiteSpace(canvasId));
     }
 
     private static bool IsBareColorToken(string token) =>
@@ -2640,7 +2659,8 @@ public sealed class SkydiveWireProtocol : IWireProtocol
         "w", "width", "line_width", "stroke_width", "thickness", "size", "line",
         "id", "shape_id", "group", "group_id", "canvas", "canvas_id",
         "closed", "points", "smooth", "fill_opacity", "opacity", "alpha",
-        "label", "style", "cap", "join", "dash"
+        "label", "style", "cap", "join", "dash",
+        "track", "track_face", "trackface"
     };
 
     private static DrawShapeAction ParsePen(string verb, string rest)
@@ -2658,6 +2678,7 @@ public sealed class SkydiveWireProtocol : IWireProtocol
         string? canvasId = null;
         double? speed = null;
         bool closed = false;
+        bool trackFace = false;
 
         for (int i = 0; i < tokens.Count; i++)
         {
@@ -2678,7 +2699,7 @@ public sealed class SkydiveWireProtocol : IWireProtocol
             {
                 var (key, val, nextIndex) = ReadAttribute(tokens, i, verb);
                 i = nextIndex;
-                ApplyShapeAttribute(verb, key, val, ref color, ref fill, ref strokeWidth, ref id, ref group, ref canvasId, ref closed, points);
+                ApplyShapeAttribute(verb, key, val, ref color, ref fill, ref strokeWidth, ref id, ref group, ref canvasId, ref closed, ref trackFace, points);
                 continue;
             }
 
@@ -2692,7 +2713,7 @@ public sealed class SkydiveWireProtocol : IWireProtocol
         if (closed && points.Count >= 3 && points[0] != points[^1])
             points.Add(points[0]);
 
-        return new DrawShapeAction(verb, points, Color: color, Fill: fill, StrokeWidth: strokeWidth, Id: id, Group: group, CanvasId: canvasId, Speed: speed);
+        return new DrawShapeAction(verb, points, Color: color, Fill: fill, StrokeWidth: strokeWidth, Id: id, Group: group, CanvasId: canvasId, Speed: speed, TrackFace: trackFace && string.IsNullOrWhiteSpace(canvasId));
     }
 
     private static bool TryParseInkSpeedToken(string token, out double speed)
@@ -2796,6 +2817,7 @@ public sealed class SkydiveWireProtocol : IWireProtocol
         string? canvasId = null;
 
         bool closed = false;
+        bool trackFace = false;
         for (int i = consumed; i < tokens.Count; i++)
         {
             if (!tokens[i].WasQuoted && TryConsumeBareShapeToken(tokens[i].Text, true, ref color, ref strokeWidth, ref closed))
@@ -2807,13 +2829,13 @@ public sealed class SkydiveWireProtocol : IWireProtocol
             }
             var (key, val, nextIndex) = ReadAttribute(tokens, i, verb);
             i = nextIndex;
-            ApplyShapeAttribute(verb, key, val, ref color, ref fill, ref strokeWidth, ref id, ref group, ref canvasId, ref closed);
+            ApplyShapeAttribute(verb, key, val, ref color, ref fill, ref strokeWidth, ref id, ref group, ref canvasId, ref closed, ref trackFace);
         }
 
         if (verb == "fill" && fill is null && color is not null)
             fill = color;
 
-        return new DrawShapeAction(verb, [(x1, y1), (x2, y2)], Color: color, Fill: fill, StrokeWidth: strokeWidth, Id: id, Group: group, CanvasId: canvasId);
+        return new DrawShapeAction(verb, [(x1, y1), (x2, y2)], Color: color, Fill: fill, StrokeWidth: strokeWidth, Id: id, Group: group, CanvasId: canvasId, TrackFace: trackFace && string.IsNullOrWhiteSpace(canvasId));
     }
 
     private static DrawShapeAction ParseCircle(string rest)
@@ -2859,6 +2881,7 @@ public sealed class SkydiveWireProtocol : IWireProtocol
         string? canvasId = null;
 
         bool closed = false;
+        bool trackFace = false;
         for (int i = consumed; i < tokens.Count; i++)
         {
             if (!tokens[i].WasQuoted && TryConsumeBareShapeToken(tokens[i].Text, true, ref color, ref strokeWidth, ref closed))
@@ -2870,10 +2893,10 @@ public sealed class SkydiveWireProtocol : IWireProtocol
             }
             var (key, val, nextIndex) = ReadAttribute(tokens, i, "circle");
             i = nextIndex;
-            ApplyShapeAttribute("circle", key, val, ref color, ref fill, ref strokeWidth, ref id, ref group, ref canvasId, ref closed);
+            ApplyShapeAttribute("circle", key, val, ref color, ref fill, ref strokeWidth, ref id, ref group, ref canvasId, ref closed, ref trackFace);
         }
 
-        return new DrawShapeAction("circle", [(cx, cy)], Radius: r, Color: color, Fill: fill, StrokeWidth: strokeWidth, Id: id, Group: group, CanvasId: canvasId);
+        return new DrawShapeAction("circle", [(cx, cy)], Radius: r, Color: color, Fill: fill, StrokeWidth: strokeWidth, Id: id, Group: group, CanvasId: canvasId, TrackFace: trackFace && string.IsNullOrWhiteSpace(canvasId));
     }
 
     private static DrawShapeAction ParseArc(string rest)
@@ -2915,6 +2938,7 @@ public sealed class SkydiveWireProtocol : IWireProtocol
         string? canvasId = null;
 
         bool closed = false;
+        bool trackFace = false;
         for (int i = consumed; i < tokens.Count; i++)
         {
             if (!tokens[i].WasQuoted && TryConsumeBareShapeToken(tokens[i].Text, true, ref color, ref strokeWidth, ref closed))
@@ -2926,10 +2950,10 @@ public sealed class SkydiveWireProtocol : IWireProtocol
             }
             var (key, val, nextIndex) = ReadAttribute(tokens, i, "arc");
             i = nextIndex;
-            ApplyShapeAttribute("arc", key, val, ref color, ref fill, ref strokeWidth, ref id, ref group, ref canvasId, ref closed);
+            ApplyShapeAttribute("arc", key, val, ref color, ref fill, ref strokeWidth, ref id, ref group, ref canvasId, ref closed, ref trackFace);
         }
 
-        return new DrawShapeAction("arc", [(cx, cy)], Radius: r, StartAngle: start, EndAngle: end, Color: color, Fill: fill, StrokeWidth: strokeWidth, Id: id, Group: group, CanvasId: canvasId);
+        return new DrawShapeAction("arc", [(cx, cy)], Radius: r, StartAngle: start, EndAngle: end, Color: color, Fill: fill, StrokeWidth: strokeWidth, Id: id, Group: group, CanvasId: canvasId, TrackFace: trackFace && string.IsNullOrWhiteSpace(canvasId));
     }
 
     private static DrawShapeAction ParseLineShape(string verb, string rest)
@@ -2977,6 +3001,7 @@ public sealed class SkydiveWireProtocol : IWireProtocol
         string? canvasId = null;
 
         bool closed = false;
+        bool trackFace = false;
         for (int i = consumed; i < tokens.Count; i++)
         {
             if (!tokens[i].WasQuoted && TryConsumeBareShapeToken(tokens[i].Text, true, ref color, ref strokeWidth, ref closed))
@@ -2988,10 +3013,10 @@ public sealed class SkydiveWireProtocol : IWireProtocol
             }
             var (key, val, nextIndex) = ReadAttribute(tokens, i, verb);
             i = nextIndex;
-            ApplyShapeAttribute(verb, key, val, ref color, ref fill, ref strokeWidth, ref id, ref group, ref canvasId, ref closed);
+            ApplyShapeAttribute(verb, key, val, ref color, ref fill, ref strokeWidth, ref id, ref group, ref canvasId, ref closed, ref trackFace);
         }
 
-        return new DrawShapeAction(verb, [(x1, y1), (x2, y2)], Color: color, Fill: fill, StrokeWidth: strokeWidth, Id: id, Group: group, CanvasId: canvasId);
+        return new DrawShapeAction(verb, [(x1, y1), (x2, y2)], Color: color, Fill: fill, StrokeWidth: strokeWidth, Id: id, Group: group, CanvasId: canvasId, TrackFace: trackFace && string.IsNullOrWhiteSpace(canvasId));
     }
 
     private static DrawShapeAction ParsePolyline(string rest)
@@ -3009,6 +3034,7 @@ public sealed class SkydiveWireProtocol : IWireProtocol
         string? canvasId = null;
 
         bool closed = false;
+        bool trackFace = false;
         for (int i = 0; i < tokens.Count; i++)
         {
             string tok = tokens[i].Text;
@@ -3022,7 +3048,7 @@ public sealed class SkydiveWireProtocol : IWireProtocol
             {
                 var (key, val, nextIndex) = ReadAttribute(tokens, i, "polyline");
                 i = nextIndex;
-                ApplyShapeAttribute("polyline", key, val, ref color, ref fill, ref strokeWidth, ref id, ref group, ref canvasId, ref closed, points);
+                ApplyShapeAttribute("polyline", key, val, ref color, ref fill, ref strokeWidth, ref id, ref group, ref canvasId, ref closed, ref trackFace, points);
                 continue;
             }
 
@@ -3044,7 +3070,7 @@ public sealed class SkydiveWireProtocol : IWireProtocol
         if (closed && points.Count >= 3 && points[0] != points[^1])
             points.Add(points[0]);
 
-        return new DrawShapeAction("polyline", points, Color: color, Fill: fill, StrokeWidth: strokeWidth, Id: id, Group: group, CanvasId: canvasId);
+        return new DrawShapeAction("polyline", points, Color: color, Fill: fill, StrokeWidth: strokeWidth, Id: id, Group: group, CanvasId: canvasId, TrackFace: trackFace && string.IsNullOrWhiteSpace(canvasId));
     }
 
     private static bool TryConsumePointToken(string token, List<(double X, double Y)> points)
@@ -3115,6 +3141,43 @@ public sealed class SkydiveWireProtocol : IWireProtocol
         return false;
     }
 
+    private static bool ParseTrackFaceMode(string raw, string context)
+    {
+        string normalized = RequireNonEmpty(raw, context).Trim().ToLowerInvariant();
+        return normalized switch
+        {
+            "face" => true,
+            "none" or "off" or "false" or "0" => false,
+            _ => throw new AssistantException($"Unsupported {context} value '{raw}'. Use track=face or track=none.")
+        };
+    }
+
+    private static bool ParseOptionalJsonTrackFace(JsonElement obj, string verb)
+    {
+        if (obj.TryGetProperty("track_face", out var tf1))
+            return ParseJsonTrackBool(tf1, $"{verb} track_face");
+        if (obj.TryGetProperty("trackFace", out var tf2))
+            return ParseJsonTrackBool(tf2, $"{verb} trackFace");
+        if (obj.TryGetProperty("track", out var trackProp))
+        {
+            return trackProp.ValueKind switch
+            {
+                JsonValueKind.String => ParseTrackFaceMode(trackProp.GetString() ?? string.Empty, $"{verb} track"),
+                JsonValueKind.Null => false,
+                _ => throw new AssistantException($"{verb} track must be \"face\" or \"none\".")
+            };
+        }
+        return false;
+    }
+
+    private static bool ParseJsonTrackBool(JsonElement prop, string context) => prop.ValueKind switch
+    {
+        JsonValueKind.True => true,
+        JsonValueKind.False or JsonValueKind.Null => false,
+        JsonValueKind.String => ParseBool(prop.GetString() ?? string.Empty, context),
+        _ => throw new AssistantException($"{context} must be a boolean.")
+    };
+
     private static void ApplyShapeAttribute(
         string verb,
         string key,
@@ -3126,6 +3189,7 @@ public sealed class SkydiveWireProtocol : IWireProtocol
         ref string? group,
         ref string? canvasId,
         ref bool closed,
+        ref bool trackFace,
         List<(double X, double Y)>? points = null)
     {
         switch (key)
@@ -3170,6 +3234,13 @@ public sealed class SkydiveWireProtocol : IWireProtocol
                 break;
             case "closed":
                 closed = ParseBool(val, verb + " closed");
+                break;
+            case "track":
+                trackFace = ParseTrackFaceMode(val, verb + " track");
+                break;
+            case "track_face":
+            case "trackface":
+                trackFace = ParseBool(val, verb + " track_face");
                 break;
             case "points":
                 if (points != null)
@@ -4268,7 +4339,8 @@ public sealed class SkydiveWireProtocol : IWireProtocol
                 Emphasized: parsed.Emphasized,
                 Background: parsed.Background,
                 Id: parsed.Id,
-                CanvasId: parsed.CanvasId);
+                CanvasId: parsed.CanvasId,
+                TrackFace: parsed.TrackFace);
         }
         catch (AssistantException)
         {

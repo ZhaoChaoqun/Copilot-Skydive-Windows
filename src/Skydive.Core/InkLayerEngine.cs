@@ -15,7 +15,8 @@ public sealed record InkTextRecord(
     int? OwnerPid = null,
     string? PersistentName = null,
     OverlayRect? PhysicalBounds = null,
-    string? FrameSpaceKey = null)
+    string? FrameSpaceKey = null,
+    bool TrackFace = false)
 {
     public string SyncId => FormatSyncId(Id);
 
@@ -45,7 +46,8 @@ public sealed record InkStrokeRecord(
     string? Group = null,
     string? CanvasId = null,
     double? Speed = null,
-    int? OwnerPid = null)
+    int? OwnerPid = null,
+    bool TrackFace = false)
 {
     /// <summary>Stable per-stroke instance identity preserved across Down/Move/Up/Seal and distinct across same-ID replacements.</summary>
     public Guid InstanceId { get; init; } = Guid.NewGuid();
@@ -108,7 +110,8 @@ public sealed record InkCommandRequest(
     string? Id = null,
     string? Group = null,
     string? CanvasId = null,
-    int? OwnerPid = null);
+    int? OwnerPid = null,
+    bool TrackFace = false);
 
 public sealed record InkExecutionOutcome(
     string Summary,
@@ -403,7 +406,8 @@ public sealed class InkLayerEngine
         int? ownerPid = null,
         string? persistentName = null,
         OverlayRect? physicalBounds = null,
-        string? frameSpaceKey = null)
+        string? frameSpaceKey = null,
+        bool trackFace = false)
     {
         lock (_gate)
         {
@@ -411,6 +415,7 @@ public sealed class InkLayerEngine
             var state = GetStateLocked();
             var anchor = ValidatePointLocked(x, y);
             var bg = ResolveText1BackgroundLocked(color, explicitBackground, state);
+            string? resolvedCanvasId = string.IsNullOrWhiteSpace(explicitCanvasId) ? null : explicitCanvasId.Trim();
             var entry = new InkTextRecord(
                 Id: id,
                 AnchorX: anchor.X,
@@ -421,12 +426,13 @@ public sealed class InkLayerEngine
                 BackgroundEnabled: bg.Enabled,
                 BackgroundColor: bg.Color,
                 ExplicitBackground: bg.Explicit,
-                CanvasId: string.IsNullOrWhiteSpace(explicitCanvasId) ? null : explicitCanvasId.Trim(),
+                CanvasId: resolvedCanvasId,
                 IsStreaming: true,
                 OwnerPid: ownerPid,
                 PersistentName: persistentName,
                 PhysicalBounds: physicalBounds,
-                FrameSpaceKey: frameSpaceKey);
+                FrameSpaceKey: frameSpaceKey,
+                TrackFace: trackFace && resolvedCanvasId is null);
 
             int newCanvasIndex = FindCanvasIndex(canvasFrames, anchor.X, anchor.Y);
             if (!_stashedTextsByStreamingId.TryGetValue(display, out var displayStash))
@@ -492,7 +498,8 @@ public sealed class InkLayerEngine
         string? explicitCanvasId = null,
         string? explicitBackground = null,
         OverlayRect? physicalBounds = null,
-        string? frameSpaceKey = null)
+        string? frameSpaceKey = null,
+        bool? trackFace = null)
     {
         lock (_gate)
         {
@@ -515,7 +522,8 @@ public sealed class InkLayerEngine
                     ownerPid: preview?.OwnerPid,
                     persistentName: preview?.PersistentName,
                     physicalBounds: physicalBounds,
-                    frameSpaceKey: frameSpaceKey);
+                    frameSpaceKey: frameSpaceKey,
+                    trackFace: trackFace ?? preview?.TrackFace ?? false);
                 if (_stashedTextsByStreamingId.TryGetValue(display, out var stashMap))
                 {
                     if (stashMap.Remove(id, out var stashedList) && stashedList is { Count: > 0 })
@@ -561,7 +569,8 @@ public sealed class InkLayerEngine
         int? ownerPid = null,
         string? persistentName = null,
         OverlayRect? physicalBounds = null,
-        string? frameSpaceKey = null)
+        string? frameSpaceKey = null,
+        bool trackFace = false)
     {
         lock (_gate)
         {
@@ -580,7 +589,8 @@ public sealed class InkLayerEngine
                 ownerPid: ownerPid,
                 persistentName: persistentName,
                 physicalBounds: physicalBounds,
-                frameSpaceKey: frameSpaceKey);
+                frameSpaceKey: frameSpaceKey,
+                trackFace: trackFace);
         }
     }
 
@@ -1056,7 +1066,8 @@ public sealed class InkLayerEngine
         int? ownerPid = null,
         string? persistentName = null,
         OverlayRect? physicalBounds = null,
-        string? frameSpaceKey = null)
+        string? frameSpaceKey = null,
+        bool trackFace = false)
     {
         string trimmed = (text ?? string.Empty).Trim();
         if (trimmed.Length == 0)
@@ -1065,6 +1076,7 @@ public sealed class InkLayerEngine
         var anchor = ValidatePointLocked(x, y);
         var bg = ResolveText1BackgroundLocked(color, explicitBackground, state);
         Guid resolvedId = existingId ?? Guid.NewGuid();
+        string? resolvedCanvasId = string.IsNullOrWhiteSpace(explicitCanvasId) ? null : explicitCanvasId.Trim();
         var entry = new InkTextRecord(
             Id: resolvedId,
             AnchorX: anchor.X,
@@ -1075,12 +1087,13 @@ public sealed class InkLayerEngine
             BackgroundEnabled: bg.Enabled,
             BackgroundColor: bg.Color,
             ExplicitBackground: bg.Explicit,
-            CanvasId: string.IsNullOrWhiteSpace(explicitCanvasId) ? null : explicitCanvasId.Trim(),
+            CanvasId: resolvedCanvasId,
             IsStreaming: false,
             OwnerPid: ownerPid,
             PersistentName: persistentName,
             PhysicalBounds: physicalBounds,
-            FrameSpaceKey: frameSpaceKey);
+            FrameSpaceKey: frameSpaceKey,
+            TrackFace: trackFace && resolvedCanvasId is null);
 
         int newCanvasIndex = FindCanvasIndex(canvasFrames, anchor.X, anchor.Y);
         state.Texts.RemoveAll(existing =>
@@ -1727,7 +1740,8 @@ public sealed class InkLayerEngine
                 string id = ResolveStrokeId(cmd.Id);
                 state.ActiveTool = cmd.Tool;
                 state.ActiveStrokePoints = resolved;
-                state.ActiveStroke = new InkStrokeRecord(id, cmd.Tool, resolved.ToArray(), cmd.Color, width, cmd.Group, cmd.CanvasId, cmd.Speed, cmd.OwnerPid);
+                bool trackFace = cmd.TrackFace && string.IsNullOrWhiteSpace(cmd.CanvasId);
+                state.ActiveStroke = new InkStrokeRecord(id, cmd.Tool, resolved.ToArray(), cmd.Color, width, cmd.Group, cmd.CanvasId, cmd.Speed, cmd.OwnerPid, trackFace);
                 state.Cursor = new InkPlatterCursorState(last.X, last.Y, cmd.Tool);
                 string countSuffix = resolved.Count > 1 ? $" ({resolved.Count} pts)" : string.Empty;
                 return new InkExecutionOutcome(

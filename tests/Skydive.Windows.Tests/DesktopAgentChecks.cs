@@ -2661,6 +2661,171 @@ internal static class DesktopAgentChecks
         RunV164FocusDispositionWindowsChecks();
         await RunV180PermissionsOnboardingAndLocalAccessChecksAsync(ct);
         await RunV181OnnxSpeakerEmbeddingBackendChecksAsync(ct);
+        await RunV183ScreenFaceAnchorTrackingChecksAsync(ct);
+    }
+
+    private static async Task RunV183ScreenFaceAnchorTrackingChecksAsync(CancellationToken ct)
+    {
+        // 1. Live Windows inbox WinRT FaceDetector + zero-32MiB Gray8 downscale check (no camera, no NuGet, no weights).
+        bool detectorSupported = WinRtScreenFaceDetector.IsSupported;
+        bool downscaleOk = false;
+        bool blankZeroFaces = false;
+        using (var detector = new WinRtScreenFaceDetector())
+        {
+            byte[] fullHdBgra = new byte[1920 * 1080 * 4];
+            for (int y = 0; y < 1080; y++)
+            {
+                for (int x = 0; x < 1920; x++)
+                {
+                    int i = (y * 1920 + x) * 4;
+                    byte v = (byte)((x * 255) / 1920);
+                    fullHdBgra[i] = v;
+                    fullHdBgra[i + 1] = v;
+                    fullHdBgra[i + 2] = v;
+                    fullHdBgra[i + 3] = 255;
+                }
+            }
+            using var writer = new Windows.Storage.Streams.DataWriter();
+            writer.WriteBytes(fullHdBgra);
+            using var fullHdBitmap = Windows.Graphics.Imaging.SoftwareBitmap.CreateCopyFromBuffer(
+                writer.DetachBuffer(),
+                Windows.Graphics.Imaging.BitmapPixelFormat.Bgra8,
+                1920,
+                1080,
+                Windows.Graphics.Imaging.BitmapAlphaMode.Ignore);
+            using var downscaled = WinRtScreenFaceDetector.DownscaleToGray8SoftwareBitmap(fullHdBitmap, 640);
+            downscaleOk = downscaled is { PixelWidth: 640, PixelHeight: 360, BitmapPixelFormat: Windows.Graphics.Imaging.BitmapPixelFormat.Gray8 };
+
+            if (detectorSupported && downscaled is not null)
+            {
+                using var blankPacket = new FaceTrackingFrameInput(
+                    (nint)0x8301, 640, 360, 1.0,
+                    WinRtScreenFaceDetector.CreateGray8SoftwareBitmap(new byte[640 * 360], 640, 360));
+                var blankFaces = await detector.DetectFacesAsync(blankPacket, ct);
+                blankZeroFaces = blankFaces.Count == 0;
+            }
+            else
+            {
+                blankZeroFaces = true;
+            }
+        }
+        Check(downscaleOk && blankZeroFaces,
+            $"v1.83 #141: inbox WinRT FaceDetector (supported={detectorSupported}) + 1080p->640x360 Gray8 downscale ({downscaleOk}) & blank-frame 0-face probe ({blankZeroFaces})");
+
+        // 2. End-to-end WPF OverlayPresenter + DesktopCanvasWindow + FaceAnchorTracker at negative-origin secondary monitor
+        //    (-1920, 0, 1920x1080) with 150% DPI scaling: verifies leaf TranslateTransform (no full rebuild),
+        //    streaming ink text1 + pen Down/Move/Up + canvas exclusion + #147 live-offset hover clustering + stale-X protection + 0-FPS dormancy!
+        nint negMonitor = (nint)0x8302;
+        var negBounds = new PixelRect(-1920, 0, 1920, 1080);
+        double simNow = 100.0;
+        IReadOnlyList<DetectedFaceObservation> simFaces = [];
+        int streamEnableCount = 0;
+        int streamDisableCount = 0;
+        bool streamRunning = false;
+
+        using var tracker = new FaceAnchorTracker(
+            detector: (_, _) => Task.FromResult(simFaces),
+            streamControl: (enabled, _, _) =>
+            {
+                streamRunning = enabled;
+                if (enabled) streamEnableCount++;
+                else streamDisableCount++;
+            },
+            nowProvider: () => simNow);
+
+        using var overlay = new OverlayPresenter(Dispatcher.CurrentDispatcher) { AnimateStrokes = false };
+        overlay.ConfigureFaceTrackingForTesting(tracker);
+        overlay.SetActiveDisplay(negMonitor);
+        overlay.SetActiveExternalAppPid(8300);
+        var canvasWin = overlay.EnsureCanvasForTesting();
+        canvasWin.ActiveDisplayBoundsPhysical = negBounds;
+        canvasWin.ActiveMonitorDpiScaleOverrideForTesting = 1.5;
+
+        var negFrame = new CapturedFrame(
+            183, DateTimeOffset.UtcNow, CreateSyntheticJpeg(1920, 1080), 1920, 1080,
+            negBounds, negMonitor, 8300, "VideoApp", "Meeting", false);
+        overlay.UpdateCoordinateSpace(negFrame);
+
+        // (a) Strictly 0-FPS before any track=face item (both explicit canvas= and implicit enclosing-canvas track=face MUST stay dormant).
+        await overlay.ApplyOverlayAsync(SkydiveWireProtocol.ParseLine("canvas open board1 \"Notes\" 20 20 220 180"), negFrame, ct);
+        await overlay.ApplyOverlayAsync(SkydiveWireProtocol.ParseLine("box 40,40,140,140 color=cyan id=cv_box canvas=board1 track=face"), negFrame, ct);
+        await overlay.ApplyOverlayAsync(SkydiveWireProtocol.ParseLine("ink text1 white 18 60,80 track=face:OnBoard"), negFrame, ct);
+        await overlay.ApplyOverlayAsync(SkydiveWireProtocol.ParseLine("box 700,400,820,520 color=gray id=neighbor"), negFrame, ct);
+        bool zeroIdleWithStaticAndCanvas = !tracker.IsTrackingActive && !streamRunning && streamEnableCount == 0;
+
+        // (b) 4 distinct desktop track=face annotations (box, label, streaming ink text1, pen Down/Move/Up) engage tracking!
+        await overlay.ApplyOverlayAsync(SkydiveWireProtocol.ParseLine("box 400,400,520,520 color=red id=face_box track=face"), negFrame, ct);
+        await overlay.ApplyOverlayAsync(SkydiveWireProtocol.ParseLine("label 1200,360 color=white id=face_lbl track=face : Alice"), negFrame, ct);
+        Guid streamId = Guid.NewGuid();
+        var preview = SkydiveWireProtocol.ParsePartialInkText1("ink text1 white 20 900,720 track=face:Bo")!;
+        overlay.ProjectStreamingInkText1(streamId, preview, negFrame);
+        await overlay.FinalizeStreamingInkText1Async(streamId, SkydiveWireProtocol.ParseLine("ink text1 white 20 900,720 track=face:Bob"), negFrame, ct);
+        await overlay.ApplyOverlayAsync(SkydiveWireProtocol.ParseLine("ink pen down color=orange id=face_pen track=face 1500,720"), negFrame, ct);
+        await overlay.ApplyOverlayAsync(SkydiveWireProtocol.ParseLine("ink pen move 1540,740"), negFrame, ct);
+        await overlay.ApplyOverlayAsync(SkydiveWireProtocol.ParseLine("ink pen up 1580,720"), negFrame, ct);
+
+        bool engagedDesktopFour = tracker.IsTrackingActive && streamRunning && tracker.ActiveAnchorCount == 4;
+
+        // (c) Initial lock onto 4 distinct faces matching the 4 desktop annotations (zero snap jump on lock).
+        simFaces =
+        [
+            new DetectedFaceObservation(0.19, 0.36, 0.10, 0.14), // Face 1 -> face_box (~0.24, 0.43)
+            new DetectedFaceObservation(0.58, 0.30, 0.10, 0.14), // Face 2 -> face_lbl (~0.63, 0.35)
+            new DetectedFaceObservation(0.43, 0.62, 0.10, 0.14), // Face 3 -> ink text1 (~0.48, 0.68)
+            new DetectedFaceObservation(0.75, 0.62, 0.10, 0.14)  // Face 4 -> face_pen (~0.80, 0.68)
+        ];
+        await tracker.ProcessIncomingFrameAsync(new FaceTrackingFrameInput(negMonitor, 640, 360, simNow), ct);
+
+        // Move Face 1 & Face 2 right by +0.11 norm (~+211px physical) over 6 frames so face_box moves adjacent to neighbor (700..820)!
+        for (int f = 1; f <= 6; f++)
+        {
+            simNow += 0.05;
+            simFaces =
+            [
+                new DetectedFaceObservation(0.19 + 0.11, 0.36, 0.10, 0.14),
+                new DetectedFaceObservation(0.58 + 0.11, 0.30, 0.10, 0.14),
+                new DetectedFaceObservation(0.43, 0.62, 0.10, 0.14),
+                new DetectedFaceObservation(0.75, 0.62, 0.10, 0.14)
+            ];
+            await tracker.ProcessIncomingFrameAsync(new FaceTrackingFrameInput(negMonitor, 640, 360, simNow), ct);
+        }
+        // Pump WPF Render-priority dispatcher queue so leaf TranslateTransforms apply.
+        await Dispatcher.CurrentDispatcher.InvokeAsync(() => { }, DispatcherPriority.Background);
+
+        var boxOffsetDip = canvasWin.GetRenderedShapeFaceOffsetDipForTesting("face_box");
+        var lblOffsetDip = canvasWin.GetRenderedLabelFaceOffsetDipForTesting("face_lbl");
+        bool leafOffsetsApplied = boxOffsetDip is { DxDip: > 60.0 } && lblOffsetDip is { DxDip: > 60.0 };
+
+        // (d) #147 live-offset hover clustering: face_box shifted near neighbor (700,400 -> physical -1220,400) merges into ONE cluster!
+        var liveShapeDescs = canvasWin.GetVisibleDesktopShapeDescriptorsForTesting();
+        var liveFaceBoxDesc = liveShapeDescs.FirstOrDefault(s => s.Id == "face_box");
+        var hitAtLivePos = liveFaceBoxDesc is not null
+            ? InkCloseHitTester.HitTest(
+                new OverlayPoint(liveFaceBoxDesc.ScreenBounds.Left + 5, liveFaceBoxDesc.ScreenBounds.MidY),
+                liveShapeDescs,
+                canvasWin.GetVisibleDesktopLabelDescriptorsForTesting(),
+                OverlayRect.FromPixelRect(negBounds),
+                scaleFactor: 1.5)
+            : null;
+        bool liveClusterMergedAtShiftedPos = hitAtLivePos is not null &&
+            hitAtLivePos.CanonicalIds.Contains("face_box", StringComparer.OrdinalIgnoreCase) &&
+            hitAtLivePos.CanonicalIds.Contains("neighbor", StringComparer.OrdinalIgnoreCase);
+
+        // (e) Stale-X protection: delete & redraw face_box with SAME ID -> clicking stale hitAtLivePos MUST NOT delete the new face_box!
+        await overlay.ApplyOverlayAsync(SkydiveWireProtocol.ParseLine("clear id face_box"), negFrame, ct);
+        await overlay.ApplyOverlayAsync(SkydiveWireProtocol.ParseLine("box 400,400,520,520 color=green id=face_box track=face"), negFrame, ct);
+        if (hitAtLivePos is not null)
+            canvasWin.InvokeHoverCloseShapeTargetForTesting(hitAtLivePos);
+        bool staleCloseRejected = canvasWin.GetShapeSnapshotsForTesting().Any(s => s.Id == "face_box");
+
+        // (f) Clearing desktop immediately drops to 0-FPS dormancy & clears offsets.
+        await overlay.ApplyOverlayAsync(SkydiveWireProtocol.ParseLine("clear"), negFrame, ct);
+        bool dormantAfterClear = !tracker.IsTrackingActive && !streamRunning && streamDisableCount >= 1 && tracker.ActiveAnchorCount == 0;
+
+        Check(
+            zeroIdleWithStaticAndCanvas && engagedDesktopFour && leafOffsetsApplied &&
+            liveClusterMergedAtShiftedPos && staleCloseRejected && dormantAfterClear,
+            $"v1.83 #141/#147 WPF E2E: zeroIdle={zeroIdleWithStaticAndCanvas}, engaged4={engagedDesktopFour}, leafDip=({boxOffsetDip?.DxDip:F1},{lblOffsetDip?.DxDip:F1}), liveCluster={liveClusterMergedAtShiftedPos}, staleXRejected={staleCloseRejected}, dormantAfterClear={dormantAfterClear}");
     }
 
     private static async Task RunV181OnnxSpeakerEmbeddingBackendChecksAsync(CancellationToken ct)

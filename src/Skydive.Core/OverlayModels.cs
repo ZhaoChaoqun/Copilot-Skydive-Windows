@@ -459,7 +459,7 @@ public sealed record InkCloseTarget(
     FloatingLabelSource? LabelSource = null,
     nint? DisplayHandle = null)
 {
-    internal IReadOnlyList<InkCloseShapeDescriptor> Members { get; init; } = [];
+    public IReadOnlyList<InkCloseShapeDescriptor> Members { get; init; } = [];
     internal int? TargetOwnerPid { get; init; }
     internal object? TargetInstance { get; init; }
     public int? OwnerPid => Members.Count > 0 ? Members[0].OwnerPid : TargetOwnerPid;
@@ -485,11 +485,13 @@ public sealed record InkCloseShapeDescriptor(
     double StrokeWidth = 2.0,
     InkCloseGeometry Geometry = InkCloseGeometry.Rectangle,
     bool IsFilled = false,
-    int? OwnerPid = null)
+    int? OwnerPid = null,
+    object? Instance = null)
 {
     public double StartAngle { get; init; }
     public double EndAngle { get; init; } = 180;
     internal bool IsPath => IsPenStroke || Geometry == InkCloseGeometry.Path;
+    internal object IdentityToken => Instance ?? this;
 }
 
 public sealed record InkClosePlatterDescriptor(
@@ -1761,13 +1763,32 @@ public static class InkCloseHitTester
         target.OwnerPid == l.OwnerPid &&
         (target.TargetInstance is null || ReferenceEquals(target.TargetInstance, l.Instance));
 
-    // WPF keeps a descriptor for the lifetime of one unchanged scene item. IDs alone cannot
-    // distinguish a removed and redrawn item from the item whose close button was shown.
-    private static bool SameShapeTarget(InkCloseTarget previous, InkCloseTarget live) =>
-        previous.Kind == live.Kind && previous.Key == live.Key && previous.DisplayHandle == live.DisplayHandle &&
-        previous.OwnerPid == live.OwnerPid &&
-        previous.CanonicalIds.SequenceEqual(live.CanonicalIds, StringComparer.OrdinalIgnoreCase) &&
-        previous.Members.SequenceEqual(live.Members, ReferenceEqualityComparer.Instance);
+    // WPF keeps a stable scene item instance for the lifetime of one unchanged drawing, even when
+    // live face-tracking produces fresh translated descriptors. Comparing stable item identity
+    // preserves hover target continuity while still rejecting removed-and-redrawn same-ID items.
+    private static bool SameShapeMemberIdentity(InkCloseShapeDescriptor a, InkCloseShapeDescriptor b) =>
+        ReferenceEquals(a.IdentityToken, b.IdentityToken);
+
+    private static bool SameShapeTarget(InkCloseTarget previous, InkCloseTarget live)
+    {
+        if (previous.Kind != live.Kind ||
+            previous.Key != live.Key ||
+            previous.DisplayHandle != live.DisplayHandle ||
+            previous.OwnerPid != live.OwnerPid ||
+            !previous.CanonicalIds.SequenceEqual(live.CanonicalIds, StringComparer.OrdinalIgnoreCase) ||
+            previous.Members.Count != live.Members.Count)
+        {
+            return false;
+        }
+
+        for (int i = 0; i < previous.Members.Count; i++)
+        {
+            if (!SameShapeMemberIdentity(previous.Members[i], live.Members[i]))
+                return false;
+        }
+
+        return true;
+    }
 
     public static bool IsSameTarget(InkCloseTarget a, InkCloseTarget b) =>
         a.Kind is InkCloseTargetKind.ShapeGroup or InkCloseTargetKind.InkCluster

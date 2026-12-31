@@ -155,14 +155,24 @@ internal sealed record LabelSceneItem(
     bool IsStreaming = false,
     string? PersistentName = null,
     bool HasAutoContrast = false,
-    Guid? InkId = null)
+    Guid? InkId = null,
+    bool TrackFace = false)
 {
     public FloatingLabelSource Source => IsInkText ? FloatingLabelSource.Ink : FloatingLabelSource.Drawing;
 
     public FloatingLabelSemanticKey SemanticKey =>
         FloatingLabelSemanticKey.Create(Source, Id, CanvasId, DisplayHandle, AttachedAppPid);
 
-    public InkCloseLabelDescriptor ToCloseDescriptor()
+    public FaceAnchorKey? FaceAnchorKey =>
+        TrackFace && CanvasId is null && DisplayHandle is { } dh && dh != 0
+            ? Skydive.Core.FaceAnchorKey.Create(
+                dh,
+                AttachedAppPid,
+                IsInkText ? FaceAnchorTargetKind.InkText : FaceAnchorTargetKind.DrawingLabel,
+                Id)
+            : null;
+
+    public InkCloseLabelDescriptor ToCloseDescriptor(double offsetX = 0.0, double offsetY = 0.0)
     {
         double baseSize = Style?.Trim().ToLowerInvariant() switch
         {
@@ -179,11 +189,13 @@ internal sealed record LabelSceneItem(
             _ => 17.0
         };
         double font = Size is > 0 && double.IsFinite(Size.Value) ? Math.Clamp(Size.Value, 8.0, 120.0) : baseSize;
+        double dx = double.IsFinite(offsetX) ? offsetX : 0.0;
+        double dy = double.IsFinite(offsetY) ? offsetY : 0.0;
         return new InkCloseLabelDescriptor(
             Id: Id,
             Text: Text,
-            AnchorX: X,
-            AnchorY: Y,
+            AnchorX: X + dx,
+            AnchorY: Y + dy,
             FontSize: font,
             BackgroundEnabled: BackgroundEnabled,
             AnchorTopLeft: true,
@@ -270,7 +282,8 @@ internal sealed class ShapeSceneItem(
     string? canvasId,
     nint? displayHandle = null,
     int? ownerPid = null,
-    InkStrokeRecord? sourceInkStroke = null)
+    InkStrokeRecord? sourceInkStroke = null,
+    bool trackFace = false)
 {
     public string Id { get; } = id;
     public string Kind { get; } = kind;
@@ -286,10 +299,22 @@ internal sealed class ShapeSceneItem(
     public nint? DisplayHandle { get; } = displayHandle;
     public int? OwnerPid { get; } = ownerPid;
     public InkStrokeRecord? SourceInkStroke { get; set; } = sourceInkStroke;
+    public bool TrackFace { get; } = trackFace && canvasId is null;
     public Guid? InkStrokeInstanceId => SourceInkStroke?.InstanceId;
     public long Revision { get; private set; } = 1;
     private InkCloseShapeDescriptor? _closeDescriptor;
     private double _closeScale;
+    private double _closeOffsetX;
+    private double _closeOffsetY;
+
+    public FaceAnchorKey? FaceAnchorKey =>
+        TrackFace && CanvasId is null && DisplayHandle is { } dh && dh != 0
+            ? Skydive.Core.FaceAnchorKey.Create(
+                dh,
+                OwnerPid,
+                IsPenStroke ? FaceAnchorTargetKind.InkStroke : FaceAnchorTargetKind.DrawingShape,
+                Id)
+            : null;
 
     public void MarkMutated()
     {
@@ -351,13 +376,24 @@ internal sealed class ShapeSceneItem(
             Math.Max(pad * 2.0, maxY - minY + pad * 2.0));
     }
 
-    public InkCloseShapeDescriptor ToCloseDescriptor(double dpiScale = 1.0)
+    public InkCloseShapeDescriptor ToCloseDescriptor(double dpiScale = 1.0, double offsetX = 0.0, double offsetY = 0.0)
     {
         double scale = double.IsFinite(dpiScale) && dpiScale > 0.0 ? dpiScale : 1.0;
-        if (_closeDescriptor is { } cached && cached.Group == Group && _closeScale == scale)
+        double dx = double.IsFinite(offsetX) ? offsetX : 0.0;
+        double dy = double.IsFinite(offsetY) ? offsetY : 0.0;
+        if (_closeDescriptor is { } cached &&
+            cached.Group == Group &&
+            _closeScale == scale &&
+            _closeOffsetX == dx &&
+            _closeOffsetY == dy)
+        {
             return cached;
+        }
 
-        var bounds = ComputeScreenBounds(scale);
+        var rawBounds = ComputeScreenBounds(scale);
+        var bounds = dx == 0.0 && dy == 0.0
+            ? rawBounds
+            : new OverlayRect(rawBounds.Left + dx, rawBounds.Top + dy, rawBounds.Width, rawBounds.Height);
         InkCloseGeometry geometry = Kind switch
         {
             "circle" or "ellipse" or "oval" => bounds.Width == bounds.Height ? InkCloseGeometry.Circle : InkCloseGeometry.Ellipse,
@@ -378,13 +414,15 @@ internal sealed class ShapeSceneItem(
             bool close = (filled || Kind == "polygon") && Points.Count >= 3 && Points[0] != Points[^1];
             path = new OverlayPoint[Points.Count + (close ? 1 : 0)];
             for (int i = 0; i < Points.Count; i++)
-                path[i] = new(Points[i].X, Points[i].Y);
+                path[i] = new(Points[i].X + dx, Points[i].Y + dy);
             if (close)
                 path[^1] = path[0];
         }
         _closeScale = scale;
+        _closeOffsetX = dx;
+        _closeOffsetY = dy;
         return _closeDescriptor = new InkCloseShapeDescriptor(Id, Group, bounds, DisplayHandle,
-            IsPenStroke, path, Math.Clamp(StrokeWidth, 1, 48) * scale, geometry, filled, OwnerPid)
+            IsPenStroke, path, Math.Clamp(StrokeWidth, 1, 48) * scale, geometry, filled, OwnerPid, Instance: this)
         {
             StartAngle = StartAngle ?? 0.0,
             EndAngle = EndAngle ?? 180.0

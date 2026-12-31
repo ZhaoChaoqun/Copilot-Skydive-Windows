@@ -35,7 +35,7 @@ internal static class Program
                 }
                 else if (args is ["--desktop-agent"])
                 {
-                    using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+                    using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(45));
                     await DesktopAgentChecks.RunAsync(limit.Token);
                 }
                 else

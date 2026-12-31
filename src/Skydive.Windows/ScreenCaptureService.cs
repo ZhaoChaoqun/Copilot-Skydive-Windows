@@ -73,11 +73,20 @@ public sealed class ScreenCaptureService : IDisposable
     private int _disposed;
     private int _pendingBlockedTeardown;
 
+    private readonly object _faceTrackingLock = new();
+    private int _faceTrackingEnabledFlag;
+    private nint _faceTrackingTargetHandle;
+    private Action<FaceTrackingFrameInput>? _faceTrackingCallback;
+    private double _lastFaceFrameSystemTime = double.NegativeInfinity;
+    private int _faceTrackingDispatchScheduled;
+
     public long JpegEncodeCount => Interlocked.Read(ref _jpegEncodeCount);
 
     internal event Action? AccessDenied;
+    internal event Action? FaceTrackingRevoked;
     internal Func<bool>? IsCaptureBlocked { get; set; }
     internal long DesktopRevision => Volatile.Read(ref _desktopRevision);
+    internal bool IsFaceTrackingTapActive => Volatile.Read(ref _faceTrackingEnabledFlag) != 0;
 
     internal static bool IsAccessDenied(Exception error) =>
         error is UnauthorizedAccessException or System.Security.SecurityException or
@@ -172,6 +181,7 @@ public sealed class ScreenCaptureService : IDisposable
         // right after a reader passed ReleaseCaptureLock's check before calling Release().
         if (IsCaptureBlocked?.Invoke() == true && Volatile.Read(ref _disposed) == 0)
         {
+            ClearFaceTrackingTap(notifyRevoked: true);
             if (_captureLock.Wait(0))
             {
                 ReleaseCaptureLock();
@@ -896,10 +906,237 @@ public sealed class ScreenCaptureService : IDisposable
         return combined;
     }
 
+    internal void SetFaceTrackingTap(bool enabled, nint targetDisplayHandle, Action<FaceTrackingFrameInput>? onFrame)
+    {
+        if (!enabled || targetDisplayHandle == 0 || onFrame is null ||
+            Volatile.Read(ref _disposed) != 0 || IsCaptureBlocked?.Invoke() == true)
+        {
+            ClearFaceTrackingTap(notifyRevoked: false);
+            return;
+        }
+
+        lock (_faceTrackingLock)
+        {
+            _faceTrackingTargetHandle = targetDisplayHandle;
+            _faceTrackingCallback = onFrame;
+            _lastFaceFrameSystemTime = double.NegativeInfinity;
+            Volatile.Write(ref _faceTrackingEnabledFlag, 1);
+        }
+
+        ScheduleFaceTrackingDispatch();
+    }
+
+    private void ClearFaceTrackingTap(bool notifyRevoked)
+    {
+        bool wasEnabled;
+        lock (_faceTrackingLock)
+        {
+            wasEnabled = Volatile.Read(ref _faceTrackingEnabledFlag) != 0;
+            Volatile.Write(ref _faceTrackingEnabledFlag, 0);
+            _faceTrackingTargetHandle = 0;
+            _faceTrackingCallback = null;
+            _lastFaceFrameSystemTime = double.NegativeInfinity;
+        }
+
+        if (notifyRevoked && wasEnabled)
+            FaceTrackingRevoked?.Invoke();
+    }
+
+    private void ScheduleFaceTrackingDispatch()
+    {
+        if (Volatile.Read(ref _faceTrackingEnabledFlag) == 0 || Volatile.Read(ref _disposed) != 0)
+            return;
+        if (Interlocked.Exchange(ref _faceTrackingDispatchScheduled, 1) != 0)
+            return;
+
+        _ = Task.Run(SampleFaceTrackingFrameAsync);
+    }
+
+    private async Task SampleFaceTrackingFrameAsync()
+    {
+        Volatile.Write(ref _faceTrackingDispatchScheduled, 0);
+
+        nint targetDisplay;
+        Action<FaceTrackingFrameInput>? callback;
+        double lastFrameTime;
+        lock (_faceTrackingLock)
+        {
+            if (Volatile.Read(ref _faceTrackingEnabledFlag) == 0 || _faceTrackingTargetHandle == 0 || _faceTrackingCallback is null)
+                return;
+            targetDisplay = _faceTrackingTargetHandle;
+            callback = _faceTrackingCallback;
+            lastFrameTime = _lastFaceFrameSystemTime;
+        }
+
+        if (Volatile.Read(ref _disposed) != 0 ||
+            IsCaptureBlocked?.Invoke() == true ||
+            HasPendingOverlayPublish?.Invoke() == true ||
+            !ActionGate.HasInteractiveDesktop())
+        {
+            if (IsCaptureBlocked?.Invoke() == true)
+                ClearFaceTrackingTap(notifyRevoked: true);
+            return;
+        }
+
+        // Foreground screenshot captures always win `_captureLock`.
+        if (!_captureLock.Wait(0))
+            return;
+
+        Direct3D11CaptureFrame? frame = null;
+        WinRtSoftwareBitmap? grayBitmap = null;
+        FaceTrackingFrameInput? packet = null;
+        Exception? denial = null;
+        long revision = DesktopRevision;
+
+        try
+        {
+            if (Volatile.Read(ref _disposed) != 0 ||
+                Volatile.Read(ref _faceTrackingEnabledFlag) == 0 ||
+                IsCaptureBlocked?.Invoke() == true ||
+                HasPendingOverlayPublish?.Invoke() == true ||
+                !ActionGate.HasInteractiveDesktop())
+            {
+                return;
+            }
+
+            CaptureTargetInfo target;
+            try
+            {
+                target = ResolveCaptureTarget();
+            }
+            catch (InvalidOperationException)
+            {
+                // Security screen, password manager, or invalid monitor — never fall back to GDI.
+                return;
+            }
+
+            if (!target.IsMonitor || target.MonitorHandle != targetDisplay)
+                return;
+
+            if (_framePool is null || _sessionClosed || !_activeTargetIsMonitor ||
+                _activeTargetHandle != targetDisplay || _poolRevision != revision)
+            {
+                StartWgcSessionLocked(target);
+                _poolRevision = revision;
+                return;
+            }
+
+            DrainAvailableFrames(_framePool, ref frame);
+            if (frame is null)
+                return;
+
+            var contentSize = frame.ContentSize;
+            if (contentSize.Width <= 0 || contentSize.Height <= 0)
+                return;
+
+            if (contentSize.Width != _poolSize.Width || contentSize.Height != _poolSize.Height)
+            {
+                _poolSize = contentSize;
+                _framePool.Recreate(_d3dDevice!, DirectXPixelFormat.B8G8R8A8UIntNormalized, 2, contentSize);
+                return;
+            }
+
+            double frameTime = frame.SystemRelativeTime.TotalSeconds;
+            if (frameTime <= lastFrameTime)
+                return;
+
+            lock (_signalLock)
+            {
+                // Consuming newer WGC damage invalidates cached pixels so normal captures never return stale bitmaps.
+                _cachedPixels = null;
+                VerifyDesktopRevision(revision, CancellationToken.None);
+            }
+
+            using var copied = await WinRtSoftwareBitmap.CreateCopyFromSurfaceAsync(frame.Surface)
+                .AsTask()
+                .ConfigureAwait(false);
+            grayBitmap = WinRtScreenFaceDetector.DownscaleToGray8SoftwareBitmap(
+                copied,
+                WinRtScreenFaceDetector.MaxDetectionWidth);
+
+            // Return D3D11 frame back to WGC pool immediately after copy+downscale.
+            frame.Dispose();
+            frame = null;
+
+            if (grayBitmap is null ||
+                revision != DesktopRevision ||
+                IsCaptureBlocked?.Invoke() == true ||
+                !ActionGate.HasInteractiveDesktop())
+            {
+                grayBitmap?.Dispose();
+                grayBitmap = null;
+                return;
+            }
+
+            lock (_faceTrackingLock)
+            {
+                if (Volatile.Read(ref _faceTrackingEnabledFlag) == 0 || _faceTrackingTargetHandle != targetDisplay)
+                {
+                    grayBitmap.Dispose();
+                    grayBitmap = null;
+                    return;
+                }
+                _lastFaceFrameSystemTime = frameTime;
+            }
+
+            packet = new FaceTrackingFrameInput(
+                displayHandle: targetDisplay,
+                width: grayBitmap.PixelWidth,
+                height: grayBitmap.PixelHeight,
+                timestampSeconds: StreamThumbnailBuffer.MonotonicNowSeconds(),
+                payload: grayBitmap,
+                captureRevision: revision);
+            grayBitmap = null; // Ownership transferred to packet.
+        }
+        catch (Exception ex) when (IsAccessDenied(ex))
+        {
+            RejectCaptureLocked();
+            denial = ex;
+        }
+        catch (COMException)
+        {
+            DisposeSessionLocked();
+        }
+        catch (InvalidOperationException)
+        {
+            // Session/desktop revision changed concurrently — drop stale frame cleanly.
+        }
+        finally
+        {
+            frame?.Dispose();
+            grayBitmap?.Dispose();
+            ReleaseCaptureLock();
+        }
+
+        if (denial is not null)
+        {
+            packet?.Dispose();
+            ClearFaceTrackingTap(notifyRevoked: true);
+            if (revision >= Volatile.Read(ref _sessionStartRevision))
+                AccessDenied?.Invoke();
+            return;
+        }
+
+        if (packet is not null)
+        {
+            if (Volatile.Read(ref _faceTrackingEnabledFlag) == 0 ||
+                DesktopRevision != packet.CaptureRevision ||
+                IsCaptureBlocked?.Invoke() == true)
+            {
+                packet.Dispose();
+                return;
+            }
+
+            callback(packet);
+        }
+    }
+
     public void Dispose()
     {
         if (Interlocked.Exchange(ref _disposed, 1) != 0)
             return;
+
+        ClearFaceTrackingTap(notifyRevoked: false);
 
         _captureLock.Wait();
         try
@@ -1346,6 +1583,7 @@ public sealed class ScreenCaptureService : IDisposable
 
     private void OnPoolFrameArrived(Direct3D11CaptureFramePool sender, object args)
     {
+        bool wakeFaceTracker;
         lock (_signalLock)
         {
             if (sender != _framePool || _sessionClosed)
@@ -1353,7 +1591,11 @@ public sealed class ScreenCaptureService : IDisposable
             _arrivedSeq++;
             _frameReadyTcs?.TrySetResult();
             _frameReadyTcs = null;
+            wakeFaceTracker = Volatile.Read(ref _faceTrackingEnabledFlag) != 0 && _activeTargetIsMonitor;
         }
+
+        if (wakeFaceTracker)
+            ScheduleFaceTrackingDispatch();
     }
 
     private void OnCaptureItemClosed(GraphicsCaptureItem sender, object args)
@@ -1679,7 +1921,7 @@ public sealed class ScreenCaptureService : IDisposable
         return jpeg;
     }
 
-    private static PixelRect GetMonitorBounds(nint hMonitor)
+    internal static PixelRect GetMonitorBounds(nint hMonitor)
     {
         if (hMonitor == 0)
             return default;

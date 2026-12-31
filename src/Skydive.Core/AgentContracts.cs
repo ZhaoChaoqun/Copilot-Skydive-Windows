@@ -149,7 +149,8 @@ public sealed record LabelAction(
     bool HasExplicitPixelSize = false,
     bool IsInkText = false,
     bool BackgroundEnabled = true,
-    bool ExplicitBackground = false) : WireAction;
+    bool ExplicitBackground = false,
+    bool TrackFace = false) : WireAction;
 public enum InkToolKind
 {
     Pen,
@@ -201,7 +202,8 @@ public sealed record DrawShapeAction(
     string? CanvasId = null,
     double? Speed = null,
     InkGestureKind Gesture = InkGestureKind.Stroke,
-    IReadOnlyList<InkPoint>? InkPoints = null) : WireAction;
+    IReadOnlyList<InkPoint>? InkPoints = null,
+    bool TrackFace = false) : WireAction;
 public sealed record EraserAction(
     IReadOnlyList<(double X, double Y)> Points,
     double Width = 18.0,
@@ -345,7 +347,8 @@ public sealed record PartialInkText1Preview(
     bool Emphasized = false,
     string? Background = null,
     string? Id = null,
-    string? CanvasId = null);
+    string? CanvasId = null,
+    bool TrackFace = false);
 
 public enum PartialLinePreviewKind
 {

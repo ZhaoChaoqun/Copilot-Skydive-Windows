@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Windows;
@@ -48,8 +49,15 @@ public sealed class DesktopCanvasWindow : Window
     private readonly KeyedLayerCache<GlassPlatterSemanticKey> _platterLayerCache = new();
     private readonly KeyedLayerCache<DrawnShapeSemanticKey> _shapeLayerCache = new();
     private readonly KeyedLayerCache<FloatingLabelSemanticKey> _labelLayerCache = new();
+    private readonly ConditionalWeakTable<UIElement, TranslateTransform> _faceTransforms = new();
+    private readonly Dictionary<FaceAnchorKey, (double Dx, double Dy)> _faceOffsetsPhys = [];
+    private bool _hasAnyAppliedFaceTransform;
+    private long _appliedFaceOffsetEpoch;
+    private string _lastReconciledFaceAnchorSignature = string.Empty;
     private long _persistentVisualRevision;
     private long _lastFlushedVisualRevision;
+
+    internal event Action<IReadOnlyList<FaceTrackedAnchorDescriptor>, FaceDisplayGeometry?>? FaceAnchorsChanged;
 
     private sealed class KeyedLayerCache<TKey> where TKey : notnull
     {
@@ -746,7 +754,8 @@ public sealed class DesktopCanvasWindow : Window
                 (replacing && label.PersistentName is not null))
                 return false;
 
-            var desc = label.ToCloseDescriptor();
+            var (ldx, ldy) = GetFaceOffsetPhysicalOnUi(label.FaceAnchorKey);
+            var desc = label.ToCloseDescriptor(ldx, ldy);
             var labelBounds = canvasId is null
                 ? InkCloseHitTester.EstimatedLabelBounds(desc, displayBounds, dpiScale, workArea, allPlatterRects)
                 : ResolveLabelLayoutPhysicalOnUi(label, m11, m22).EstimatedRect;
@@ -1235,14 +1244,34 @@ public sealed class DesktopCanvasWindow : Window
 
     private void OnInkCloseShapeGroupDismissedOnUi(InkCloseTarget target)
     {
+        var (m11, m22) = GetDeviceToDipScaleOnUi();
+        double dpiScale = SurfacePixelsPerDip(m11, m22);
+        var liveDescriptors = GetVisibleDesktopShapeDescriptorsOnUi();
+        if (!InkCloseHitTester.IsLiveShapeTarget(target, liveDescriptors, dpiScale))
+            return;
+
+        HashSet<ShapeSceneItem>? exactMembers = null;
+        if (target.Members.Count > 0 && target.Members.All(static m => m.Instance is ShapeSceneItem))
+        {
+            exactMembers = new HashSet<ShapeSceneItem>(ReferenceEqualityComparer.Instance);
+            foreach (var m in target.Members)
+                exactMembers.Add((ShapeSceneItem)m.Instance!);
+        }
+
         var ids = target.CanonicalIds.ToHashSet(StringComparer.OrdinalIgnoreCase);
-        bool Matches(ShapeSceneItem s) => s.CanvasId is null && s.DisplayHandle == target.DisplayHandle &&
+        bool MatchesLive(ShapeSceneItem s) =>
+            exactMembers is not null
+                ? exactMembers.Contains(s)
+                : s.CanvasId is null && s.DisplayHandle == target.DisplayHandle &&
+                  s.OwnerPid == target.OwnerPid && ids.Contains(s.Id);
+        bool MatchesHistory(ShapeSceneItem s) =>
+            s.CanvasId is null && s.DisplayHandle == target.DisplayHandle &&
             s.OwnerPid == target.OwnerPid && ids.Contains(s.Id);
-        int removedCommitted = _shapes.RemoveAll(Matches);
-        bool removedPreview = PrunePreviewShapesOnUi(Matches);
+        int removedCommitted = _shapes.RemoveAll(MatchesLive);
+        bool removedPreview = PrunePreviewShapesOnUi(MatchesLive);
         if (removedCommitted == 0 && !removedPreview)
             return;
-        PruneShapeHistoryOnUi(Matches);
+        PruneShapeHistoryOnUi(MatchesHistory);
         DesktopStrokesDismissed?.Invoke(target.DisplayHandle ?? 0, target.OwnerPid, ids, ids);
         CommitSceneChangeOnUi();
         ShapeGroupDismissedWithDisplay?.Invoke(ids, target.DisplayHandle);
@@ -1331,7 +1360,16 @@ public sealed class DesktopCanvasWindow : Window
         double dpiScale = SurfacePixelsPerDip(m11, m22);
         var reconciled = GetReconciledVisibleShapesOnUi();
         if (_previewShapesByKey.Count == 0)
-            return reconciled.Where(CanDismissShape).Select(s => s.ToCloseDescriptor(dpiScale)).ToArray();
+        {
+            return reconciled
+                .Where(CanDismissShape)
+                .Select(s =>
+                {
+                    var (dx, dy) = GetFaceOffsetPhysicalOnUi(s.FaceAnchorKey);
+                    return s.ToCloseDescriptor(dpiScale, dx, dy);
+                })
+                .ToArray();
+        }
 
         var result = new List<InkCloseShapeDescriptor>(reconciled.Count + _previewShapesByKey.Count);
         var seen = new HashSet<DrawnShapeSemanticKey>();
@@ -1340,12 +1378,18 @@ public sealed class DesktopCanvasWindow : Window
             seen.Add(shape.SemanticKey);
             var effective = _previewShapesByKey.TryGetValue(shape.SemanticKey, out var preview) ? preview : shape;
             if (CanDismissShape(effective))
-                result.Add(effective.ToCloseDescriptor(dpiScale));
+            {
+                var (dx, dy) = GetFaceOffsetPhysicalOnUi(effective.FaceAnchorKey);
+                result.Add(effective.ToCloseDescriptor(dpiScale, dx, dy));
+            }
         }
         foreach (var kv in _previewShapesByKey)
         {
             if (!seen.Contains(kv.Key) && CanDismissShape(kv.Value))
-                result.Add(kv.Value.ToCloseDescriptor(dpiScale));
+            {
+                var (dx, dy) = GetFaceOffsetPhysicalOnUi(kv.Value.FaceAnchorKey);
+                result.Add(kv.Value.ToCloseDescriptor(dpiScale, dx, dy));
+            }
         }
         return result;
     }
@@ -1356,7 +1400,11 @@ public sealed class DesktopCanvasWindow : Window
     private IReadOnlyList<InkCloseLabelDescriptor> GetVisibleDesktopLabelDescriptorsOnUi() =>
         GetReconciledVisibleLabelsOnUi()
             .Where(static l => string.IsNullOrWhiteSpace(l.CanvasId))
-            .Select(static l => l.ToCloseDescriptor())
+            .Select(l =>
+            {
+                var (dx, dy) = GetFaceOffsetPhysicalOnUi(l.FaceAnchorKey);
+                return l.ToCloseDescriptor(dx, dy);
+            })
             .ToArray();
 
     private IReadOnlyList<OverlayRect> GetVisibleDesktopPlatterRectsPhysicalOnUi() =>
@@ -1422,6 +1470,9 @@ public sealed class DesktopCanvasWindow : Window
         _armedEphemeralDismissDeadlineSec = null;
         _ephemeralInkDeadlines.Clear();
         _isDisposed = true;
+        _faceOffsetsPhys.Clear();
+        _lastReconciledFaceAnchorSignature = string.Empty;
+        FaceAnchorsChanged?.Invoke([], null);
         UninstallLeftClickHookOnUi();
         _inkCloseController.Dispose();
         _transientEffects.Dispose();
@@ -1587,7 +1638,8 @@ public sealed class DesktopCanvasWindow : Window
             IsStreaming: isStreaming,
             PersistentName: persistentName,
             HasAutoContrast: hasAutoContrast,
-            InkId: inkId);
+            InkId: inkId,
+            TrackFace: action.TrackFace && effectiveCanvasId is null);
 
         var discarded = new List<LabelSceneItem>();
         // PR #25 + #50: overlap replacement for `ink text1` entries using estimated picture-space pill bounds.
@@ -2202,7 +2254,8 @@ public sealed class DesktopCanvasWindow : Window
             canvasId,
             displayHandle: canvasId is null && _activeDisplayHandle != 0 ? _activeDisplayHandle : null,
             ownerPid: canvasId is null ? ownerPid : null,
-            sourceInkStroke: sourceInkStroke);
+            sourceInkStroke: sourceInkStroke,
+            trackFace: action.TrackFace && canvasId is null);
 
         if (isPreview)
         {
@@ -3184,7 +3237,11 @@ public sealed class DesktopCanvasWindow : Window
                 continue;
             if (!InScope(shape.CanvasId, shape.DisplayHandle, shape.OwnerPid))
                 continue;
-            if (IntersectsEraserStroke(shape, action.Points, radius))
+            var (dx, dy) = GetFaceOffsetPhysicalOnUi(shape.FaceAnchorKey);
+            IReadOnlyList<(double X, double Y)> effectiveEraserPts = dx == 0.0 && dy == 0.0
+                ? action.Points
+                : action.Points.Select(p => (p.X - dx, p.Y - dy)).ToArray();
+            if (IntersectsEraserStroke(shape, effectiveEraserPts, radius))
                 toRemove.Add(shape);
         }
 
@@ -3570,6 +3627,7 @@ public sealed class DesktopCanvasWindow : Window
                 Hide();
             if (persistentChanged && wasVisible)
                 Interlocked.Increment(ref _persistentVisualRevision);
+            ReconcileFaceAnchorsOnUi();
         }
         else
         {
@@ -3578,6 +3636,7 @@ public sealed class DesktopCanvasWindow : Window
             RenderPersistentSceneOnUi();
             if (persistentChanged)
                 Interlocked.Increment(ref _persistentVisualRevision);
+            ReconcileFaceAnchorsOnUi();
         }
 
         RenderTransientHighlightsOnUi();
@@ -3831,7 +3890,277 @@ public sealed class DesktopCanvasWindow : Window
         _cardLayer.Children.Clear();
         if (_cards.Any(IsCardVisible))
             RenderCardStack(m11, m22);
+
+        // 6. Apply live leaf face-tracking TranslateTransforms to retained shape & label elements.
+        ApplyAllFaceTransformsOnUi(m11, m22);
     }
+
+    private (double Dx, double Dy) GetFaceOffsetPhysicalOnUi(FaceAnchorKey? key) =>
+        key is { } k && _faceOffsetsPhys.TryGetValue(k, out var offset)
+            ? offset
+            : (0.0, 0.0);
+
+    private void ApplyLeafTranslateTransformOnUi(UIElement element, double dxDip, double dyDip)
+    {
+        if (_faceTransforms.TryGetValue(element, out var existing))
+        {
+            if (existing.X != dxDip) existing.X = dxDip;
+            if (existing.Y != dyDip) existing.Y = dyDip;
+            return;
+        }
+
+        if (dxDip == 0.0 && dyDip == 0.0)
+            return;
+
+        var tt = new TranslateTransform(dxDip, dyDip);
+        _faceTransforms.Add(element, tt);
+        _hasAnyAppliedFaceTransform = true;
+
+        var current = element.RenderTransform;
+        if (current is null || ReferenceEquals(current, Transform.Identity))
+        {
+            element.RenderTransform = tt;
+        }
+        else if (current is TransformGroup group && !group.IsFrozen)
+        {
+            group.Children.Add(tt);
+        }
+        else
+        {
+            var composed = new TransformGroup();
+            composed.Children.Add(current);
+            composed.Children.Add(tt);
+            element.RenderTransform = composed;
+        }
+    }
+
+    private void ApplyAllFaceTransformsOnUi(double m11, double m22)
+    {
+        if (_faceOffsetsPhys.Count == 0 && !_hasAnyAppliedFaceTransform)
+            return;
+
+        foreach (var shape in GetReconciledVisibleShapesOnUi())
+        {
+            var effective = _previewShapesByKey.TryGetValue(shape.SemanticKey, out var preview) ? preview : shape;
+            if (_shapeLayerCache.TryGetElement(effective.SemanticKey, out var el))
+            {
+                var (dx, dy) = GetFaceOffsetPhysicalOnUi(effective.FaceAnchorKey);
+                ApplyLeafTranslateTransformOnUi(el, dx * m11, dy * m22);
+            }
+        }
+
+        foreach (var kv in _previewShapesByKey)
+        {
+            if (_shapeLayerCache.TryGetElement(kv.Key, out var el))
+            {
+                var (dx, dy) = GetFaceOffsetPhysicalOnUi(kv.Value.FaceAnchorKey);
+                ApplyLeafTranslateTransformOnUi(el, dx * m11, dy * m22);
+            }
+        }
+
+        foreach (var label in GetReconciledVisibleLabelsOnUi())
+        {
+            if (_labelLayerCache.TryGetElement(label.SemanticKey, out var el))
+            {
+                var (dx, dy) = GetFaceOffsetPhysicalOnUi(label.FaceAnchorKey);
+                ApplyLeafTranslateTransformOnUi(el, dx * m11, dy * m22);
+            }
+        }
+    }
+
+    internal void ApplyFaceTrackingOffsetsOnUi(
+        IReadOnlyDictionary<FaceAnchorKey, (double Dx, double Dy)> offsets,
+        long epoch)
+    {
+        if (_isDisposed || Dispatcher.HasShutdownStarted || Dispatcher.HasShutdownFinished)
+            return;
+        if (epoch < _appliedFaceOffsetEpoch)
+            return;
+
+        _appliedFaceOffsetEpoch = epoch;
+        _faceOffsetsPhys.Clear();
+        foreach (var kv in offsets)
+        {
+            if (double.IsFinite(kv.Value.Dx) && double.IsFinite(kv.Value.Dy))
+                _faceOffsetsPhys[kv.Key] = kv.Value;
+        }
+
+        if (!IsVisible)
+            return;
+
+        var (m11, m22) = GetDeviceToDipScaleOnUi();
+        ApplyAllFaceTransformsOnUi(m11, m22);
+    }
+
+    internal void ClearFaceTrackingOffsetsOnUi()
+    {
+        if (_isDisposed || Dispatcher.HasShutdownStarted || Dispatcher.HasShutdownFinished)
+            return;
+        _faceOffsetsPhys.Clear();
+        _lastReconciledFaceAnchorSignature = string.Empty;
+        if (!IsVisible)
+            return;
+        var (m11, m22) = GetDeviceToDipScaleOnUi();
+        ApplyAllFaceTransformsOnUi(m11, m22);
+    }
+
+    internal void ForceReconcileFaceAnchorsOnUi()
+    {
+        if (_isDisposed || Dispatcher.HasShutdownStarted || Dispatcher.HasShutdownFinished)
+            return;
+        _lastReconciledFaceAnchorSignature = string.Empty;
+        ReconcileFaceAnchorsOnUi();
+    }
+
+    private PixelRect ResolveActiveDisplayBoundsPhysicalForFaceTrackingOnUi()
+    {
+        if (_activeDisplayHandle == 0)
+            return default;
+        if (_activeDisplayBoundsPhys is { IsValid: true } explicitBounds)
+            return explicitBounds;
+        var monitorBounds = ScreenCaptureService.GetMonitorBounds(_activeDisplayHandle);
+        return monitorBounds.IsValid ? monitorBounds : default;
+    }
+
+    private void ReconcileFaceAnchorsOnUi()
+    {
+        if (_isDisposed)
+            return;
+
+        bool anyTracked = _shapes.Any(static s => s.TrackFace) ||
+                          _previewShapesByKey.Values.Any(static s => s.TrackFace) ||
+                          _labels.Any(static l => l.TrackFace);
+        if (!anyTracked)
+        {
+            if (_lastReconciledFaceAnchorSignature.Length == 0)
+                return;
+            _lastReconciledFaceAnchorSignature = string.Empty;
+            _faceOffsetsPhys.Clear();
+            FaceAnchorsChanged?.Invoke([], null);
+            return;
+        }
+
+        var descriptors = new List<FaceTrackedAnchorDescriptor>();
+        FaceDisplayGeometry? geometry = null;
+        var monBounds = ResolveActiveDisplayBoundsPhysicalForFaceTrackingOnUi();
+
+        if (IsVisible && _activeDisplayHandle != 0 && monBounds.IsValid)
+        {
+            var (m11, m22) = GetDeviceToDipScaleOnUi();
+            double dpiScale = GetActiveMonitorDpiScaleOnUi(_activeDisplayHandle, m11, m22);
+            geometry = new FaceDisplayGeometry(_activeDisplayHandle, monBounds.Width, monBounds.Height, dpiScale);
+
+            double ToNormX(double physX) => (physX - monBounds.Left) / monBounds.Width;
+            double ToNormY(double physY) => (physY - monBounds.Top) / monBounds.Height;
+            OverlayRect ToNormRect(OverlayRect phys) => new(
+                ToNormX(phys.Left),
+                ToNormY(phys.Top),
+                phys.Width / monBounds.Width,
+                phys.Height / monBounds.Height);
+
+            var visibleShapes = GetReconciledVisibleShapesOnUi();
+            var seenShapeKeys = new HashSet<DrawnShapeSemanticKey>();
+            void TryAddShapeAnchor(ShapeSceneItem shape)
+            {
+                if (!shape.TrackFace || !CanDismissShape(shape) || shape.Points.Count == 0 ||
+                    shape.DisplayHandle is not { } dh || dh == 0 || dh != _activeDisplayHandle)
+                {
+                    return;
+                }
+
+                var bounds = shape.ComputeScreenBounds(dpiScale);
+                var kind = shape.IsPenStroke ? FaceAnchorTargetKind.InkStroke : FaceAnchorTargetKind.DrawingShape;
+                descriptors.Add(new FaceTrackedAnchorDescriptor(
+                    anchorId: shape.Id,
+                    displayHandle: dh,
+                    ownerPid: shape.OwnerPid,
+                    baseNormX: ToNormX(bounds.MidX),
+                    baseNormY: ToNormY(bounds.MidY),
+                    normBounds: bounds.IsFinite ? ToNormRect(bounds) : null,
+                    kind: kind));
+            }
+
+            foreach (var shape in visibleShapes)
+            {
+                seenShapeKeys.Add(shape.SemanticKey);
+                var effective = _previewShapesByKey.TryGetValue(shape.SemanticKey, out var preview) ? preview : shape;
+                TryAddShapeAnchor(effective);
+            }
+            foreach (var kv in _previewShapesByKey)
+            {
+                if (!seenShapeKeys.Contains(kv.Key))
+                    TryAddShapeAnchor(kv.Value);
+            }
+
+            foreach (var label in GetReconciledVisibleLabelsOnUi())
+            {
+                if (!label.TrackFace || !string.IsNullOrWhiteSpace(label.CanvasId) ||
+                    label.DisplayHandle is not { } dh || dh == 0 || dh != _activeDisplayHandle ||
+                    (label.AttachedAppPid is not null && label.AttachedAppPid != _activeExternalAppPid))
+                {
+                    continue;
+                }
+
+                var layout = ResolveLabelLayoutPhysicalOnUi(label, m11, m22);
+                var est = layout.EstimatedRect;
+                var kind = label.IsInkText ? FaceAnchorTargetKind.InkText : FaceAnchorTargetKind.DrawingLabel;
+                descriptors.Add(new FaceTrackedAnchorDescriptor(
+                    anchorId: label.Id,
+                    displayHandle: dh,
+                    ownerPid: label.AttachedAppPid,
+                    baseNormX: ToNormX(est.IsFinite && est.Width > 0 ? est.MidX : label.X),
+                    baseNormY: ToNormY(est.IsFinite && est.Height > 0 ? est.MidY : label.Y),
+                    normBounds: est.IsFinite && est.Width > 0 && est.Height > 0 ? ToNormRect(est) : null,
+                    kind: kind));
+            }
+        }
+
+        var sig = new StringBuilder(descriptors.Count * 48);
+        if (geometry is { } g)
+            sig.Append(FormattableString.Invariant($"{g.DisplayHandle}:{g.WidthPx:F0}x{g.HeightPx:F0}@{g.EffectiveDpiScale:F3}|"));
+        foreach (var d in descriptors)
+        {
+            string boundsPart = d.NormBounds is { } nb
+                ? FormattableString.Invariant($"[{nb.Left:F4},{nb.Top:F4},{nb.Width:F4},{nb.Height:F4}]")
+                : string.Empty;
+            sig.Append(FormattableString.Invariant(
+                $"{d.AnchorKey.DisplayHandle}:{d.AnchorKey.OwnerPid}:{d.AnchorKey.Kind}:{d.AnchorKey.AnchorId}@{d.BaseNormX:F4},{d.BaseNormY:F4}{boundsPart};"));
+        }
+        string signature = sig.ToString();
+        if (string.Equals(signature, _lastReconciledFaceAnchorSignature, StringComparison.Ordinal))
+            return;
+
+        _lastReconciledFaceAnchorSignature = signature;
+        if (descriptors.Count == 0)
+            _faceOffsetsPhys.Clear();
+        FaceAnchorsChanged?.Invoke(descriptors, geometry);
+    }
+
+    internal (double DxDip, double DyDip)? GetRenderedShapeFaceOffsetDipForTesting(string shapeId, string? canvasId = null) => RunOnUi(() =>
+    {
+        var match = _shapes.LastOrDefault(s =>
+            IsShapeVisibleForActiveDisplay(s) &&
+            string.Equals(s.Id, shapeId, StringComparison.OrdinalIgnoreCase) &&
+            string.Equals(s.CanvasId, canvasId, StringComparison.OrdinalIgnoreCase));
+        if (match is null || !_shapeLayerCache.TryGetElement(match.SemanticKey, out var el))
+            return ((double DxDip, double DyDip)?)null;
+        return _faceTransforms.TryGetValue(el, out var tt) ? (tt.X, tt.Y) : (0.0, 0.0);
+    });
+
+    internal (double DxDip, double DyDip)? GetRenderedLabelFaceOffsetDipForTesting(string labelId, string? canvasId = null) => RunOnUi(() =>
+    {
+        var match = _labels.LastOrDefault(l =>
+            IsLabelVisibleForActiveDisplay(l) &&
+            IsLabelVisibleForActiveApp(l) &&
+            string.Equals(l.Id, labelId, StringComparison.OrdinalIgnoreCase) &&
+            string.Equals(l.CanvasId, canvasId, StringComparison.OrdinalIgnoreCase));
+        if (match is null || !_labelLayerCache.TryGetElement(match.SemanticKey, out var el))
+            return ((double DxDip, double DyDip)?)null;
+        return _faceTransforms.TryGetValue(el, out var tt) ? (tt.X, tt.Y) : (0.0, 0.0);
+    });
+
+    internal void InvokeHoverCloseShapeTargetForTesting(InkCloseTarget target) =>
+        RunOnUi(() => { OnInkCloseShapeGroupDismissedOnUi(target); return true; });
 
     internal IReadOnlyList<(string Id, string Kind, string? CanvasId, IReadOnlyList<(double X, double Y)> Points)> GetShapeSnapshotsForTesting() => RunOnUi(() =>
         _shapes.Where(IsShapeVisibleForActiveDisplay)
@@ -4891,10 +5220,11 @@ public sealed class DesktopCanvasWindow : Window
                 (item.IsInkText && appearTime.HasValue && elapsedAtCancel < InkTextPillTiming.Default.MiniPillEnd);
 
             var layout = ResolveLabelLayoutPhysicalOnUi(item, m11, m22);
+            var (exitDx, exitDy) = GetFaceOffsetPhysicalOnUi(item.FaceAnchorKey);
             var (visual, _) = BuildLabelVisual(item, layout, m11, m22);
             var pos = new Point(
-                (layout.AnchorX - _transientEffects.SurfaceOriginPhysX) * m11,
-                (layout.AnchorY - _transientEffects.SurfaceOriginPhysY) * m22);
+                (layout.AnchorX + exitDx - _transientEffects.SurfaceOriginPhysX) * m11,
+                (layout.AnchorY + exitDy - _transientEffects.SurfaceOriginPhysY) * m22);
             visual.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
             double w = Math.Max(24.0, visual.DesiredSize.Width + 16.0);
             double h = Math.Max(16.0, visual.DesiredSize.Height + 16.0);

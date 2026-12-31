@@ -237,6 +237,15 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
     private ScreenshotMap? _lastCoordinateSpace;
     private long _desktopClearEpoch;
     private bool _disposed;
+    private readonly object _faceTrackingGate = new();
+    private FaceAnchorTracker? _faceTracker;
+    private WinRtScreenFaceDetector? _winRtFaceDetector;
+    private ScreenCaptureService? _faceCaptureService;
+
+    internal FaceAnchorTracker? FaceTrackerForTesting
+    {
+        get { lock (_faceTrackingGate) return _faceTracker; }
+    }
 
     public nint ActiveDisplayHandle => _activeDisplayHandle;
     public InkLayerEngine InkLayer => _inkLayer;
@@ -330,10 +339,13 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
             handler(CursorDismissReason.SystemEnvironmentChanged);
         else
             DismissCursorsForEpoch(Interlocked.Increment(ref _cursorDismissEpoch));
+        ForceReconcileFaceAnchors();
     }
 
     private void OnSystemPowerModeChanged(object? sender, Microsoft.Win32.PowerModeChangedEventArgs e)
     {
+        if (e.Mode == Microsoft.Win32.PowerModes.Suspend)
+            StopFaceTracking();
         if (e.Mode is Microsoft.Win32.PowerModes.Suspend or Microsoft.Win32.PowerModes.Resume)
         {
             if (SystemEnvironmentCursorDismissed is { } handler)
@@ -913,7 +925,8 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
                     ownerPid: ownerPid,
                     persistentName: preview.Id,
                     physicalBounds: streamPhysBounds,
-                    frameSpaceKey: streamSpaceKey);
+                    frameSpaceKey: streamSpaceKey,
+                    trackFace: preview.TrackFace && isDesktopScoped);
             }
             catch (AssistantException)
             {
@@ -935,7 +948,8 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
                 HasExplicitPixelSize: preview.Size.HasValue,
                 IsInkText: true,
                 BackgroundEnabled: !string.Equals(preview.Background, "off", StringComparison.OrdinalIgnoreCase),
-                ExplicitBackground: !string.IsNullOrWhiteSpace(preview.Background) && !string.Equals(preview.Background, "off", StringComparison.OrdinalIgnoreCase));
+                ExplicitBackground: !string.IsNullOrWhiteSpace(preview.Background) && !string.Equals(preview.Background, "off", StringComparison.OrdinalIgnoreCase),
+                TrackFace: entry.TrackFace);
 
             ApplyLabelOnUi(syntheticAction, map, activeFrame, entry, skipAnchorAvoidance: true, anchorRelocated: anchorRelocated, alreadyNormalized: true);
             return true;
@@ -1025,7 +1039,8 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
                     explicitCanvasId: effectiveCanvasId,
                     explicitBackground: label.Background,
                     physicalBounds: finalPhysBounds,
-                    frameSpaceKey: finalSpaceKey);
+                    frameSpaceKey: finalSpaceKey,
+                    trackFace: (label.TrackFace || liveStream.TrackFace) && isDesktopScoped);
             }
             catch (Exception ex)
             {
@@ -1033,7 +1048,14 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
                 return ToolExecutionResult.Failure("ink_text1.finalize_failed", ex.Message);
             }
 
-            var finalizedLabel = label with { X = resolvedX, Y = resolvedY, Id = canonicalId, CanvasId = effectiveCanvasId };
+            var finalizedLabel = label with
+            {
+                X = resolvedX,
+                Y = resolvedY,
+                Id = canonicalId,
+                CanvasId = effectiveCanvasId,
+                TrackFace = committed.TrackFace
+            };
             return ApplyLabelOnUi(finalizedLabel, map, activeFrame, committed, skipAnchorAvoidance: true, anchorRelocated: anchorRelocated, alreadyNormalized: true);
         }, ct).ConfigureAwait(false);
     }
@@ -1436,7 +1458,8 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
                         Id: shape.Id,
                         Group: shape.Group,
                         CanvasId: resolvedCanvasId,
-                        OwnerPid: resolvedCanvasId is null && shape.Gesture == InkGestureKind.Down ? ResolveDesktopOwnerPid() : null));
+                        OwnerPid: resolvedCanvasId is null && shape.Gesture == InkGestureKind.Down ? ResolveDesktopOwnerPid() : null,
+                        TrackFace: shape.TrackFace && resolvedCanvasId is null));
 
                     var stroke = outcome.CommittedStroke ?? outcome.ActiveStroke;
                     string? projectedId = stroke?.Id;
@@ -1455,7 +1478,8 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
                             Id: stroke.Id,
                             Group: stroke.Group,
                             CanvasId: stroke.CanvasId,
-                            Speed: stroke.Speed);
+                            Speed: stroke.Speed,
+                            TrackFace: stroke.TrackFace && stroke.CanvasId is null);
                         projectedId = EnsureCanvasOnUi().ProjectStrokeOnUi(translatedStroke, stroke, outcome.CommittedStroke is not null);
                     }
 
@@ -2097,7 +2121,8 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
                         ownerPid: attachedPid,
                         persistentName: null,
                         physicalBounds: formalPhysBounds,
-                        frameSpaceKey: BuildFrameSpaceKey(map));
+                        frameSpaceKey: BuildFrameSpaceKey(map),
+                        trackFace: label.TrackFace);
                     effectiveInkId = formal.Id;
                     if (string.IsNullOrWhiteSpace(effectiveLabelId))
                         effectiveLabelId = formal.SyncId;
@@ -2179,7 +2204,8 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
             Color = resolvedColor,
             Background = resolvedBg,
             CanvasId = effectiveCanvasId,
-            BackgroundEnabled = bgEnabled
+            BackgroundEnabled = bgEnabled,
+            TrackFace = (stream?.TrackFace ?? label.TrackFace) && !targetCanvasPresent
         };
         string id = canvas.AddLabel(
             translated,
@@ -2243,9 +2269,160 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
             canvas.InkTextsRemoved += (display, canvasId, ids) =>
                 _inkLayer.RemoveTextsById(ids, display, canvasId);
             canvas.StreamingInkTextDismissed += id => StreamingInkTextDismissed?.Invoke(id);
+            canvas.FaceAnchorsChanged += OnCanvasFaceAnchorsChanged;
             _canvas = canvas;
         }
         return canvas;
+    }
+
+    public void ConfigureFaceTracking(
+        ScreenCaptureService captureService,
+        FaceAnchorTracker.FaceDetectorDelegate? detectorOverride = null)
+    {
+        ArgumentNullException.ThrowIfNull(captureService);
+        if (_disposed)
+            return;
+
+        FaceAnchorTracker? oldTracker;
+        WinRtScreenFaceDetector? oldDetector;
+        ScreenCaptureService? oldCapture;
+
+        lock (_faceTrackingGate)
+        {
+            oldTracker = _faceTracker;
+            oldDetector = _winRtFaceDetector;
+            oldCapture = _faceCaptureService;
+
+            WinRtScreenFaceDetector? newDetector = detectorOverride is null ? new WinRtScreenFaceDetector() : null;
+            FaceAnchorTracker.FaceDetectorDelegate detectorDelegate = detectorOverride ?? newDetector!.DetectFacesAsync;
+
+            var newTracker = new FaceAnchorTracker(
+                detector: detectorDelegate,
+                streamControl: captureService.SetFaceTrackingTap,
+                authorizationRevisionProvider: () => captureService.DesktopRevision);
+            newTracker.OffsetsUpdated += OnFaceOffsetsUpdated;
+
+            _faceCaptureService = captureService;
+            _winRtFaceDetector = newDetector;
+            _faceTracker = newTracker;
+            captureService.FaceTrackingRevoked += StopFaceTracking;
+        }
+
+        if (oldCapture is not null)
+            oldCapture.FaceTrackingRevoked -= StopFaceTracking;
+        if (oldTracker is not null)
+        {
+            oldTracker.OffsetsUpdated -= OnFaceOffsetsUpdated;
+            oldTracker.Dispose();
+        }
+        oldDetector?.Dispose();
+
+        ForceReconcileFaceAnchors();
+    }
+
+    internal void ConfigureFaceTrackingForTesting(FaceAnchorTracker tracker)
+    {
+        ArgumentNullException.ThrowIfNull(tracker);
+        if (_disposed)
+            return;
+
+        FaceAnchorTracker? oldTracker;
+        WinRtScreenFaceDetector? oldDetector;
+        ScreenCaptureService? oldCapture;
+
+        lock (_faceTrackingGate)
+        {
+            oldTracker = _faceTracker;
+            oldDetector = _winRtFaceDetector;
+            oldCapture = _faceCaptureService;
+
+            tracker.OffsetsUpdated += OnFaceOffsetsUpdated;
+            _faceTracker = tracker;
+            _winRtFaceDetector = null;
+            _faceCaptureService = null;
+        }
+
+        if (oldCapture is not null)
+            oldCapture.FaceTrackingRevoked -= StopFaceTracking;
+        if (oldTracker is not null)
+        {
+            oldTracker.OffsetsUpdated -= OnFaceOffsetsUpdated;
+            oldTracker.Dispose();
+        }
+        oldDetector?.Dispose();
+
+        ForceReconcileFaceAnchors();
+    }
+
+    public void StopFaceTracking()
+    {
+        FaceAnchorTracker? tracker;
+        lock (_faceTrackingGate)
+            tracker = _faceTracker;
+
+        tracker?.Stop();
+
+        if (_disposed || _dispatcher.HasShutdownStarted || _dispatcher.HasShutdownFinished)
+            return;
+
+        void ClearOnUi() => _canvas?.ClearFaceTrackingOffsetsOnUi();
+        if (_dispatcher.CheckAccess())
+            ClearOnUi();
+        else
+            _dispatcher.BeginInvoke(DispatcherPriority.Render, (Action)ClearOnUi);
+    }
+
+    public void ForceReconcileFaceAnchors()
+    {
+        if (_disposed || _dispatcher.HasShutdownStarted || _dispatcher.HasShutdownFinished)
+            return;
+
+        void ReconcileOnUi() => _canvas?.ForceReconcileFaceAnchorsOnUi();
+        if (_dispatcher.CheckAccess())
+            ReconcileOnUi();
+        else
+            _dispatcher.BeginInvoke(DispatcherPriority.Normal, (Action)ReconcileOnUi);
+    }
+
+    private void OnCanvasFaceAnchorsChanged(
+        IReadOnlyList<FaceTrackedAnchorDescriptor> descriptors,
+        FaceDisplayGeometry? geometry)
+    {
+        if (_disposed)
+            return;
+
+        FaceAnchorTracker? tracker;
+        lock (_faceTrackingGate)
+            tracker = _faceTracker;
+
+        tracker?.ReconcileAnchors(descriptors, geometry);
+    }
+
+    private void OnFaceOffsetsUpdated(
+        IReadOnlyDictionary<FaceAnchorKey, (double Dx, double Dy)> offsets,
+        long epoch)
+    {
+        if (_disposed || _dispatcher.HasShutdownStarted || _dispatcher.HasShutdownFinished)
+            return;
+
+        // Snapshot into an immutable copy before marshalling onto WPF UI Dispatcher.
+        var snapshot = new Dictionary<FaceAnchorKey, (double Dx, double Dy)>(offsets);
+        void ApplyOnUi()
+        {
+            if (_disposed)
+                return;
+            FaceAnchorTracker? tracker;
+            lock (_faceTrackingGate)
+                tracker = _faceTracker;
+            if (tracker is not null && tracker.TrackingEpoch != epoch)
+                return;
+            _canvas?.ApplyFaceTrackingOffsetsOnUi(snapshot, epoch);
+        }
+
+        if (_dispatcher.CheckAccess())
+            ApplyOnUi();
+        else
+            _dispatcher.BeginInvoke(DispatcherPriority.Render, (Action)ApplyOnUi);
     }
 
     private void OnCanvasPlatterDismissed(string platterId, nint? displayHandle) =>
@@ -2507,6 +2684,27 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
         if (_disposed)
             return;
         _disposed = true;
+
+        FaceAnchorTracker? trackerToDispose;
+        WinRtScreenFaceDetector? detectorToDispose;
+        ScreenCaptureService? captureToUnhook;
+        lock (_faceTrackingGate)
+        {
+            trackerToDispose = _faceTracker;
+            detectorToDispose = _winRtFaceDetector;
+            captureToUnhook = _faceCaptureService;
+            _faceTracker = null;
+            _winRtFaceDetector = null;
+            _faceCaptureService = null;
+        }
+        if (captureToUnhook is not null)
+            captureToUnhook.FaceTrackingRevoked -= StopFaceTracking;
+        if (trackerToDispose is not null)
+        {
+            trackerToDispose.OffsetsUpdated -= OnFaceOffsetsUpdated;
+            trackerToDispose.Dispose();
+        }
+        detectorToDispose?.Dispose();
 
         if (_systemEventsSubscribed)
         {

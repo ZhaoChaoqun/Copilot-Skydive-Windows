@@ -167,7 +167,14 @@ public sealed class DesktopAgentHost : IDisposable
 
     private void OnPowerModeChanged(object sender, PowerModeChangedEventArgs e)
     {
-        if (_disposed || e.Mode != PowerModes.Resume)
+        if (_disposed)
+            return;
+        if (e.Mode == PowerModes.Suspend)
+        {
+            _overlay?.StopFaceTracking();
+            return;
+        }
+        if (e.Mode != PowerModes.Resume)
             return;
         if (!ActionGate.HasInteractiveDesktop())
             return;
@@ -216,7 +223,10 @@ public sealed class DesktopAgentHost : IDisposable
             return;
         if (e.Reason is SessionSwitchReason.SessionLock or SessionSwitchReason.SessionLogoff
             or SessionSwitchReason.ConsoleDisconnect or SessionSwitchReason.RemoteDisconnect)
+        {
+            _overlay?.StopFaceTracking();
             _ = StopForUnavailableSessionAsync();
+        }
         else if (e.Reason is SessionSwitchReason.SessionUnlock or SessionSwitchReason.ConsoleConnect or SessionSwitchReason.RemoteConnect)
             InvalidateDesktopFrames();
     }
@@ -599,12 +609,17 @@ public sealed class DesktopAgentHost : IDisposable
             _screenAccessEnabled = value;
             _desktopControlEnabled = value;
             if (!value)
+            {
+                _overlay?.StopFaceTracking();
                 _desktop?.CaptureService.InvalidateDesktopFrames(sessionChanged: false);
+            }
             if (_session != null)
             {
                 _session.ScreenAccessEnabled = value;
                 _session.DesktopControlEnabled = value;
             }
+            if (value)
+                _overlay?.ForceReconcileFaceAnchors();
             _onboarding.ReportScreenAccessModeChanged(value);
             RaiseSnapshot(value ? "桌面 Agent 模式已开启（看屏+控制）" : "已切换为仅对话模式");
         }
@@ -673,7 +688,10 @@ public sealed class DesktopAgentHost : IDisposable
             _accessCheck.Invalidate();
             // P1 #4: Switching target display revokes prior display's positive WGC Verified evidence!
             if (monitorChanged)
+            {
                 _onboarding.InvalidateScreenVerification();
+                _overlay?.StopFaceTracking();
+            }
             else
                 _onboarding.InvalidatePendingVerification();
             _targetMonitorHandle = normalized;
@@ -1982,6 +2000,8 @@ public sealed class DesktopAgentHost : IDisposable
             };
             _overlay.OverlayCapturable = _overlayCapturable;
             _overlay.ClickEffectStyle = _clickEffectStyle;
+            if (_overlay.FaceTrackerForTesting is null)
+                _overlay.ConfigureFaceTracking(_desktop.CaptureService);
             _overlay.ExternalAppPidProvider = _desktop.AppTracker.GetActiveExternalAppPid;
             _overlay.SetActiveExternalAppPid(_desktop.AppTracker.GetActiveExternalAppPid());
             _desktop.AppTracker.ActiveExternalAppChanged += pid => _overlay?.SetActiveExternalAppPid(pid);
@@ -2328,6 +2348,7 @@ public sealed class DesktopAgentHost : IDisposable
         try { _memoryNotesController?.Dispose(); } catch { }
         try { _session?.Dispose(); } catch { }
         try { _memoryConsolidator?.Dispose(); } catch { }
+        try { _overlay?.StopFaceTracking(); } catch { }
         try { _desktop?.ReleaseAllHeldInputsAsync().GetAwaiter().GetResult(); } catch { }
         try { _desktop?.Dispose(); } catch { }
         try { _overlay?.Dispose(); } catch { }
