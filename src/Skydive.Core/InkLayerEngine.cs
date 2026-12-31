@@ -111,7 +111,8 @@ public sealed record InkCommandRequest(
     string? Group = null,
     string? CanvasId = null,
     int? OwnerPid = null,
-    bool TrackFace = false);
+    bool TrackFace = false,
+    Func<InkStrokeRecord, (double DxPic, double DyPic)>? StrokeOffsetProvider = null);
 
 public sealed record InkExecutionOutcome(
     string Summary,
@@ -1820,7 +1821,7 @@ public sealed class InkLayerEngine
                 if (!cmd.Points[0].IsAbsolute)
                     throw new AssistantException("Eraser stroke must start with an absolute point.");
                 var resolved = ResolvePointsLocked(cmd.Points, startingFrom: null);
-                var (erasedIds, erasedKeys, erasedInstanceIds) = EraseNearPoints(resolved, radius, state.Strokes, _activeDisplayHandle, cmd.CanvasId, cmd.OwnerPid);
+                var (erasedIds, erasedKeys, erasedInstanceIds) = EraseNearPoints(resolved, radius, state.Strokes, _activeDisplayHandle, cmd.CanvasId, cmd.OwnerPid, cmd.StrokeOffsetProvider);
                 var last = resolved[^1];
                 state.Cursor = new InkPlatterCursorState(last.X, last.Y, null);
                 return new InkExecutionOutcome($"Eraser removed {erasedIds.Count} stroke(s).", ErasedStrokeIds: erasedIds, ErasedStrokeKeys: erasedKeys,
@@ -1838,7 +1839,7 @@ public sealed class InkLayerEngine
                 var resolved = ResolvePointsLocked(cmd.Points, startingFrom: null);
                 var first = resolved[0];
                 var last = resolved[^1];
-                var (erasedIds, erasedKeys, erasedInstanceIds) = EraseNearPoints(resolved, radius, state.Strokes, _activeDisplayHandle, cmd.CanvasId, cmd.OwnerPid);
+                var (erasedIds, erasedKeys, erasedInstanceIds) = EraseNearPoints(resolved, radius, state.Strokes, _activeDisplayHandle, cmd.CanvasId, cmd.OwnerPid, cmd.StrokeOffsetProvider);
                 state.ActiveTool = InkToolKind.Eraser;
                 state.ActiveEraserCanvasId = cmd.CanvasId;
                 state.ActiveEraserOwnerPid = cmd.OwnerPid;
@@ -1866,7 +1867,7 @@ public sealed class InkLayerEngine
                 var last = resolved[^1];
                 string? pinnedCanvas = state.ActiveEraserCanvasId;
                 int? pinnedOwner = state.ActiveEraserOwnerPid;
-                var (erasedIds, erasedKeys, erasedInstanceIds) = EraseNearPoints(sweepPath, radius, state.Strokes, _activeDisplayHandle, pinnedCanvas, pinnedOwner);
+                var (erasedIds, erasedKeys, erasedInstanceIds) = EraseNearPoints(sweepPath, radius, state.Strokes, _activeDisplayHandle, pinnedCanvas, pinnedOwner, cmd.StrokeOffsetProvider);
                 state.Cursor = new InkPlatterCursorState(last.X, last.Y, InkToolKind.Eraser);
                 return new InkExecutionOutcome(
                     $"Eraser moved to ({(int)last.X},{(int)last.Y}), removed {erasedIds.Count} stroke(s).",
@@ -1894,7 +1895,7 @@ public sealed class InkLayerEngine
                     var resolved = ResolvePointsLocked(cmd.Points, startingFrom: startPt);
                     sweepPath = new List<(double X, double Y)>(resolved.Count + 1) { startPt };
                     sweepPath.AddRange(resolved);
-                    (erasedIds, erasedKeys, erasedInstanceIds) = EraseNearPoints(sweepPath, radius, state.Strokes, _activeDisplayHandle, pinnedCanvas, pinnedOwner);
+                    (erasedIds, erasedKeys, erasedInstanceIds) = EraseNearPoints(sweepPath, radius, state.Strokes, _activeDisplayHandle, pinnedCanvas, pinnedOwner, cmd.StrokeOffsetProvider);
                     var last = resolved[^1];
                     state.Cursor = new InkPlatterCursorState(last.X, last.Y, null);
                 }
@@ -2027,7 +2028,8 @@ public sealed class InkLayerEngine
         List<InkStrokeRecord> strokes,
         nint displayHandle,
         string? canvasId,
-        int? ownerPid)
+        int? ownerPid,
+        Func<InkStrokeRecord, (double DxPic, double DyPic)>? strokeOffsetProvider = null)
     {
         var removedIds = new List<string>();
         var removedKeys = new List<DrawnShapeSemanticKey>();
@@ -2046,7 +2048,14 @@ public sealed class InkLayerEngine
                 continue;
             if (stroke.Points.Count == 0)
                 continue;
-            var strokePoly = stroke.Points.Select(static p => new OverlayPoint(p.X, p.Y)).ToArray();
+            var (dxPic, dyPic) = stroke.TrackFace && string.IsNullOrWhiteSpace(stroke.CanvasId) && strokeOffsetProvider is not null
+                ? strokeOffsetProvider(stroke)
+                : (0.0, 0.0);
+            if (!double.IsFinite(dxPic)) dxPic = 0.0;
+            if (!double.IsFinite(dyPic)) dyPic = 0.0;
+            var strokePoly = dxPic == 0.0 && dyPic == 0.0
+                ? stroke.Points.Select(static p => new OverlayPoint(p.X, p.Y)).ToArray()
+                : stroke.Points.Select(p => new OverlayPoint(p.X + dxPic, p.Y + dyPic)).ToArray();
             if (InkCloseHitTester.PolylineDistanceSquared(eraserPoly, strokePoly) <= radiusSq)
             {
                 removedIds.Add(stroke.Id);

@@ -1134,7 +1134,9 @@ public sealed class DesktopCanvasWindow : Window
                     return;
                 _inkCloseController.HideImmediately();
                 _activeExternalAppPid = normalized;
-                if (_labels.Any(static l => l.IsInkText && string.IsNullOrWhiteSpace(l.CanvasId)))
+                if (_labels.Any(static l => (l.IsInkText || l.TrackFace) && string.IsNullOrWhiteSpace(l.CanvasId)) ||
+                    _shapes.Any(static s => s.TrackFace && string.IsNullOrWhiteSpace(s.CanvasId)) ||
+                    _previewShapesByKey.Values.Any(static s => s.TrackFace && string.IsNullOrWhiteSpace(s.CanvasId)))
                     CommitSceneChangeOnUi();
                 else
                     SyncHoverMonitorOnUi();
@@ -1245,7 +1247,7 @@ public sealed class DesktopCanvasWindow : Window
     private void OnInkCloseShapeGroupDismissedOnUi(InkCloseTarget target)
     {
         var (m11, m22) = GetDeviceToDipScaleOnUi();
-        double dpiScale = SurfacePixelsPerDip(m11, m22);
+        double dpiScale = GetActiveMonitorDpiScaleOnUi(_activeDisplayHandle, m11, m22);
         var liveDescriptors = GetVisibleDesktopShapeDescriptorsOnUi();
         if (!InkCloseHitTester.IsLiveShapeTarget(target, liveDescriptors, dpiScale))
             return;
@@ -1357,7 +1359,7 @@ public sealed class DesktopCanvasWindow : Window
     private IReadOnlyList<InkCloseShapeDescriptor> GetVisibleDesktopShapeDescriptorsOnUi()
     {
         var (m11, m22) = GetDeviceToDipScaleOnUi();
-        double dpiScale = SurfacePixelsPerDip(m11, m22);
+        double dpiScale = GetActiveMonitorDpiScaleOnUi(_activeDisplayHandle, m11, m22);
         var reconciled = GetReconciledVisibleShapesOnUi();
         if (_previewShapesByKey.Count == 0)
         {
@@ -2092,14 +2094,19 @@ public sealed class DesktopCanvasWindow : Window
                 double sy = entry.DesktopHeight / entry.PictureHeight;
                 var physPt = new OverlayPoint(entry.DesktopLeft + picX * sx, entry.DesktopTop + picY * sy);
                 double tolPhys = Math.Max(0.0, tolerance) * ((sx + sy) * 0.5);
-                var rect = ResolveLabelLayoutPhysicalOnUi(entry, m11, m22).EstimatedRect;
+                var rawRect = ResolveLabelLayoutPhysicalOnUi(entry, m11, m22).EstimatedRect;
+                var (ldx, ldy) = GetFaceOffsetPhysicalOnUi(entry.FaceAnchorKey);
+                var rect = ldx == 0.0 && ldy == 0.0
+                    ? rawRect
+                    : new OverlayRect(rawRect.Left + ldx, rawRect.Top + ldy, rawRect.Width, rawRect.Height);
                 exactHit = rect.Contains(physPt);
                 tolHit = !exactHit && tolPhys > 0.0 && rect.InsetBy(-tolPhys, -tolPhys).Contains(physPt);
             }
             else
             {
+                var (ldx, ldy) = GetFaceOffsetPhysicalOnUi(entry.FaceAnchorKey);
                 var baseRect = InkTextLayout.EstimatePictureBounds(
-                    entry.PictureX, entry.PictureY, entry.Text, entry.PictureFontSize, entry.BackgroundEnabled, entry.PictureWidth);
+                    entry.PictureX + ldx, entry.PictureY + ldy, entry.Text, entry.PictureFontSize, entry.BackgroundEnabled, entry.PictureWidth);
                 exactHit = baseRect.Contains(picX, picY);
                 tolHit = !exactHit && tolerance > 0.0 && baseRect.Inflate(tolerance, tolerance).Contains(picX, picY);
             }
@@ -2150,7 +2157,11 @@ public sealed class DesktopCanvasWindow : Window
             if (!entry.IsInkText || !string.IsNullOrWhiteSpace(entry.CanvasId))
                 continue;
 
-            var rect = ResolveLabelLayoutPhysicalOnUi(entry, m11, m22).EstimatedRect;
+            var rawRect = ResolveLabelLayoutPhysicalOnUi(entry, m11, m22).EstimatedRect;
+            var (ldx, ldy) = GetFaceOffsetPhysicalOnUi(entry.FaceAnchorKey);
+            var rect = ldx == 0.0 && ldy == 0.0
+                ? rawRect
+                : new OverlayRect(rawRect.Left + ldx, rawRect.Top + ldy, rawRect.Width, rawRect.Height);
             if (rect.Contains(clickPt))
             {
                 DismissLabelOnUi(entry);
@@ -4132,8 +4143,41 @@ public sealed class DesktopCanvasWindow : Window
 
         _lastReconciledFaceAnchorSignature = signature;
         if (descriptors.Count == 0)
+        {
             _faceOffsetsPhys.Clear();
+            if (IsVisible && _hasAnyAppliedFaceTransform)
+            {
+                var (m11Clear, m22Clear) = GetDeviceToDipScaleOnUi();
+                ApplyAllFaceTransformsOnUi(m11Clear, m22Clear);
+            }
+        }
+        else if (_faceOffsetsPhys.Count > 0)
+        {
+            var activeKeys = new HashSet<FaceAnchorKey>(descriptors.Select(static d => d.AnchorKey));
+            bool pruned = false;
+            foreach (var existingKey in _faceOffsetsPhys.Keys.ToArray())
+            {
+                if (!activeKeys.Contains(existingKey))
+                {
+                    _faceOffsetsPhys.Remove(existingKey);
+                    pruned = true;
+                }
+            }
+            if (pruned && IsVisible)
+            {
+                var (m11Prune, m22Prune) = GetDeviceToDipScaleOnUi();
+                ApplyAllFaceTransformsOnUi(m11Prune, m22Prune);
+            }
+        }
         FaceAnchorsChanged?.Invoke(descriptors, geometry);
+    }
+
+    internal (double DxPhys, double DyPhys) GetDesktopStrokeFaceOffsetPhysicalOnUi(string strokeId, int? ownerPid)
+    {
+        if (_activeDisplayHandle == 0 || string.IsNullOrWhiteSpace(strokeId))
+            return (0.0, 0.0);
+        var key = FaceAnchorKey.Create(_activeDisplayHandle, ownerPid, FaceAnchorTargetKind.InkStroke, strokeId);
+        return GetFaceOffsetPhysicalOnUi(key);
     }
 
     internal (double DxDip, double DyDip)? GetRenderedShapeFaceOffsetDipForTesting(string shapeId, string? canvasId = null) => RunOnUi(() =>

@@ -2796,7 +2796,8 @@ internal static class DesktopAgentChecks
         var lblOffsetDip = canvasWin.GetRenderedLabelFaceOffsetDipForTesting("face_lbl");
         bool leafOffsetsApplied = boxOffsetDip is { DxDip: > 60.0 } && lblOffsetDip is { DxDip: > 60.0 };
 
-        // (d) #147 live-offset hover clustering: face_box shifted near neighbor (700,400 -> physical -1220,400) merges into ONE cluster!
+        // (d) #147 live-offset hover clustering + mixed-DPI close validation (P1 #9):
+        //     face_box shifted near neighbor (700,400 -> physical -1220,400) merges into ONE cluster at target DPI 1.5!
         var liveShapeDescs = canvasWin.GetVisibleDesktopShapeDescriptorsForTesting();
         var liveFaceBoxDesc = liveShapeDescs.FirstOrDefault(s => s.Id == "face_box");
         var hitAtLivePos = liveFaceBoxDesc is not null
@@ -2811,21 +2812,106 @@ internal static class DesktopAgentChecks
             hitAtLivePos.CanonicalIds.Contains("face_box", StringComparer.OrdinalIgnoreCase) &&
             hitAtLivePos.CanonicalIds.Contains("neighbor", StringComparer.OrdinalIgnoreCase);
 
-        // (e) Stale-X protection: delete & redraw face_box with SAME ID -> clicking stale hitAtLivePos MUST NOT delete the new face_box!
+        // (d2) P1 #6: Click-to-dismiss moved ink text1 hits at shifted position and misses stale origin!
+        string bobId = InkTextRecord.FormatSyncId(streamId);
+        // Move Face 3 right by +0.12 norm (~+230px physical) so Bob's pill visibly shifts away from origin (900, 720 -> phys -1020, 720)
+        for (int f = 1; f <= 6; f++)
+        {
+            simNow += 0.05;
+            simFaces =
+            [
+                new DetectedFaceObservation(0.19 + 0.11, 0.36, 0.10, 0.14),
+                new DetectedFaceObservation(0.58 + 0.11, 0.30, 0.10, 0.14),
+                new DetectedFaceObservation(0.43 + 0.12, 0.62, 0.10, 0.14),
+                new DetectedFaceObservation(0.75 + 0.12, 0.62, 0.10, 0.14)
+            ];
+            await tracker.ProcessIncomingFrameAsync(new FaceTrackingFrameInput(negMonitor, 640, 360, simNow), ct);
+        }
+        await Dispatcher.CurrentDispatcher.InvokeAsync(() => { }, DispatcherPriority.Background);
+        var bobDesc = canvasWin.GetVisibleDesktopLabelDescriptorsForTesting().FirstOrDefault(l => l.Id == bobId);
+        string? staleClickMiss = canvasWin.DismissDesktopInkTextAtPhysical(-1010, 730, tolerancePic: 2.0);
+        string? liveClickHit = bobDesc is not null
+            ? canvasWin.DismissDesktopInkTextAtPhysical(bobDesc.AnchorX + 12, bobDesc.AnchorY + 12, tolerancePic: 4.0)
+            : null;
+        bool movedText1ClickOk = staleClickMiss is null && string.Equals(liveClickHit, bobId, StringComparison.OrdinalIgnoreCase);
+
+        // (d3) P1 #7: Gesture eraser erases moved managed ink stroke (face_pen shifted +~200px) at live visible position, NOT stale origin!
+        await overlay.ApplyOverlayAsync(SkydiveWireProtocol.ParseLine("ink eraser down 1500,720"), negFrame, ct);
+        await overlay.ApplyOverlayAsync(SkydiveWireProtocol.ParseLine("ink eraser up"), negFrame, ct);
+        bool staleEraseMissed = canvasWin.GetShapeSnapshotsForTesting().Any(s => s.Id == "face_pen");
+        var livePenDesc = canvasWin.GetVisibleDesktopShapeDescriptorsForTesting().FirstOrDefault(s => s.Id == "face_pen");
+        if (livePenDesc is not null)
+        {
+            double livePenPicX = livePenDesc.ScreenBounds.MidX - negBounds.Left;
+            double livePenPicY = livePenDesc.ScreenBounds.MidY - negBounds.Top;
+            await overlay.ApplyOverlayAsync(SkydiveWireProtocol.ParseLine(FormattableString.Invariant($"ink eraser down {livePenPicX:F0},{livePenPicY:F0}")), negFrame, ct);
+            await overlay.ApplyOverlayAsync(SkydiveWireProtocol.ParseLine("ink eraser up"), negFrame, ct);
+        }
+        bool liveGestureEraseHit = staleEraseMissed &&
+            !canvasWin.GetShapeSnapshotsForTesting().Any(s => s.Id == "face_pen") &&
+            !overlay.InkLayer.Strokes.Any(s => s.Id == "face_pen");
+
+        // (d4) P1 #8: UndoShape preserves TrackFace on surviving tracked shapes!
+        await overlay.ApplyOverlayAsync(SkydiveWireProtocol.ParseLine("box 200,700,260,760 color=yellow id=temp_b"), negFrame, ct);
+        await overlay.ApplyOverlayAsync(SkydiveWireProtocol.ParseLine("undo_shape"), negFrame, ct);
+        bool undoPreservedTrackFace = tracker.IsTrackingActive && tracker.ActiveAnchorCount >= 2;
+
+        // (d5) P1 #5: Switching active external app PID immediately suspends App A's tracked box/label -> 0-FPS dormancy!
+        overlay.SetActiveExternalAppPid(9999);
+        bool pidSwitchDormant = !tracker.IsTrackingActive && !streamRunning && tracker.ActiveAnchorCount == 0;
+        overlay.SetActiveExternalAppPid(8300);
+        bool pidSwitchResumed = tracker.IsTrackingActive && tracker.ActiveAnchorCount >= 2;
+
+        // (e) P1 #9 + Stale-X protection: mixed-DPI cluster close removes live cluster, and stale target after same-ID redraw is rejected!
         await overlay.ApplyOverlayAsync(SkydiveWireProtocol.ParseLine("clear id face_box"), negFrame, ct);
         await overlay.ApplyOverlayAsync(SkydiveWireProtocol.ParseLine("box 400,400,520,520 color=green id=face_box track=face"), negFrame, ct);
         if (hitAtLivePos is not null)
             canvasWin.InvokeHoverCloseShapeTargetForTesting(hitAtLivePos);
         bool staleCloseRejected = canvasWin.GetShapeSnapshotsForTesting().Any(s => s.Id == "face_box");
 
+        // Mixed-DPI cluster close check: two shapes 44px apart cluster at 1.5x DPI (gap=36*1.5=54px) but NOT at 1.0x (36px).
+        // Clicking X on that cluster MUST succeed using target-monitor DPI 1.5!
+        await overlay.ApplyOverlayAsync(SkydiveWireProtocol.ParseLine("box 100,800,150,850 color=blue id=dpi_a"), negFrame, ct);
+        await overlay.ApplyOverlayAsync(SkydiveWireProtocol.ParseLine("box 194,800,244,850 color=blue id=dpi_b"), negFrame, ct);
+        var dpiShapes = canvasWin.GetVisibleDesktopShapeDescriptorsForTesting();
+        var dpiHit = InkCloseHitTester.HitTest(
+            new OverlayPoint(negBounds.Left + 105, 825),
+            dpiShapes, [], OverlayRect.FromPixelRect(negBounds), scaleFactor: 1.5);
+        bool dpiClusterMatchedBoth = dpiHit is not null && dpiHit.CanonicalIds.Count == 2;
+        if (dpiHit is not null)
+            canvasWin.InvokeHoverCloseShapeTargetForTesting(dpiHit);
+        bool mixedDpiClusterClosed = dpiClusterMatchedBoth &&
+            !canvasWin.GetShapeSnapshotsForTesting().Any(s => s.Id is "dpi_a" or "dpi_b");
+
         // (f) Clearing desktop immediately drops to 0-FPS dormancy & clears offsets.
         await overlay.ApplyOverlayAsync(SkydiveWireProtocol.ParseLine("clear"), negFrame, ct);
         bool dormantAfterClear = !tracker.IsTrackingActive && !streamRunning && streamDisableCount >= 1 && tracker.ActiveAnchorCount == 0;
 
+        // (g) P1 #1 Real host ScreenCaptureService + OverlayPresenter.ConfigureFaceTracking regression check:
+        //     Verify drawing a track=face shape while HasPendingOverlayPublish == true STILL activates the real
+        //     ScreenCaptureService face-tracking tap without requiring a subsequent model screenshot!
+        using var realCapture = new ScreenCaptureService();
+        using var realOverlay = new OverlayPresenter(Dispatcher.CurrentDispatcher) { AnimateStrokes = false };
+        realCapture.HasPendingOverlayPublish = () => realOverlay.HasPendingOverlayPublish;
+        realCapture.IsCaptureBlocked = () => false;
+        realOverlay.ConfigureFaceTracking(realCapture, (_, _) => Task.FromResult<IReadOnlyList<DetectedFaceObservation>>([]));
+        realOverlay.SetActiveDisplay(negMonitor);
+        realOverlay.SetActiveExternalAppPid(8301);
+        realOverlay.EnsureCanvasForTesting().ActiveDisplayBoundsPhysical = negBounds;
+        var hostFrame = new CapturedFrame(184, DateTimeOffset.UtcNow, CreateSyntheticJpeg(1920, 1080), 1920, 1080, negBounds, negMonitor, 8301, "App", "Win", false);
+        await realOverlay.ApplyOverlayAsync(SkydiveWireProtocol.ParseLine("box 400,400,520,520 color=red id=host_face track=face"), hostFrame, ct);
+        bool realHostActivatedWithPendingPublish = realOverlay.HasPendingOverlayPublish && realCapture.IsFaceTrackingTapActive;
+        realCapture.IsCaptureBlocked = () => true;
+        realCapture.InvalidateDesktopFrames(sessionChanged: false);
+        bool realHostRevokedImmediately = !realCapture.IsFaceTrackingTapActive && realOverlay.FaceTrackerForTesting?.IsTrackingActive == false;
+
         Check(
             zeroIdleWithStaticAndCanvas && engagedDesktopFour && leafOffsetsApplied &&
-            liveClusterMergedAtShiftedPos && staleCloseRejected && dormantAfterClear,
-            $"v1.83 #141/#147 WPF E2E: zeroIdle={zeroIdleWithStaticAndCanvas}, engaged4={engagedDesktopFour}, leafDip=({boxOffsetDip?.DxDip:F1},{lblOffsetDip?.DxDip:F1}), liveCluster={liveClusterMergedAtShiftedPos}, staleXRejected={staleCloseRejected}, dormantAfterClear={dormantAfterClear}");
+            liveClusterMergedAtShiftedPos && movedText1ClickOk && liveGestureEraseHit &&
+            undoPreservedTrackFace && pidSwitchDormant && pidSwitchResumed &&
+            staleCloseRejected && mixedDpiClusterClosed && dormantAfterClear &&
+            realHostActivatedWithPendingPublish && realHostRevokedImmediately,
+            $"v1.83 #141/#147 WPF E2E + R1 P1s: zeroIdle={zeroIdleWithStaticAndCanvas}, engaged4={engagedDesktopFour}, leafDip=({boxOffsetDip?.DxDip:F1},{lblOffsetDip?.DxDip:F1}), liveCluster={liveClusterMergedAtShiftedPos}, movedClick={movedText1ClickOk}, liveErase={liveGestureEraseHit}, undoKeep={undoPreservedTrackFace}, pidDormant={pidSwitchDormant}/{pidSwitchResumed}, staleX={staleCloseRejected}, mixDpiClose={mixedDpiClusterClosed}, clearDormant={dormantAfterClear}, realHost={realHostActivatedWithPendingPublish}/{realHostRevokedImmediately}");
     }
 
     private static async Task RunV181OnnxSpeakerEmbeddingBackendChecksAsync(CancellationToken ct)

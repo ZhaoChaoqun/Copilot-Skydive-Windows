@@ -589,7 +589,7 @@ public sealed class FaceTrackingFrameInput : IDisposable
     public int Width { get; }
     public int Height { get; }
     public double TimestampSeconds { get; }
-    public long CaptureRevision { get; }
+    public long? CaptureRevision { get; }
     public object? Payload { get; }
 
     public FaceTrackingFrameInput(
@@ -598,7 +598,7 @@ public sealed class FaceTrackingFrameInput : IDisposable
         int height,
         double timestampSeconds,
         object? payload = null,
-        long captureRevision = 0)
+        long? captureRevision = null)
     {
         DisplayHandle = displayHandle;
         Width = width;
@@ -639,6 +639,7 @@ public sealed class FaceAnchorTracker : IDisposable
         Action<FaceTrackingFrameInput>? onFrame);
 
     private readonly object _gate = new();
+    private readonly object _streamControlGate = new();
     private readonly FaceDetectorDelegate _detector;
     private readonly StreamControlDelegate _streamControl;
     private readonly Func<double> _nowProvider;
@@ -647,6 +648,8 @@ public sealed class FaceAnchorTracker : IDisposable
     private bool _disposed;
     private bool _isActive;
     private nint _activeTargetDisplayHandle;
+    private bool _appliedStreamEnabled;
+    private nint _appliedStreamDisplayHandle;
     private long _trackingEpoch;
     private bool _physicalDetectorInFlight;
     private double _lastDetectorRunAt = double.NegativeInfinity;
@@ -759,8 +762,6 @@ public sealed class FaceAnchorTracker : IDisposable
     {
         ArgumentNullException.ThrowIfNull(descriptors);
 
-        int transition = 0; // 0 = none, 1 = enable, -1 = disable
-        nint enableDisplay = 0;
         Dictionary<FaceAnchorKey, (double Dx, double Dy)> nextOffsets;
         long epochSnapshot;
 
@@ -848,13 +849,11 @@ public sealed class FaceAnchorTracker : IDisposable
 
             if (nextStates.Count == 0)
             {
-                bool wasActive = _isActive;
                 _isActive = false;
                 _activeTargetDisplayHandle = 0;
                 _inProbeBackoff = false;
                 _lastDetectorRunAt = double.NegativeInfinity;
                 _trackingEpoch++;
-                transition = wasActive ? -1 : 0;
                 nextOffsets = new Dictionary<FaceAnchorKey, (double Dx, double Dy)>();
                 epochSnapshot = _trackingEpoch;
             }
@@ -868,33 +867,22 @@ public sealed class FaceAnchorTracker : IDisposable
                     _inProbeBackoff = false;
                     _lastDetectorRunAt = double.NegativeInfinity;
                     _trackingEpoch++;
-                    transition = 1;
-                    enableDisplay = desiredDisplay;
                 }
                 nextOffsets = FaceAnchorMatcher.BuildPublishedOffsets(nextStates);
                 epochSnapshot = _trackingEpoch;
             }
         }
 
-        if (transition == 1)
-        {
-            _streamControl(true, enableDisplay, OnIncomingFrame);
-        }
-        else if (transition == -1)
-        {
-            _streamControl(false, 0, null);
-        }
+        SyncStreamControlSerialized();
 
         PublishOffsets(nextOffsets, epochSnapshot);
     }
 
     public void Stop()
     {
-        bool wasActive;
         long epochSnapshot;
         lock (_gate)
         {
-            wasActive = _isActive;
             _isActive = false;
             _activeTargetDisplayHandle = 0;
             _inProbeBackoff = false;
@@ -904,10 +892,35 @@ public sealed class FaceAnchorTracker : IDisposable
             epochSnapshot = _trackingEpoch;
         }
 
-        if (wasActive)
-            _streamControl(false, 0, null);
+        SyncStreamControlSerialized();
 
         PublishOffsets(new Dictionary<FaceAnchorKey, (double Dx, double Dy)>(), epochSnapshot);
+    }
+
+    /// <summary>
+    /// Serializes all <see cref="_streamControl"/> transitions and always converges to the latest
+    /// authoritative <c>(_isActive, _activeTargetDisplayHandle)</c> state so a late <c>ReconcileAnchors</c>
+    /// can never re-enable capture after a concurrent <see cref="Stop"/> or <see cref="Dispose"/>.
+    /// </summary>
+    private void SyncStreamControlSerialized()
+    {
+        lock (_streamControlGate)
+        {
+            bool desiredEnabled;
+            nint desiredDisplay;
+            lock (_gate)
+            {
+                desiredEnabled = !_disposed && _isActive && _states.Count > 0 && _activeTargetDisplayHandle != 0;
+                desiredDisplay = desiredEnabled ? _activeTargetDisplayHandle : 0;
+            }
+
+            if (desiredEnabled == _appliedStreamEnabled && desiredDisplay == _appliedStreamDisplayHandle)
+                return;
+
+            _appliedStreamEnabled = desiredEnabled;
+            _appliedStreamDisplayHandle = desiredDisplay;
+            _streamControl(desiredEnabled, desiredDisplay, desiredEnabled ? OnIncomingFrame : null);
+        }
     }
 
     /// <summary>
@@ -935,8 +948,8 @@ public sealed class FaceAnchorTracker : IDisposable
             }
 
             if (_authorizationRevisionProvider is { } revProvider &&
-                frame.CaptureRevision != 0 &&
-                revProvider() != frame.CaptureRevision)
+                frame.CaptureRevision is { } captureRev &&
+                revProvider() != captureRev)
             {
                 frame.Dispose();
                 return Task.CompletedTask;
@@ -1013,8 +1026,8 @@ public sealed class FaceAnchorTracker : IDisposable
                 return;
 
             if (_authorizationRevisionProvider is { } revProvider &&
-                frame.CaptureRevision != 0 &&
-                revProvider() != frame.CaptureRevision)
+                frame.CaptureRevision is { } captureRev &&
+                revProvider() != captureRev)
             {
                 return;
             }
@@ -1038,13 +1051,11 @@ public sealed class FaceAnchorTracker : IDisposable
 
     public void Dispose()
     {
-        bool wasActive;
         lock (_gate)
         {
             if (_disposed)
                 return;
             _disposed = true;
-            wasActive = _isActive;
             _isActive = false;
             _activeTargetDisplayHandle = 0;
             _inProbeBackoff = false;
@@ -1052,7 +1063,6 @@ public sealed class FaceAnchorTracker : IDisposable
             _states = [];
         }
 
-        if (wasActive)
-            _streamControl(false, 0, null);
+        SyncStreamControlSerialized();
     }
 }

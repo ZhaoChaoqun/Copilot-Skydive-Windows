@@ -16,6 +16,7 @@ internal static class V183ScreenFaceAnchorTrackingTests
         TestDpiDeadbandAndOcclusionReacquisition(check);
         await TestTrackerDormancySingleFlightBackoffAndRevocationAsync(check).ConfigureAwait(false);
         TestStableInstanceIdentityForMovedHoverCloseTargets(check);
+        await TestR1P1InitialZeroRevisionAndConcurrentStopSerializationAsync(check).ConfigureAwait(false);
     }
 
     private static bool ThrowsAssistant(Action act)
@@ -315,5 +316,56 @@ internal static class V183ScreenFaceAnchorTrackingTests
 
         check(sameLiveAfterMove && sameIdentity && redrawnRejected,
             "v1.83 #147: InkCloseHitTester preserves hover identity across live face-offset descriptors while rejecting redrawn same-ID instances");
+    }
+
+    private static async Task TestR1P1InitialZeroRevisionAndConcurrentStopSerializationAsync(Action<bool, string> check)
+    {
+        // R1 P1 #4: Initial CaptureRevision == 0 MUST be validated when revision advances 0 -> 1 mid-flight!
+        nint disp = (nint)0x4001;
+        long authRev = 0; // Initial DesktopRevision starts at 0!
+        var gate = new TaskCompletionSource<IReadOnlyList<DetectedFaceObservation>>(TaskCreationOptions.RunContinuationsAsynchronously);
+        bool? lastStreamEnabled = null;
+        int streamCalls = 0;
+
+        using var tracker = new FaceAnchorTracker(
+            detector: (_, _) => gate.Task,
+            streamControl: (enabled, _, _) =>
+            {
+                lastStreamEnabled = enabled;
+                streamCalls++;
+            },
+            nowProvider: () => 5.0,
+            authorizationRevisionProvider: () => Volatile.Read(ref authRev));
+
+        var anchor = new FaceTrackedAnchorDescriptor("z1", disp, 10, 0.50, 0.50, null, FaceAnchorTargetKind.DrawingShape);
+        var geom = new FaceDisplayGeometry(disp, 1920, 1080, 1.0);
+        tracker.ReconcileAnchors([anchor], geom);
+
+        var p0 = new DisposableProbe();
+        Task run0 = tracker.ProcessIncomingFrameAsync(new FaceTrackingFrameInput(disp, 320, 240, 5.0, p0, captureRevision: 0));
+        // Desktop revision bumps 0 -> 1 mid-flight (e.g. WGC item closed or screen revoked):
+        Interlocked.Increment(ref authRev);
+        gate.SetResult([new DetectedFaceObservation(0.45, 0.45, 0.10, 0.10)]);
+        await run0.ConfigureAwait(false);
+        bool zeroRevRejectedMidFlight = p0.DisposeCount == 1 && tracker.GetTrackStatesSnapshot()[0].HasLockedOnce == false;
+
+        // Pre-flight rev 0 packet is also dropped when current authRev == 1:
+        var pStale = new DisposableProbe();
+        await tracker.ProcessIncomingFrameAsync(new FaceTrackingFrameInput(disp, 320, 240, 6.0, pStale, captureRevision: 0)).ConfigureAwait(false);
+        bool zeroRevRejectedPreFlight = pStale.DisposeCount == 1 && tracker.ProcessedFrameCount == 1;
+
+        // R1 P1 #3: Concurrent ReconcileAnchors + Stop MUST serialize streamControl so final Stop wins cleanly!
+        var raceTasks = new List<Task>();
+        for (int iter = 0; iter < 50; iter++)
+        {
+            raceTasks.Add(Task.Run(() => tracker.ReconcileAnchors([anchor], geom)));
+            raceTasks.Add(Task.Run(() => tracker.Stop()));
+        }
+        await Task.WhenAll(raceTasks).ConfigureAwait(false);
+        tracker.Stop();
+        bool stopWonDeterministically = !tracker.IsTrackingActive && lastStreamEnabled == false && streamCalls > 0;
+
+        check(zeroRevRejectedMidFlight && zeroRevRejectedPreFlight && stopWonDeterministically,
+            "v1.83 R1 P1 #3/#4: Initial CaptureRevision=0 is strictly verified across 0->1 transitions and concurrent Reconcile/Stop serializes streamControl");
     }
 }

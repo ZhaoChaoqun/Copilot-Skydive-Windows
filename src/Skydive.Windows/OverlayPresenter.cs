@@ -1527,13 +1527,26 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
                         resolvedEraserCanvas = existingBoard.FindEnclosingCanvasId(firstPhys.X, firstPhys.Y);
                     }
                     int? eraserOwner = resolvedEraserCanvas is null ? ResolveDesktopOwnerPid() : null;
+                    Func<InkStrokeRecord, (double DxPic, double DyPic)>? strokeOffsetProvider = null;
+                    if (resolvedEraserCanvas is null && _canvas is { } canvasForOffsets &&
+                        map is { ImageWidth: > 0, ImageHeight: > 0, DesktopWidth: > 0, DesktopHeight: > 0 } em)
+                    {
+                        double toPicX = em.ImageWidth / em.DesktopWidth;
+                        double toPicY = em.ImageHeight / em.DesktopHeight;
+                        strokeOffsetProvider = stroke =>
+                        {
+                            var (dxPhys, dyPhys) = canvasForOffsets.GetDesktopStrokeFaceOffsetPhysicalOnUi(stroke.Id, stroke.OwnerPid);
+                            return (dxPhys * toPicX, dyPhys * toPicY);
+                        };
+                    }
                     var outcome = _inkLayer.Execute(new InkCommandRequest(
                         InkToolKind.Eraser,
                         eraser.Gesture,
                         inkPts,
                         Size: eraser.Width,
                         CanvasId: resolvedEraserCanvas,
-                        OwnerPid: eraserOwner));
+                        OwnerPid: eraserOwner,
+                        StrokeOffsetProvider: strokeOffsetProvider));
                     int removedCount = 0;
                     if (outcome.ErasedStrokeInstanceIds is { Count: > 0 } erasedInstanceIds)
                     {

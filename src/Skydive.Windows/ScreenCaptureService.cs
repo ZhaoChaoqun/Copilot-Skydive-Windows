@@ -970,7 +970,6 @@ public sealed class ScreenCaptureService : IDisposable
 
         if (Volatile.Read(ref _disposed) != 0 ||
             IsCaptureBlocked?.Invoke() == true ||
-            HasPendingOverlayPublish?.Invoke() == true ||
             !ActionGate.HasInteractiveDesktop())
         {
             if (IsCaptureBlocked?.Invoke() == true)
@@ -978,7 +977,7 @@ public sealed class ScreenCaptureService : IDisposable
             return;
         }
 
-        // Foreground screenshot captures always win `_captureLock`.
+        // Foreground screenshot captures always win `_captureLock` (and keep their own publish barrier).
         if (!_captureLock.Wait(0))
             return;
 
@@ -993,7 +992,6 @@ public sealed class ScreenCaptureService : IDisposable
             if (Volatile.Read(ref _disposed) != 0 ||
                 Volatile.Read(ref _faceTrackingEnabledFlag) == 0 ||
                 IsCaptureBlocked?.Invoke() == true ||
-                HasPendingOverlayPublish?.Invoke() == true ||
                 !ActionGate.HasInteractiveDesktop())
             {
                 return;
@@ -1025,6 +1023,14 @@ public sealed class ScreenCaptureService : IDisposable
             if (frame is null)
                 return;
 
+            // Consuming a newer frame from the pool MUST invalidate cached pixels immediately, even if
+            // the frame is later dropped due to size change or duplicate timestamp!
+            lock (_signalLock)
+            {
+                _cachedPixels = null;
+                VerifyDesktopRevision(revision, CancellationToken.None);
+            }
+
             var contentSize = frame.ContentSize;
             if (contentSize.Width <= 0 || contentSize.Height <= 0)
                 return;
@@ -1032,6 +1038,7 @@ public sealed class ScreenCaptureService : IDisposable
             if (contentSize.Width != _poolSize.Width || contentSize.Height != _poolSize.Height)
             {
                 _poolSize = contentSize;
+                _thumbnailBuffer.Reset();
                 _framePool.Recreate(_d3dDevice!, DirectXPixelFormat.B8G8R8A8UIntNormalized, 2, contentSize);
                 return;
             }
@@ -1039,13 +1046,6 @@ public sealed class ScreenCaptureService : IDisposable
             double frameTime = frame.SystemRelativeTime.TotalSeconds;
             if (frameTime <= lastFrameTime)
                 return;
-
-            lock (_signalLock)
-            {
-                // Consuming newer WGC damage invalidates cached pixels so normal captures never return stale bitmaps.
-                _cachedPixels = null;
-                VerifyDesktopRevision(revision, CancellationToken.None);
-            }
 
             using var copied = await WinRtSoftwareBitmap.CreateCopyFromSurfaceAsync(frame.Surface)
                 .AsTask()

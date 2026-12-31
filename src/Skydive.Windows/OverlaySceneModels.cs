@@ -443,7 +443,8 @@ internal sealed class ShapeSceneItem(
         CanvasId,
         DisplayHandle,
         OwnerPid,
-        SourceInkStroke);
+        SourceInkStroke,
+        TrackFace);
 
     public ShapeSceneItem CloneWithId(string newId) => new(
         newId,
@@ -459,5 +460,6 @@ internal sealed class ShapeSceneItem(
         CanvasId,
         DisplayHandle,
         OwnerPid,
-        sourceInkStroke: null);
+        sourceInkStroke: null,
+        trackFace: TrackFace);
 }
