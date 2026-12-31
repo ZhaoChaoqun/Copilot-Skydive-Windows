@@ -124,6 +124,7 @@ internal static class V181KaldiFbankAndOnnxSpeakerTests
 
             bool shaValid = SpeakerModelPaths.VerifyFileSha256(modelFile, realDigest);
             bool shaRejectWrong = !SpeakerModelPaths.VerifyFileSha256(modelFile, new string('0', 64));
+            bool shaRejectBlank = !SpeakerModelPaths.VerifyFileSha256(modelFile, "   ");
             bool shaRejectMissing = !SpeakerModelPaths.VerifyFileSha256(Path.Combine(tempRoot, "missing.onnx"), realDigest);
             byte[]? verifiedBytes = SpeakerModelPaths.TryReadVerifiedBytes(modelFile, realDigest);
             bool boundedRejectOversize = SpeakerModelPaths.TryReadVerifiedBytes(modelFile, realDigest, maxBytes: 4) is null;
@@ -132,10 +133,11 @@ internal static class V181KaldiFbankAndOnnxSpeakerTests
                   string.Equals(absResolved, modelFile, StringComparison.OrdinalIgnoreCase) &&
                   shaValid &&
                   shaRejectWrong &&
+                  shaRejectBlank &&
                   shaRejectMissing &&
                   verifiedBytes is not null && verifiedBytes.AsSpan().SequenceEqual(payload) &&
                   boundedRejectOversize,
-                $"v1.81 #136: canonical model path rejects relative override ({relIgnored is null}), resolves absolute ({absResolved is not null}), and enforces single-read bounded SHA-256 ({shaValid}/{shaRejectWrong}/{shaRejectMissing}/{boundedRejectOversize})");
+                $"v1.81 #136: canonical model path rejects relative override ({relIgnored is null}), resolves absolute ({absResolved is not null}), and enforces single-read bounded SHA-256 ({shaValid}/{shaRejectWrong}/{shaRejectBlank}/{shaRejectMissing}/{boundedRejectOversize})");
         }
         finally
         {

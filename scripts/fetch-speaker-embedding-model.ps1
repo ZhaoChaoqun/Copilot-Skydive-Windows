@@ -64,8 +64,9 @@ try {
     }
 
     # Compatible with both Windows PowerShell 5.1 (.NET Framework) and PowerShell 7+
+    # Use [NullString]::Value so PS 5.1 passes true CLR null rather than "" for backupFileName.
     if (Test-Path -LiteralPath $targetPath -PathType Leaf) {
-        [System.IO.File]::Replace($tempPath, $targetPath, $null)
+        [System.IO.File]::Replace($tempPath, $targetPath, [NullString]::Value)
     } else {
         [System.IO.File]::Move($tempPath, $targetPath)
     }

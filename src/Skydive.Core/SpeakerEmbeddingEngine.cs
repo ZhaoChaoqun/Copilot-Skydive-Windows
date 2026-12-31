@@ -697,6 +697,7 @@ public static class SpeakerModelPaths
     /// <paramref name="expectedHexSha256"/>. Returns <c>false</c> on I/O errors or digest mismatch.
     /// </summary>
     public static bool VerifyFileSha256(string filePath, string expectedHexSha256) =>
+        !string.IsNullOrWhiteSpace(expectedHexSha256) &&
         TryReadVerifiedBytes(filePath, expectedHexSha256) is not null;
 
     /// <summary>
