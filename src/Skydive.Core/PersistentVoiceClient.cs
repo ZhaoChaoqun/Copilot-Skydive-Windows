@@ -836,6 +836,8 @@ public sealed partial class PersistentVoiceClient : IDisposable
                 live.UtteranceId != uid || (live.ItemId is not null && live.ItemId != item))))
         {
             _activeShadow.AmbiguousIdentity = true;
+            _activeShadow.FirstActionableClauseAt = null;
+            _activeShadow.ClausePrefixCandidate = null;
             return;
         }
         _activeShadow.BoundUid = uid;
@@ -4163,54 +4165,67 @@ public sealed partial class PersistentVoiceClient : IDisposable
             if (shouldIsolateTaintedDormancy)
                 TriggerTaintedGenerationDormancyIsolation();
 
-            if (Volatile.Read(ref _stopped) == 0)
+            try
             {
-                if (shadowEvalToEmit is { } shadowEval)
+                if (Volatile.Read(ref _stopped) == 0)
                 {
-                    LogPartialShadowEval(shadowEval, shadowEvalUtteranceId);
-                    PartialShadowEvaluated?.Invoke(shadowEval);
+                    if (shadowEvalToEmit is { } shadowEval)
+                    {
+                        try
+                        {
+                            LogPartialShadowEval(shadowEval, shadowEvalUtteranceId);
+                            PartialShadowEvaluated?.Invoke(shadowEval);
+                        }
+                        catch { /* Observation telemetry/subscribers must never block Final transcript delivery. */ }
+                    }
+                    if (clauseTimelineToEmit is { } clauseTimeline)
+                    {
+                        try
+                        {
+                            LogPartialClauseTimeline(clauseTimeline, shadowEvalUtteranceId);
+                            PartialClauseTimelineEvaluated?.Invoke(clauseTimeline);
+                        }
+                        catch { /* Observation telemetry/subscribers must never block Final transcript delivery. */ }
+                    }
+
+                    if (intermediateToEmit is { } inter)
+                    {
+                        IntermediateHypothesisReceived?.Invoke(inter.Text, inter.ItemId);
+                        if (inter.EmitMetricsBrakePath)
+                            IntermediateHypothesisWithMetricsReceived?.Invoke(inter.Text, inter.ItemId, inter.Metrics);
+                    }
+
+                    if (deltaToEmit is { } dlt)
+                    {
+                        DeltaReceived?.Invoke(dlt.Text, dlt.ItemId);
+                        if (dlt.EmitMetricsBrakePath)
+                            DeltaWithMetricsReceived?.Invoke(dlt.Text, dlt.ItemId, dlt.Metrics);
+                    }
+
+                    if (stablePartialToEmit is { } stable)
+                        StablePartialReceived?.Invoke(stable.Text, stable.ItemId, stable.Metrics);
+
+                    if (completedToEmit is { } comp)
+                        CompletedTranscriptReceived?.Invoke(comp.ItemId, comp.Transcript, comp.Metrics);
+
+                    if (toEmit != null)
+                        TranscriptReceived?.Invoke(toEmit);
+                    else if (emptyCompletedRawLength is { } rawLen)
+                        EmptyTranscriptCompleted?.Invoke(rawLen);
+
+                    if (errorToEmit is { } err)
+                        TranscriptionErrorReceived?.Invoke(err.Code, err.Message, err.ItemId);
                 }
-                if (clauseTimelineToEmit is { } clauseTimeline)
-                {
-                    LogPartialClauseTimeline(clauseTimeline, shadowEvalUtteranceId);
-                    PartialClauseTimelineEvaluated?.Invoke(clauseTimeline);
-                }
-
-                if (intermediateToEmit is { } inter)
-                {
-                    IntermediateHypothesisReceived?.Invoke(inter.Text, inter.ItemId);
-                    if (inter.EmitMetricsBrakePath)
-                        IntermediateHypothesisWithMetricsReceived?.Invoke(inter.Text, inter.ItemId, inter.Metrics);
-                }
-
-                if (deltaToEmit is { } dlt)
-                {
-                    DeltaReceived?.Invoke(dlt.Text, dlt.ItemId);
-                    if (dlt.EmitMetricsBrakePath)
-                        DeltaWithMetricsReceived?.Invoke(dlt.Text, dlt.ItemId, dlt.Metrics);
-                }
-
-                if (stablePartialToEmit is { } stable)
-                    StablePartialReceived?.Invoke(stable.Text, stable.ItemId, stable.Metrics);
-
-                if (completedToEmit is { } comp)
-                    CompletedTranscriptReceived?.Invoke(comp.ItemId, comp.Transcript, comp.Metrics);
-
-                if (toEmit != null)
-                    TranscriptReceived?.Invoke(toEmit);
-                else if (emptyCompletedRawLength is { } rawLen)
-                    EmptyTranscriptCompleted?.Invoke(rawLen);
-
-                if (errorToEmit is { } err)
-                    TranscriptionErrorReceived?.Invoke(err.Code, err.Message, err.ItemId);
             }
-
-            // Signal completion AFTER TranscriptReceived has been delivered so finite-stream drain never races.
-            if (completedToSignal is not null)
+            finally
             {
-                completedToSignal.TrySetResult();
-                lock (_stateLock)
-                    _inFlightFinalDeliveries.Remove(completedToSignal.Task);
+                // Signal completion AFTER TranscriptReceived has been delivered so finite-stream drain never races or hangs!
+                if (completedToSignal is not null)
+                {
+                    completedToSignal.TrySetResult();
+                    lock (_stateLock)
+                        _inFlightFinalDeliveries.Remove(completedToSignal.Task);
+                }
             }
         }
     }
@@ -7071,6 +7086,8 @@ public sealed partial class PersistentVoiceClient : IDisposable
 
         public PartialASRShadowSnapshot MakePreCommitSnapshotAndReset()
         {
+            // P1 #1: Never publish cross-UID ambiguous partial clause timeline fields on a different utterance's Final!
+            bool timelineValid = !AmbiguousIdentity;
             string? candidatePartial = StablePartialText ?? LatestPartialText;
             var snapshot = new PartialASRShadowSnapshot(
                 LastVoicedFrameAt: LastVoicedFrameAt,
@@ -7081,10 +7098,10 @@ public sealed partial class PersistentVoiceClient : IDisposable
                 FirstStablePartial: StablePartialText,
                 StoppedLatestPartial: LatestPartialText ?? string.Empty,
                 SpeechStartedAt: SpeechStartedAt,
-                FirstPartialAt: FirstPartialAt,
-                PartialRevisionCount: PartialRevisionCount,
-                FirstActionableClauseAt: FirstActionableClauseAt,
-                ClausePrefixCandidate: ClausePrefixCandidate);
+                FirstPartialAt: timelineValid ? FirstPartialAt : null,
+                PartialRevisionCount: timelineValid ? PartialRevisionCount : 0,
+                FirstActionableClauseAt: timelineValid ? FirstActionableClauseAt : null,
+                ClausePrefixCandidate: timelineValid ? ClausePrefixCandidate : null);
             Reset();
             return snapshot;
         }
@@ -7103,18 +7120,27 @@ public sealed partial class PersistentVoiceClient : IDisposable
                 return null;
             }
 
-            FirstPartialAt ??= now;
-            if (!FirstActionableClauseAt.HasValue &&
-                PartialASRShadowEvaluator.ExtractActionableClausePrefix(trimmed) is { } clausePrefix)
+            if (AmbiguousIdentity)
             {
-                FirstActionableClauseAt = now;
-                ClausePrefixCandidate = clausePrefix;
+                FirstActionableClauseAt = null;
+                ClausePrefixCandidate = null;
+            }
+            else
+            {
+                FirstPartialAt ??= now;
+                if (!FirstActionableClauseAt.HasValue &&
+                    PartialASRShadowEvaluator.ExtractActionableClausePrefix(trimmed) is { } clausePrefix)
+                {
+                    FirstActionableClauseAt = now;
+                    ClausePrefixCandidate = clausePrefix;
+                }
             }
 
             LatestPartialText = trimmed;
             if (!string.Equals(normalized, LastPartialNormalized, StringComparison.Ordinal))
             {
-                PartialRevisionCount++;
+                if (!AmbiguousIdentity)
+                    PartialRevisionCount++;
                 LastPartialNormalized = normalized;
                 LastPartialChangedAt = now;
                 if (FirstStablePartialAt.HasValue &&

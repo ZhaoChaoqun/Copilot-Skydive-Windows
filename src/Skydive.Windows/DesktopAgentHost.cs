@@ -188,8 +188,9 @@ public sealed class DesktopAgentHost : IDisposable
         }
 
         // PR #188: On system wake when desktop is unlocked, re-warm idle Responses KV/HTTP connections
-        // AND wake an ALREADY-ACTIVE dormant voice socket in parallel; NEVER auto-start stopped voice
-        // or open the microphone during text-only mode!
+        // AND wake an ALREADY-ACTIVE dormant voice socket in parallel.
+        // Windows intentional privacy policy: NEVER auto-open cold ASR WebSockets or the microphone before
+        // the user explicitly starts voice (zero unprompted auth popups / zero background sockets in text-only mode).
         if (prewarm is null && voice is null)
             return;
 
