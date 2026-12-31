@@ -219,6 +219,7 @@ internal static class V183ScreenFaceAnchorTrackingTests
                     streamDisableCalls++;
                     activeStreamDisp = 0;
                 }
+                return true;
             },
             nowProvider: () => now,
             authorizationRevisionProvider: () => authRev);
@@ -333,6 +334,7 @@ internal static class V183ScreenFaceAnchorTrackingTests
             {
                 lastStreamEnabled = enabled;
                 streamCalls++;
+                return true;
             },
             nowProvider: () => 5.0,
             authorizationRevisionProvider: () => Volatile.Read(ref authRev));
@@ -365,7 +367,27 @@ internal static class V183ScreenFaceAnchorTrackingTests
         tracker.Stop();
         bool stopWonDeterministically = !tracker.IsTrackingActive && lastStreamEnabled == false && streamCalls > 0;
 
-        check(zeroRevRejectedMidFlight && zeroRevRejectedPreFlight && stopWonDeterministically,
-            "v1.83 R1 P1 #3/#4: Initial CaptureRevision=0 is strictly verified across 0->1 transitions and concurrent Reconcile/Stop serializes streamControl");
+        // R2 P1 #2: Rejected streamControl(true) while blocked MUST NOT poison _appliedStreamEnabled,
+        // so subsequent re-authorization cleanly enables sampling!
+        bool allowStream = false;
+        int actualStreamEnabledCount = 0;
+        using var reauthTracker = new FaceAnchorTracker(
+            detector: (_, _) => Task.FromResult<IReadOnlyList<DetectedFaceObservation>>([]),
+            streamControl: (enabled, _, _) =>
+            {
+                if (!enabled) return true;
+                if (!allowStream) return false;
+                actualStreamEnabledCount++;
+                return true;
+            },
+            nowProvider: () => 10.0);
+        reauthTracker.ReconcileAnchors([anchor], geom); // rejected because allowStream=false
+        bool rejectedDidNotCount = actualStreamEnabledCount == 0;
+        allowStream = true;
+        reauthTracker.ReconcileAnchors([anchor], geom); // same display -> MUST now succeed!
+        bool reauthSucceeded = actualStreamEnabledCount == 1;
+
+        check(zeroRevRejectedMidFlight && zeroRevRejectedPreFlight && stopWonDeterministically && rejectedDidNotCount && reauthSucceeded,
+            "v1.83 R1/R2 P1 #2/#3/#4: Initial CaptureRevision=0 strictly verified, concurrent Reconcile/Stop serialized, and rejected stream enable recovers on re-authorization");
     }
 }

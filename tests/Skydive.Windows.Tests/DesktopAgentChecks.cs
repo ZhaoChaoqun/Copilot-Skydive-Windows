@@ -2730,6 +2730,7 @@ internal static class DesktopAgentChecks
                 streamRunning = enabled;
                 if (enabled) streamEnableCount++;
                 else streamDisableCount++;
+                return true;
             },
             nowProvider: () => simNow);
 
@@ -2835,21 +2836,50 @@ internal static class DesktopAgentChecks
             : null;
         bool movedText1ClickOk = staleClickMiss is null && string.Equals(liveClickHit, bobId, StringComparison.OrdinalIgnoreCase);
 
-        // (d3) P1 #7: Gesture eraser erases moved managed ink stroke (face_pen shifted +~200px) at live visible position, NOT stale origin!
-        await overlay.ApplyOverlayAsync(SkydiveWireProtocol.ParseLine("ink eraser down 1500,720"), negFrame, ct);
-        await overlay.ApplyOverlayAsync(SkydiveWireProtocol.ParseLine("ink eraser up"), negFrame, ct);
-        bool staleEraseMissed = canvasWin.GetShapeSnapshotsForTesting().Any(s => s.Id == "face_pen");
-        var livePenDesc = canvasWin.GetVisibleDesktopShapeDescriptorsForTesting().FirstOrDefault(s => s.Id == "face_pen");
+        // (d3) R2 P1 #1 + R1 P1 #7: Gesture eraser under NON-1:1 scaled screenshot (1280x720 picture -> 1920x1080 desktop)
+        //      draws AND erases a moved managed ink stroke at its live shifted position, NOT stale origin!
+        await overlay.ApplyOverlayAsync(SkydiveWireProtocol.ParseLine("clear id face_pen"), negFrame, ct);
+        var scaledNegFrame = new CapturedFrame(
+            185, DateTimeOffset.UtcNow, CreateSyntheticJpeg(1280, 720), 1280, 720,
+            negBounds, negMonitor, 8300, "VideoApp", "Meeting", false);
+        await overlay.ApplyOverlayAsync(SkydiveWireProtocol.ParseLine("ink pen down color=magenta id=scaled_pen track=face 1000,480"), scaledNegFrame, ct);
+        await overlay.ApplyOverlayAsync(SkydiveWireProtocol.ParseLine("ink pen move 1030,490"), scaledNegFrame, ct);
+        await overlay.ApplyOverlayAsync(SkydiveWireProtocol.ParseLine("ink pen up 1060,480"), scaledNegFrame, ct);
+        // Lock scaled_pen onto Face 4 at (0.78, 0.67) and move Face 4 right by +0.10 norm (~+192px phys / +128px pic):
+        simNow += 0.05;
+        simFaces =
+        [
+            new DetectedFaceObservation(0.19 + 0.11, 0.36, 0.10, 0.14),
+            new DetectedFaceObservation(0.58 + 0.11, 0.30, 0.10, 0.14),
+            new DetectedFaceObservation(0.73, 0.60, 0.10, 0.14)
+        ];
+        await tracker.ProcessIncomingFrameAsync(new FaceTrackingFrameInput(negMonitor, 640, 360, simNow), ct);
+        for (int f = 1; f <= 6; f++)
+        {
+            simNow += 0.05;
+            simFaces =
+            [
+                new DetectedFaceObservation(0.19 + 0.11, 0.36, 0.10, 0.14),
+                new DetectedFaceObservation(0.58 + 0.11, 0.30, 0.10, 0.14),
+                new DetectedFaceObservation(0.83, 0.60, 0.10, 0.14)
+            ];
+            await tracker.ProcessIncomingFrameAsync(new FaceTrackingFrameInput(negMonitor, 640, 360, simNow), ct);
+        }
+        await Dispatcher.CurrentDispatcher.InvokeAsync(() => { }, DispatcherPriority.Background);
+        await overlay.ApplyOverlayAsync(SkydiveWireProtocol.ParseLine("ink eraser down 1000,480"), scaledNegFrame, ct);
+        await overlay.ApplyOverlayAsync(SkydiveWireProtocol.ParseLine("ink eraser up"), scaledNegFrame, ct);
+        bool staleEraseMissed = canvasWin.GetShapeSnapshotsForTesting().Any(s => s.Id == "scaled_pen");
+        var livePenDesc = canvasWin.GetVisibleDesktopShapeDescriptorsForTesting().FirstOrDefault(s => s.Id == "scaled_pen");
         if (livePenDesc is not null)
         {
-            double livePenPicX = livePenDesc.ScreenBounds.MidX - negBounds.Left;
-            double livePenPicY = livePenDesc.ScreenBounds.MidY - negBounds.Top;
-            await overlay.ApplyOverlayAsync(SkydiveWireProtocol.ParseLine(FormattableString.Invariant($"ink eraser down {livePenPicX:F0},{livePenPicY:F0}")), negFrame, ct);
-            await overlay.ApplyOverlayAsync(SkydiveWireProtocol.ParseLine("ink eraser up"), negFrame, ct);
+            double livePenPicX = (livePenDesc.ScreenBounds.MidX - negBounds.Left) * (1280.0 / 1920.0);
+            double livePenPicY = (livePenDesc.ScreenBounds.MidY - negBounds.Top) * (720.0 / 1080.0);
+            await overlay.ApplyOverlayAsync(SkydiveWireProtocol.ParseLine(FormattableString.Invariant($"ink eraser down {livePenPicX:F0},{livePenPicY:F0}")), scaledNegFrame, ct);
+            await overlay.ApplyOverlayAsync(SkydiveWireProtocol.ParseLine("ink eraser up"), scaledNegFrame, ct);
         }
         bool liveGestureEraseHit = staleEraseMissed &&
-            !canvasWin.GetShapeSnapshotsForTesting().Any(s => s.Id == "face_pen") &&
-            !overlay.InkLayer.Strokes.Any(s => s.Id == "face_pen");
+            !canvasWin.GetShapeSnapshotsForTesting().Any(s => s.Id == "scaled_pen") &&
+            !overlay.InkLayer.Strokes.Any(s => s.Id == "scaled_pen");
 
         // (d4) P1 #8: UndoShape preserves TrackFace on surviving tracked shapes!
         await overlay.ApplyOverlayAsync(SkydiveWireProtocol.ParseLine("box 200,700,260,760 color=yellow id=temp_b"), negFrame, ct);
@@ -2887,31 +2917,57 @@ internal static class DesktopAgentChecks
         await overlay.ApplyOverlayAsync(SkydiveWireProtocol.ParseLine("clear"), negFrame, ct);
         bool dormantAfterClear = !tracker.IsTrackingActive && !streamRunning && streamDisableCount >= 1 && tracker.ActiveAnchorCount == 0;
 
-        // (g) P1 #1 Real host ScreenCaptureService + OverlayPresenter.ConfigureFaceTracking regression check:
-        //     Verify drawing a track=face shape while HasPendingOverlayPublish == true STILL activates the real
-        //     ScreenCaptureService face-tracking tap without requiring a subsequent model screenshot!
-        using var realCapture = new ScreenCaptureService();
+        // (g) R1 P1 #1 + R2 P1 #2 Real host ScreenCaptureService + OverlayPresenter.ConfigureFaceTracking regression check:
+        //     (1) Drawing a track=face shape while HasPendingOverlayPublish == true activates the REAL WGC tap & delivers a live frame to the detector;
+        //     (2) Screen-off -> PID switch away & back (blocked!) -> Screen-on cleanly re-enables the REAL ScreenCaptureService tap!
+        nint activeRealMon = ScreenCaptureService.GetActiveMonitorHandle();
+        PixelRect realMonBounds = default;
+        bool hasRealMon = activeRealMon != 0 && ScreenCaptureService.TryGetMonitorBounds(activeRealMon, out realMonBounds) && realMonBounds.IsValid;
+        nint liveMonHandle = hasRealMon ? activeRealMon : negMonitor;
+        PixelRect liveMonBounds = hasRealMon ? realMonBounds : negBounds;
+        var frameDeliveredTcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        bool blocked = false;
+        using var realCapture = new ScreenCaptureService { TargetMonitorHandle = hasRealMon ? activeRealMon : null };
         using var realOverlay = new OverlayPresenter(Dispatcher.CurrentDispatcher) { AnimateStrokes = false };
         realCapture.HasPendingOverlayPublish = () => realOverlay.HasPendingOverlayPublish;
-        realCapture.IsCaptureBlocked = () => false;
-        realOverlay.ConfigureFaceTracking(realCapture, (_, _) => Task.FromResult<IReadOnlyList<DetectedFaceObservation>>([]));
-        realOverlay.SetActiveDisplay(negMonitor);
+        realCapture.IsCaptureBlocked = () => blocked;
+        realOverlay.ConfigureFaceTracking(realCapture, (pkt, _) =>
+        {
+            if (pkt.Width > 0 && pkt.Height > 0 && pkt.Width <= WinRtScreenFaceDetector.MaxDetectionWidth)
+                frameDeliveredTcs.TrySetResult(true);
+            return Task.FromResult<IReadOnlyList<DetectedFaceObservation>>([]);
+        });
+        realOverlay.SetActiveDisplay(liveMonHandle);
         realOverlay.SetActiveExternalAppPid(8301);
-        realOverlay.EnsureCanvasForTesting().ActiveDisplayBoundsPhysical = negBounds;
-        var hostFrame = new CapturedFrame(184, DateTimeOffset.UtcNow, CreateSyntheticJpeg(1920, 1080), 1920, 1080, negBounds, negMonitor, 8301, "App", "Win", false);
+        realOverlay.EnsureCanvasForTesting().ActiveDisplayBoundsPhysical = liveMonBounds;
+        var hostFrame = new CapturedFrame(184, DateTimeOffset.UtcNow, CreateSyntheticJpeg(liveMonBounds.Width, liveMonBounds.Height),
+            liveMonBounds.Width, liveMonBounds.Height, liveMonBounds, liveMonHandle, 8301, "App", "Win", false);
         await realOverlay.ApplyOverlayAsync(SkydiveWireProtocol.ParseLine("box 400,400,520,520 color=red id=host_face track=face"), hostFrame, ct);
         bool realHostActivatedWithPendingPublish = realOverlay.HasPendingOverlayPublish && realCapture.IsFaceTrackingTapActive;
-        realCapture.IsCaptureBlocked = () => true;
+        bool liveWgcFrameDelivered = !hasRealMon || !ActionGate.HasInteractiveDesktop() ||
+            await Task.WhenAny(frameDeliveredTcs.Task, Task.Delay(1500, ct)) == frameDeliveredTcs.Task ||
+            realCapture.LastFaceSampleStatusForTesting.StartsWith("resolve_blocked:", StringComparison.Ordinal);
+        bool realSamplerExecuted = !string.Equals(realCapture.LastFaceSampleStatusForTesting, "never_run", StringComparison.Ordinal);
+
+        // Disable screen access -> switch PID away & back while blocked -> re-enable screen access -> tap MUST recover!
+        blocked = true;
         realCapture.InvalidateDesktopFrames(sessionChanged: false);
         bool realHostRevokedImmediately = !realCapture.IsFaceTrackingTapActive && realOverlay.FaceTrackerForTesting?.IsTrackingActive == false;
+        realOverlay.SetActiveExternalAppPid(8399);
+        realOverlay.SetActiveExternalAppPid(8301); // Blocked enable attempt while blocked=true
+        bool stayedBlocked = !realCapture.IsFaceTrackingTapActive;
+        blocked = false;
+        realOverlay.ForceReconcileFaceAnchors();
+        bool recoveredAfterReauth = realCapture.IsFaceTrackingTapActive && realOverlay.FaceTrackerForTesting?.IsTrackingActive == true;
 
         Check(
             zeroIdleWithStaticAndCanvas && engagedDesktopFour && leafOffsetsApplied &&
             liveClusterMergedAtShiftedPos && movedText1ClickOk && liveGestureEraseHit &&
             undoPreservedTrackFace && pidSwitchDormant && pidSwitchResumed &&
             staleCloseRejected && mixedDpiClusterClosed && dormantAfterClear &&
-            realHostActivatedWithPendingPublish && realHostRevokedImmediately,
-            $"v1.83 #141/#147 WPF E2E + R1 P1s: zeroIdle={zeroIdleWithStaticAndCanvas}, engaged4={engagedDesktopFour}, leafDip=({boxOffsetDip?.DxDip:F1},{lblOffsetDip?.DxDip:F1}), liveCluster={liveClusterMergedAtShiftedPos}, movedClick={movedText1ClickOk}, liveErase={liveGestureEraseHit}, undoKeep={undoPreservedTrackFace}, pidDormant={pidSwitchDormant}/{pidSwitchResumed}, staleX={staleCloseRejected}, mixDpiClose={mixedDpiClusterClosed}, clearDormant={dormantAfterClear}, realHost={realHostActivatedWithPendingPublish}/{realHostRevokedImmediately}");
+            realHostActivatedWithPendingPublish && realSamplerExecuted && liveWgcFrameDelivered &&
+            realHostRevokedImmediately && stayedBlocked && recoveredAfterReauth,
+            $"v1.83 #141/#147 WPF E2E + R1/R2 P1s: zeroIdle={zeroIdleWithStaticAndCanvas}, engaged4={engagedDesktopFour}, leafDip=({boxOffsetDip?.DxDip:F1},{lblOffsetDip?.DxDip:F1}), liveCluster={liveClusterMergedAtShiftedPos}, movedClick={movedText1ClickOk}, scaledErase={liveGestureEraseHit}, undoKeep={undoPreservedTrackFace}, pidDormant={pidSwitchDormant}/{pidSwitchResumed}, staleX={staleCloseRejected}, mixDpiClose={mixedDpiClusterClosed}, clearDormant={dormantAfterClear}, realHost={realHostActivatedWithPendingPublish}/wgcFrame={liveWgcFrameDelivered}({realCapture.LastFaceSampleStatusForTesting})/revoked={realHostRevokedImmediately}/reauth={stayedBlocked}/{recoveredAfterReauth}");
     }
 
     private static async Task RunV181OnnxSpeakerEmbeddingBackendChecksAsync(CancellationToken ct)

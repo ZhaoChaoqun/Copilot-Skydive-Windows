@@ -1531,8 +1531,8 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
                     if (resolvedEraserCanvas is null && _canvas is { } canvasForOffsets &&
                         map is { ImageWidth: > 0, ImageHeight: > 0, DesktopWidth: > 0, DesktopHeight: > 0 } em)
                     {
-                        double toPicX = em.ImageWidth / em.DesktopWidth;
-                        double toPicY = em.ImageHeight / em.DesktopHeight;
+                        double toPicX = (double)em.ImageWidth / em.DesktopWidth;
+                        double toPicY = (double)em.ImageHeight / em.DesktopHeight;
                         strokeOffsetProvider = stroke =>
                         {
                             var (dxPhys, dyPhys) = canvasForOffsets.GetDesktopStrokeFaceOffsetPhysicalOnUi(stroke.Id, stroke.OwnerPid);
@@ -2390,7 +2390,14 @@ public sealed class OverlayPresenter : IOverlayPresenter, IDisposable
         if (_disposed || _dispatcher.HasShutdownStarted || _dispatcher.HasShutdownFinished)
             return;
 
-        void ReconcileOnUi() => _canvas?.ForceReconcileFaceAnchorsOnUi();
+        void ReconcileOnUi()
+        {
+            _canvas?.ForceReconcileFaceAnchorsOnUi();
+            FaceAnchorTracker? tracker;
+            lock (_faceTrackingGate)
+                tracker = _faceTracker;
+            tracker?.ResyncStreamControl();
+        }
         if (_dispatcher.CheckAccess())
             ReconcileOnUi();
         else

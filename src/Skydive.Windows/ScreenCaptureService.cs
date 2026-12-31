@@ -79,6 +79,7 @@ public sealed class ScreenCaptureService : IDisposable
     private Action<FaceTrackingFrameInput>? _faceTrackingCallback;
     private double _lastFaceFrameSystemTime = double.NegativeInfinity;
     private int _faceTrackingDispatchScheduled;
+    private int _faceTrackingFramePending;
 
     public long JpegEncodeCount => Interlocked.Read(ref _jpegEncodeCount);
 
@@ -87,6 +88,7 @@ public sealed class ScreenCaptureService : IDisposable
     internal Func<bool>? IsCaptureBlocked { get; set; }
     internal long DesktopRevision => Volatile.Read(ref _desktopRevision);
     internal bool IsFaceTrackingTapActive => Volatile.Read(ref _faceTrackingEnabledFlag) != 0;
+    internal string LastFaceSampleStatusForTesting { get; private set; } = "never_run";
 
     internal static bool IsAccessDenied(Exception error) =>
         error is UnauthorizedAccessException or System.Security.SecurityException or
@@ -222,7 +224,18 @@ public sealed class ScreenCaptureService : IDisposable
             if (_framePool is not null && IsCaptureBlocked?.Invoke() == true)
                 DisposeSessionLocked();
         }
-        finally { _captureLock.Release(); }
+        finally
+        {
+            _captureLock.Release();
+        }
+
+        if (Volatile.Read(ref _faceTrackingEnabledFlag) != 0 &&
+            Volatile.Read(ref _faceTrackingFramePending) != 0 &&
+            Volatile.Read(ref _disposed) == 0 &&
+            IsCaptureBlocked?.Invoke() != true)
+        {
+            ScheduleFaceTrackingDispatch();
+        }
     }
 
     private void InvalidateDesktopFramesLocked()
@@ -906,13 +919,13 @@ public sealed class ScreenCaptureService : IDisposable
         return combined;
     }
 
-    internal void SetFaceTrackingTap(bool enabled, nint targetDisplayHandle, Action<FaceTrackingFrameInput>? onFrame)
+    internal bool SetFaceTrackingTap(bool enabled, nint targetDisplayHandle, Action<FaceTrackingFrameInput>? onFrame)
     {
         if (!enabled || targetDisplayHandle == 0 || onFrame is null ||
             Volatile.Read(ref _disposed) != 0 || IsCaptureBlocked?.Invoke() == true)
         {
             ClearFaceTrackingTap(notifyRevoked: false);
-            return;
+            return !enabled;
         }
 
         lock (_faceTrackingLock)
@@ -924,6 +937,7 @@ public sealed class ScreenCaptureService : IDisposable
         }
 
         ScheduleFaceTrackingDispatch();
+        return true;
     }
 
     private void ClearFaceTrackingTap(bool notifyRevoked)
@@ -933,6 +947,7 @@ public sealed class ScreenCaptureService : IDisposable
         {
             wasEnabled = Volatile.Read(ref _faceTrackingEnabledFlag) != 0;
             Volatile.Write(ref _faceTrackingEnabledFlag, 0);
+            Volatile.Write(ref _faceTrackingFramePending, 0);
             _faceTrackingTargetHandle = 0;
             _faceTrackingCallback = null;
             _lastFaceFrameSystemTime = double.NegativeInfinity;
@@ -1002,26 +1017,35 @@ public sealed class ScreenCaptureService : IDisposable
             {
                 target = ResolveCaptureTarget();
             }
-            catch (InvalidOperationException)
+            catch (InvalidOperationException ex)
             {
+                LastFaceSampleStatusForTesting = $"resolve_blocked:{ex.Message}";
                 // Security screen, password manager, or invalid monitor — never fall back to GDI.
                 return;
             }
 
             if (!target.IsMonitor || target.MonitorHandle != targetDisplay)
+            {
+                LastFaceSampleStatusForTesting = $"wrong_target:mon={target.IsMonitor},got={target.MonitorHandle},want={targetDisplay}";
                 return;
+            }
 
             if (_framePool is null || _sessionClosed || !_activeTargetIsMonitor ||
                 _activeTargetHandle != targetDisplay || _poolRevision != revision)
             {
                 StartWgcSessionLocked(target);
                 _poolRevision = revision;
+                LastFaceSampleStatusForTesting = "wgc_started";
                 return;
             }
 
             DrainAvailableFrames(_framePool, ref frame);
+            Volatile.Write(ref _faceTrackingFramePending, 0);
             if (frame is null)
+            {
+                LastFaceSampleStatusForTesting = "pool_empty";
                 return;
+            }
 
             // Consuming a newer frame from the pool MUST invalidate cached pixels immediately, even if
             // the frame is later dropped due to size change or duplicate timestamp!
@@ -1093,13 +1117,19 @@ public sealed class ScreenCaptureService : IDisposable
             RejectCaptureLocked();
             denial = ex;
         }
-        catch (COMException)
+        catch (COMException ex)
         {
+            LastFaceSampleStatusForTesting = $"com_err:0x{ex.HResult:X8}:{ex.Message}";
             DisposeSessionLocked();
         }
-        catch (InvalidOperationException)
+        catch (InvalidOperationException ex)
         {
+            LastFaceSampleStatusForTesting = $"inv_op:{ex.Message}";
             // Session/desktop revision changed concurrently — drop stale frame cleanly.
+        }
+        catch (Exception ex)
+        {
+            LastFaceSampleStatusForTesting = $"err:{ex.GetType().Name}:{ex.Message}";
         }
         finally
         {
@@ -1127,6 +1157,7 @@ public sealed class ScreenCaptureService : IDisposable
                 return;
             }
 
+            LastFaceSampleStatusForTesting = "delivered";
             callback(packet);
         }
     }
@@ -1595,7 +1626,10 @@ public sealed class ScreenCaptureService : IDisposable
         }
 
         if (wakeFaceTracker)
+        {
+            Volatile.Write(ref _faceTrackingFramePending, 1);
             ScheduleFaceTrackingDispatch();
+        }
     }
 
     private void OnCaptureItemClosed(GraphicsCaptureItem sender, object args)

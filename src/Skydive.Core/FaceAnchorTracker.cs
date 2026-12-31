@@ -633,7 +633,7 @@ public sealed class FaceAnchorTracker : IDisposable
         FaceTrackingFrameInput frame,
         CancellationToken ct);
 
-    public delegate void StreamControlDelegate(
+    public delegate bool StreamControlDelegate(
         bool enabled,
         nint targetDisplayHandle,
         Action<FaceTrackingFrameInput>? onFrame);
@@ -900,9 +900,12 @@ public sealed class FaceAnchorTracker : IDisposable
     /// <summary>
     /// Serializes all <see cref="_streamControl"/> transitions and always converges to the latest
     /// authoritative <c>(_isActive, _activeTargetDisplayHandle)</c> state so a late <c>ReconcileAnchors</c>
-    /// can never re-enable capture after a concurrent <see cref="Stop"/> or <see cref="Dispose"/>.
+    /// can never re-enable capture after a concurrent <see cref="Stop"/> or <see cref="Dispose"/>,
+    /// and a rejected enable (e.g. while screen access is temporarily disabled) never poisons cached state.
     /// </summary>
-    private void SyncStreamControlSerialized()
+    public void ResyncStreamControl() => SyncStreamControlSerialized(forceResync: true);
+
+    private void SyncStreamControlSerialized(bool forceResync = false)
     {
         lock (_streamControlGate)
         {
@@ -914,12 +917,32 @@ public sealed class FaceAnchorTracker : IDisposable
                 desiredDisplay = desiredEnabled ? _activeTargetDisplayHandle : 0;
             }
 
-            if (desiredEnabled == _appliedStreamEnabled && desiredDisplay == _appliedStreamDisplayHandle)
+            if (!forceResync &&
+                desiredEnabled == _appliedStreamEnabled &&
+                desiredDisplay == _appliedStreamDisplayHandle)
+            {
                 return;
+            }
 
-            _appliedStreamEnabled = desiredEnabled;
-            _appliedStreamDisplayHandle = desiredDisplay;
-            _streamControl(desiredEnabled, desiredDisplay, desiredEnabled ? OnIncomingFrame : null);
+            bool applied = _streamControl(desiredEnabled, desiredDisplay, desiredEnabled ? OnIncomingFrame : null);
+            if (desiredEnabled)
+            {
+                if (applied)
+                {
+                    _appliedStreamEnabled = true;
+                    _appliedStreamDisplayHandle = desiredDisplay;
+                }
+                else
+                {
+                    _appliedStreamEnabled = false;
+                    _appliedStreamDisplayHandle = 0;
+                }
+            }
+            else
+            {
+                _appliedStreamEnabled = false;
+                _appliedStreamDisplayHandle = 0;
+            }
         }
     }
 
