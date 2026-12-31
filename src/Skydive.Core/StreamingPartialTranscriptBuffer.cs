@@ -256,7 +256,12 @@ public sealed record PartialASRShadowSnapshot(
     string? PartialTranscript = null,
     bool StablePartialRevised = false,
     string? FirstStablePartial = null,
-    string? StoppedLatestPartial = null)
+    string? StoppedLatestPartial = null,
+    double? SpeechStartedAt = null,
+    double? FirstPartialAt = null,
+    int PartialRevisionCount = 0,
+    double? FirstActionableClauseAt = null,
+    string? ClausePrefixCandidate = null)
 {
     public string? EffectiveFirstStablePartial =>
         FirstStablePartial ?? (FirstStablePartialAt.HasValue ? PartialTranscript : null);
@@ -267,6 +272,23 @@ public sealed record PartialASRShadowSnapshot(
     public PartialASRShadowSnapshot WithCommitTimestamp(double commitAt) =>
         this with { SmartTurnCommitAt = commitAt };
 }
+
+/// <summary>
+/// Phase 0A continuous mid-utterance partial clause timeline emitted as <c>"voice.partial_clause_timeline"</c>
+/// (aligned 1:1 with macOS PR #137 / #172 / #190 <c>PartialClauseTimelineEvaluation</c>).
+/// </summary>
+public sealed record PartialClauseTimelineEvaluation(
+    int PartialRevisionCount,
+    double? FirstPartialAt,
+    double? FirstActionableClauseAt,
+    double? FirstActionablePrefixBeforeAcousticEosMs,
+    double? FirstActionablePrefixBeforeCommitMs,
+    double? FirstActionablePrefixBeforeEosMs,
+    double? UtteranceDurationMs,
+    string? ClausePrefixCandidate,
+    int ClausePrefixChars,
+    bool ClausePrefixMatchedFinal,
+    bool HadStablePartial);
 
 /// <summary>
 /// Deterministic Shadow Mode evaluation metrics emitted as <c>"voice.partial_shadow_eval"</c>
@@ -307,6 +329,107 @@ public static class PartialASRShadowEvaluator
 
     private static bool IsTrailingSentencePunctuation(char ch) =>
         ch is '。' or '.' or ',' or '，' or '!' or '！' or '?' or '？';
+
+    private static readonly char[] ClauseBoundaryTrimChars = [' ', '\t', '\r', '\n', ',', '，', '、', '.', '。', ';', '；', ':', '：'];
+    private static readonly string[] ChineseClauseConnectors = ["然后", "并且", "顺便", "接着", "再帮我", "再把", "帮我", "再", "并", "给", "把"];
+    private static readonly string[] EnglishClauseConnectors = [" and then ", " then ", " and "];
+
+    /// <summary>
+    /// Extracts an actionable leading clause prefix from a continuous mid-utterance partial
+    /// based on explicit ZH/EN multi-clause connectors (macOS PR #137 / #172 <c>extractActionableClausePrefix</c>).
+    /// Never extracts prefixes from negation/cancel/brake utterances.
+    /// </summary>
+    public static string? ExtractActionableClausePrefix(string? text)
+    {
+        string trimmed = (text ?? string.Empty).Trim();
+        if (trimmed.Length == 0 ||
+            IsCorrectionTail(trimmed) ||
+            ActiveTurnBargeInGuard.StartsWithBrakeClause(trimmed, ActiveTurnBargeInGuard.NormalizeSegments(trimmed)))
+        {
+            return null;
+        }
+
+        for (int i = 0; i < ChineseClauseConnectors.Length; i++)
+        {
+            string connector = ChineseClauseConnectors[i];
+            int idx = trimmed.IndexOf(connector, StringComparison.Ordinal);
+            if (idx > 0)
+            {
+                string prefix = trimmed[..idx].Trim(ClauseBoundaryTrimChars);
+                string after = trimmed[(idx + connector.Length)..].Trim(ClauseBoundaryTrimChars);
+                if (prefix.Length >= 4 && (after.Length > 0 || connector.Length >= 2))
+                    return prefix;
+            }
+        }
+
+        string lower = trimmed.ToLowerInvariant();
+        for (int i = 0; i < EnglishClauseConnectors.Length; i++)
+        {
+            string connector = EnglishClauseConnectors[i];
+            int idx = lower.IndexOf(connector, StringComparison.Ordinal);
+            if (idx > 0 && idx <= trimmed.Length)
+            {
+                string prefix = trimmed[..idx].Trim(ClauseBoundaryTrimChars);
+                int wordCount = prefix.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries).Length;
+                if (wordCount >= 2)
+                    return prefix;
+            }
+        }
+
+        return null;
+    }
+
+    /// <summary>
+    /// Evaluates Phase 0A continuous mid-utterance partial timeline metrics without requiring trailing silence,
+    /// separating true acoustic EOS lead (<c>LastVoicedFrameAt</c>) from commit-boundary lead (<c>SmartTurnCommitAt</c>)
+    /// (aligned 1:1 with macOS PR #137 / #172 / #190 <c>evaluateClauseTimeline</c>).
+    /// </summary>
+    public static PartialClauseTimelineEvaluation EvaluateClauseTimeline(
+        PartialASRShadowSnapshot snapshot,
+        string finalTranscript,
+        double finalReceivedAt)
+    {
+        ArgumentNullException.ThrowIfNull(snapshot);
+        double? acousticEosAt = snapshot.LastVoicedFrameAt;
+        double? commitEosAt = snapshot.SmartTurnCommitAt;
+        double durationEndAt = acousticEosAt ?? commitEosAt ?? finalReceivedAt;
+        double? startAt = snapshot.SpeechStartedAt ?? snapshot.FirstPartialAt;
+        double? utteranceDurationMs = startAt.HasValue
+            ? Math.Max(0.0, (durationEndAt - startAt.Value) * 1000.0)
+            : null;
+
+        double? acousticLeadMs = snapshot.FirstActionableClauseAt.HasValue && acousticEosAt.HasValue
+            ? Math.Max(0.0, (acousticEosAt.Value - snapshot.FirstActionableClauseAt.Value) * 1000.0)
+            : null;
+        double? commitLeadMs = snapshot.FirstActionableClauseAt.HasValue && commitEosAt.HasValue
+            ? Math.Max(0.0, (commitEosAt.Value - snapshot.FirstActionableClauseAt.Value) * 1000.0)
+            : null;
+        double? summaryLeadMs = acousticLeadMs ?? commitLeadMs ?? (snapshot.FirstActionableClauseAt.HasValue
+            ? Math.Max(0.0, (finalReceivedAt - snapshot.FirstActionableClauseAt.Value) * 1000.0)
+            : null);
+
+        string? candidateTrimmed = string.IsNullOrWhiteSpace(snapshot.ClausePrefixCandidate)
+            ? null
+            : snapshot.ClausePrefixCandidate.Trim();
+        string normFinal = Normalize(finalTranscript);
+        string normCandidate = candidateTrimmed is not null ? Normalize(candidateTrimmed) : string.Empty;
+        bool matchedFinal = normCandidate.Length > 0 && normFinal.Length > 0 && normFinal.StartsWith(normCandidate, StringComparison.Ordinal);
+        bool hadStablePartial = snapshot.FirstStablePartialAt.HasValue &&
+                                !string.IsNullOrWhiteSpace(snapshot.EffectiveFirstStablePartial);
+
+        return new PartialClauseTimelineEvaluation(
+            PartialRevisionCount: Math.Max(0, snapshot.PartialRevisionCount),
+            FirstPartialAt: snapshot.FirstPartialAt,
+            FirstActionableClauseAt: snapshot.FirstActionableClauseAt,
+            FirstActionablePrefixBeforeAcousticEosMs: acousticLeadMs,
+            FirstActionablePrefixBeforeCommitMs: commitLeadMs,
+            FirstActionablePrefixBeforeEosMs: summaryLeadMs,
+            UtteranceDurationMs: utteranceDurationMs,
+            ClausePrefixCandidate: candidateTrimmed,
+            ClausePrefixChars: candidateTrimmed?.Length ?? 0,
+            ClausePrefixMatchedFinal: matchedFinal,
+            HadStablePartial: hadStablePartial);
+    }
 
     /// <summary>
     /// Strict text canonicalizer for TTFT-4 speculative promotion gating (PR #53).

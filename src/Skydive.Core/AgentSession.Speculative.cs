@@ -291,7 +291,7 @@ public sealed partial class AgentSession
         return Math.Round(monoMs, 1, MidpointRounding.AwayFromZero);
     }
 
-    private void EmitTurnTtfAcknowledgeIfNeeded(int turnId, string source)
+    private void EmitTurnTtfAcknowledgeIfNeeded(int turnId, string source, bool isPartialDispatch = false)
     {
         Dictionary<string, object?>? fields = null;
         lock (_latencyGate)
@@ -303,9 +303,14 @@ public sealed partial class AgentSession
             fields = new Dictionary<string, object?>
             {
                 ["ms_since_turn_start"] = ms,
-                ["source"] = source
+                ["source"] = source,
+                ["input_stage"] = isPartialDispatch ? "partial" : "final"
             };
-            if (string.Equals(source, "voice", StringComparison.Ordinal) && _lastSpeechStoppedAtMonotonic is { } stoppedAt)
+            // #162: Only attach ms_since_speech_stop on Final-stage voice turns; unconfirmed partial-started turns
+            // must never borrow a previous utterance's _lastSpeechStoppedAtMonotonic!
+            if (string.Equals(source, "voice", StringComparison.Ordinal) &&
+                !isPartialDispatch &&
+                _lastSpeechStoppedAtMonotonic is { } stoppedAt)
             {
                 double sinceStopMs = Math.Max(0.0, (_monotonicNowProvider() - stoppedAt) * 1000.0);
                 if (sinceStopMs < 30_000.0)

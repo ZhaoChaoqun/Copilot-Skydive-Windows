@@ -169,27 +169,43 @@ public sealed class DesktopAgentHost : IDisposable
     {
         if (_disposed || e.Mode != PowerModes.Resume)
             return;
-        PersistentVoiceClient? voice;
-        long generation;
+        if (!ActionGate.HasInteractiveDesktop())
+            return;
+
+        PersistentVoiceClient? voice = null;
+        long generation = 0;
+        ModelPrewarmCoordinator? prewarm;
         lock (_sync)
         {
-            if (_disposed || !_voiceActive || _voiceClient is null)
+            if (_disposed)
                 return;
-            voice = _voiceClient;
-            generation = _voiceForwardingGate.CurrentGeneration;
+            prewarm = _prewarmCoordinator;
+            if (_voiceActive && _voiceClient is not null)
+            {
+                voice = _voiceClient;
+                generation = _voiceForwardingGate.CurrentGeneration;
+            }
         }
-        // PR #188: Only wake an ALREADY-ACTIVE dormant voice session when the desktop is unlocked;
-        // NEVER auto-start stopped voice or open the microphone during text-only mode!
-        if (!ActionGate.HasInteractiveDesktop() || !_voiceForwardingGate.IsEnabled(generation))
+
+        // PR #188: On system wake when desktop is unlocked, re-warm idle Responses KV/HTTP connections
+        // AND wake an ALREADY-ACTIVE dormant voice socket in parallel; NEVER auto-start stopped voice
+        // or open the microphone during text-only mode!
+        if (prewarm is null && voice is null)
             return;
+
         _ = Task.Run(async () =>
         {
             try
             {
-                if (!_disposed && _voiceForwardingGate.IsEnabled(generation))
-                    _ = await voice.WakeIfDormantAsync().ConfigureAwait(false);
+                Task httpWarm = prewarm is not null && !_disposed
+                    ? prewarm.PrewarmResponsesConnectionAsync()
+                    : Task.CompletedTask;
+                Task voiceWake = voice is not null && !_disposed && _voiceForwardingGate.IsEnabled(generation)
+                    ? voice.WakeIfDormantAsync()
+                    : Task.CompletedTask;
+                await Task.WhenAll(httpWarm, voiceWake).ConfigureAwait(false);
             }
-            catch { /* best-effort proactive wake */ }
+            catch { /* best-effort post-wake prewarm */ }
         }, CancellationToken.None);
     }
 
@@ -804,11 +820,24 @@ public sealed class DesktopAgentHost : IDisposable
                 if (_disposed || !ActionGate.HasInteractiveDesktop() || (_screenAccessEnabled && ScreenAccessDenied))
                     return;
                 EnsureSession();
+                PersistentVoiceClient? activeVoice = null;
+                long activeVoiceGen = 0;
+                lock (_sync)
+                {
+                    if (!_disposed && _voiceActive && _voiceClient is not null)
+                    {
+                        activeVoice = _voiceClient;
+                        activeVoiceGen = _voiceForwardingGate.CurrentGeneration;
+                    }
+                }
                 var httpWarm = _prewarmCoordinator!.PrewarmResponsesConnectionAsync();
+                Task voiceWake = activeVoice is not null && _voiceForwardingGate.IsEnabled(activeVoiceGen)
+                    ? activeVoice.WakeIfDormantAsync()
+                    : Task.CompletedTask;
                 Task screenWarm = includeScreen && _screenAccessEnabled && _desktop != null
                     ? _desktop.CaptureScreenAsync(highDetail: false, roiOnFullImage: null, CancellationToken.None)
                     : Task.CompletedTask;
-                await Task.WhenAll(httpWarm, screenWarm).ConfigureAwait(false);
+                await Task.WhenAll(httpWarm, voiceWake, screenWarm).ConfigureAwait(false);
                 sw.Stop();
                 _telemetry?.RecordEvent("session.prewarm", 0, new Dictionary<string, object?>
                 {

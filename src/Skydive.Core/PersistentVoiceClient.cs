@@ -880,6 +880,7 @@ public sealed partial class PersistentVoiceClient : IDisposable
     public event Action<SmartTurnProbeResult>? SmartTurnProbed;
     /// <summary>Fired whenever <c>voice.partial_shadow_eval</c> is evaluated on a completed final transcript (PR #48).</summary>
     public event Action<PartialASRShadowEvaluation>? PartialShadowEvaluated;
+    public event Action<PartialClauseTimelineEvaluation>? PartialClauseTimelineEvaluated;
     public event Action<int>? EmptyTranscriptCompleted;
     public event Action<int, int>? ShortBurstDiscarded;
     /// <summary>Fired when a completed utterance met minSpeechMs but was rejected as far-field (&lt; MinUtterancePeakRms) before ASR commit (PR #39).</summary>
@@ -3606,6 +3607,7 @@ public sealed partial class PersistentVoiceClient : IDisposable
         (string? Code, string Message, string? ItemId)? errorToEmit = null;
         List<(string Uid, SpeechDiscardReason Reason)>? serverDiscards = null;
         PartialASRShadowEvaluation? shadowEvalToEmit = null;
+        PartialClauseTimelineEvaluation? clauseTimelineToEmit = null;
         string? shadowEvalUtteranceId = null;
         int? emptyCompletedRawLength = null;
         int repairedCharacters = 0;
@@ -3871,6 +3873,7 @@ public sealed partial class PersistentVoiceClient : IDisposable
                         if (turnContext?.ShadowSnapshot is { } shadowSnapshot)
                         {
                             shadowEvalToEmit = PartialASRShadowEvaluator.Evaluate(shadowSnapshot, trimmed, completedAt);
+                            clauseTimelineToEmit = PartialASRShadowEvaluator.EvaluateClauseTimeline(shadowSnapshot, trimmed, completedAt);
                             shadowEvalUtteranceId = !string.IsNullOrEmpty(ctx.UtteranceId) ? ctx.UtteranceId : eventItemId;
                         }
 
@@ -3947,6 +3950,7 @@ public sealed partial class PersistentVoiceClient : IDisposable
                                     turnContext?.ShadowSnapshot is { } shadowSnapshot)
                                 {
                                     shadowEvalToEmit = PartialASRShadowEvaluator.Evaluate(shadowSnapshot, trimmed, completedAt);
+                                    clauseTimelineToEmit = PartialASRShadowEvaluator.EvaluateClauseTimeline(shadowSnapshot, trimmed, completedAt);
                                     shadowEvalUtteranceId = !string.IsNullOrWhiteSpace(turnContext.UtteranceId)
                                         ? turnContext.UtteranceId
                                         : resolvedItemId;
@@ -4165,6 +4169,11 @@ public sealed partial class PersistentVoiceClient : IDisposable
                 {
                     LogPartialShadowEval(shadowEval, shadowEvalUtteranceId);
                     PartialShadowEvaluated?.Invoke(shadowEval);
+                }
+                if (clauseTimelineToEmit is { } clauseTimeline)
+                {
+                    LogPartialClauseTimeline(clauseTimeline, shadowEvalUtteranceId);
+                    PartialClauseTimelineEvaluated?.Invoke(clauseTimeline);
                 }
 
                 if (intermediateToEmit is { } inter)
@@ -6500,6 +6509,40 @@ public sealed partial class PersistentVoiceClient : IDisposable
         _telemetry.RecordEvent("voice.partial_shadow_eval", 0, fields);
     }
 
+    private void LogPartialClauseTimeline(PartialClauseTimelineEvaluation timeline, string? utteranceId = null)
+    {
+        var fields = new Dictionary<string, object?>
+        {
+            ["partial_revision_count"] = timeline.PartialRevisionCount,
+            ["had_actionable_clause"] = timeline.FirstActionableClauseAt.HasValue,
+            ["had_stable_partial"] = timeline.HadStablePartial,
+            ["clause_prefix_chars"] = timeline.ClausePrefixChars,
+            ["clause_prefix_matched_final"] = timeline.ClausePrefixMatchedFinal
+        };
+        if (!string.IsNullOrWhiteSpace(utteranceId))
+            fields["utterance_id"] = utteranceId.Trim();
+        if (timeline.FirstPartialAt is { } firstPartialAt)
+            fields["first_partial_at"] = Math.Round(firstPartialAt, 3);
+        if (timeline.FirstActionableClauseAt is { } firstActionableAt)
+            fields["first_actionable_clause_at"] = Math.Round(firstActionableAt, 3);
+        if (timeline.FirstActionablePrefixBeforeAcousticEosMs is { } acousticLeadMs)
+            fields["first_actionable_prefix_before_acoustic_eos_ms"] = Math.Round(acousticLeadMs, 1);
+        if (timeline.FirstActionablePrefixBeforeCommitMs is { } commitLeadMs)
+            fields["first_actionable_prefix_before_commit_ms"] = Math.Round(commitLeadMs, 1);
+        if (timeline.FirstActionablePrefixBeforeEosMs is { } eosLeadMs)
+            fields["first_actionable_prefix_before_eos_ms"] = Math.Round(eosLeadMs, 1);
+        if (timeline.UtteranceDurationMs is { } durationMs)
+            fields["utterance_duration_ms"] = Math.Round(durationMs, 1);
+        if (!string.IsNullOrEmpty(timeline.ClausePrefixCandidate))
+        {
+            string candidate = timeline.ClausePrefixCandidate;
+            fields["clause_prefix_candidate"] = _telemetry.KeepText
+                ? (candidate.Length > 120 ? candidate[..120] : candidate)
+                : $"<redacted:{candidate.Length}>";
+        }
+        _telemetry.RecordEvent("voice.partial_clause_timeline", 0, fields);
+    }
+
     private static (string? Code, string Message) ExtractErrorInfo(JsonElement root, string fallbackMessage)
     {
         var errObj = GetProperty(root, "error");
@@ -6929,6 +6972,7 @@ public sealed partial class PersistentVoiceClient : IDisposable
 
     private struct ActiveUtteranceShadowState
     {
+        public double? SpeechStartedAt;
         public double? LastVoicedFrameAt;
         public string? LatestPartialText;
         public string? LatestItemId;
@@ -6937,6 +6981,10 @@ public sealed partial class PersistentVoiceClient : IDisposable
         public bool AmbiguousIdentity;
         public string? LastPartialNormalized;
         public double? LastPartialChangedAt;
+        public double? FirstPartialAt;
+        public int PartialRevisionCount;
+        public double? FirstActionableClauseAt;
+        public string? ClausePrefixCandidate;
         public double? FirstStablePartialAt;
         public string? StablePartialText;
         public string? StablePartialNormalized;
@@ -6944,10 +6992,11 @@ public sealed partial class PersistentVoiceClient : IDisposable
         public StreamingPartialTranscriptBuffer PartialBuffer;
 
         public readonly bool HasData =>
-            LastVoicedFrameAt.HasValue || LatestPartialText is not null || !PartialBuffer.IsEmpty;
+            SpeechStartedAt.HasValue || LastVoicedFrameAt.HasValue || LatestPartialText is not null || !PartialBuffer.IsEmpty;
 
         public void Reset()
         {
+            SpeechStartedAt = null;
             LastVoicedFrameAt = null;
             LatestPartialText = null;
             LatestItemId = null;
@@ -6956,6 +7005,10 @@ public sealed partial class PersistentVoiceClient : IDisposable
             AmbiguousIdentity = false;
             LastPartialNormalized = null;
             LastPartialChangedAt = null;
+            FirstPartialAt = null;
+            PartialRevisionCount = 0;
+            FirstActionableClauseAt = null;
+            ClausePrefixCandidate = null;
             FirstStablePartialAt = null;
             StablePartialText = null;
             StablePartialNormalized = null;
@@ -6965,6 +7018,7 @@ public sealed partial class PersistentVoiceClient : IDisposable
 
         public void RecordVoicedFrame(double now)
         {
+            SpeechStartedAt ??= now;
             LastVoicedFrameAt = now;
             // Resuming speech invalidates any earlier mid-sentence pause stability.
             FirstStablePartialAt = null;
@@ -7025,7 +7079,12 @@ public sealed partial class PersistentVoiceClient : IDisposable
                 PartialTranscript: candidatePartial,
                 StablePartialRevised: StablePartialRevised,
                 FirstStablePartial: StablePartialText,
-                StoppedLatestPartial: LatestPartialText ?? string.Empty);
+                StoppedLatestPartial: LatestPartialText ?? string.Empty,
+                SpeechStartedAt: SpeechStartedAt,
+                FirstPartialAt: FirstPartialAt,
+                PartialRevisionCount: PartialRevisionCount,
+                FirstActionableClauseAt: FirstActionableClauseAt,
+                ClausePrefixCandidate: ClausePrefixCandidate);
             Reset();
             return snapshot;
         }
@@ -7044,9 +7103,18 @@ public sealed partial class PersistentVoiceClient : IDisposable
                 return null;
             }
 
+            FirstPartialAt ??= now;
+            if (!FirstActionableClauseAt.HasValue &&
+                PartialASRShadowEvaluator.ExtractActionableClausePrefix(trimmed) is { } clausePrefix)
+            {
+                FirstActionableClauseAt = now;
+                ClausePrefixCandidate = clausePrefix;
+            }
+
             LatestPartialText = trimmed;
             if (!string.Equals(normalized, LastPartialNormalized, StringComparison.Ordinal))
             {
+                PartialRevisionCount++;
                 LastPartialNormalized = normalized;
                 LastPartialChangedAt = now;
                 if (FirstStablePartialAt.HasValue &&

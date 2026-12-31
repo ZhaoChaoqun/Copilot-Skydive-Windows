@@ -2318,11 +2318,14 @@ public sealed partial class AgentSession : IDisposable
             // New turns retire transient replies across displays, not named ink or canvas contents.
             _overlayProjector.ClearDesktopInkTextsSafe();
 
+            bool isPartialDispatch = fromVoice && !speechConfirmed;
             var startFields = new Dictionary<string, object?>
             {
                 ["user_input"] = effectivePrompt,
                 ["task_id"] = turnTaskId,
                 ["from_voice"] = fromVoice,
+                ["is_final"] = !isPartialDispatch,
+                ["input_stage"] = isPartialDispatch ? "partial" : "final",
                 ["epoch"] = currentTurn.Epoch,
                 ["screen_access"] = ScreenAccessEnabled,
                 ["desktop_control"] = DesktopControlEnabled
@@ -2330,13 +2333,22 @@ public sealed partial class AgentSession : IDisposable
             if (fromVoice)
             {
                 string nowIso = _clock().ToString("O");
-                startFields["speech_end"] = nowIso;
-                startFields["stt_final"] = nowIso;
+                if (isPartialDispatch)
+                {
+                    // #162: Unconfirmed Partial-started turns have NOT reached speech_end / stt_final yet;
+                    // stamp partial_dispatch_at instead so latency statistics are never distorted!
+                    startFields["partial_dispatch_at"] = nowIso;
+                }
+                else
+                {
+                    startFields["speech_end"] = nowIso;
+                    startFields["stt_final"] = nowIso;
+                }
                 if (turnUtteranceIds.Count > 0)
                     startFields["utterance_ids"] = turnUtteranceIds;
             }
             _telemetry.RecordEvent("turn.start", currentTurn.TurnId, startFields);
-            EmitTurnTtfAcknowledgeIfNeeded(currentTurn.TurnId, turnSource);
+            EmitTurnTtfAcknowledgeIfNeeded(currentTurn.TurnId, turnSource, isPartialDispatch);
 
             UpdateSnapshot(s => s with
             {
