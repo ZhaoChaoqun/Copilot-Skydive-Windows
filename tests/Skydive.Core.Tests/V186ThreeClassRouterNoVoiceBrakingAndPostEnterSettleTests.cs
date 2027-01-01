@@ -369,6 +369,37 @@ internal static class V186ThreeClassRouterNoVoiceBrakingAndPostEnterSettleTests
                   r5Host.ConfirmFinals.Any(f => f.ReviewId == newRevId && f.Text.Contains("取消新卡片", StringComparison.Ordinal)) &&
                   !r5Host.DiscardedUids.Contains("uNewRevCancel", StringComparer.Ordinal),
                 $"v1.86 R5 P1#5: stale preHost=Running snapshot never prunes concurrent new Review confirm-only cancel Final (confirmFinals={r5Host.ConfirmFinals.Count}, discarded=[{string.Join("|", r5Host.DiscardedUids)}])");
+
+            // R6 P1: While routing is blocked, Final B overwriting unsettled confirm-only Final A on the same
+            // ConfirmPending card immediately releases Final A's voice hold via OnStaleTriggerDiscarded!
+            Guid sameRev = Guid.NewGuid();
+            var r6Enter = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var r6Release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var r6Host = new ConfirmOnlyFakeHost { State = VoiceRouterState.Idle, TurnEpoch = 1 };
+            using var r6Coord = new SingleTrackVoiceCoordinator(
+                r6Host,
+                async (_, _, _, _, ct) =>
+                {
+                    r6Enter.TrySetResult();
+                    await r6Release.Task.WaitAsync(ct).ConfigureAwait(false);
+                    return new VoiceRouterVerdict(SemanticVoiceRouteDecision.Wait, new Dictionary<SemanticVoiceRouteDecision, double>(), 1.0);
+                });
+            r6Coord.IngestPartial("等待中", "uWait0");
+            await r6Enter.Task.WaitAsync(TimeSpan.FromSeconds(2)).ConfigureAwait(false);
+            r6Host.State = VoiceRouterState.ConfirmPending;
+            r6Host.ActiveReviewId = sameRev;
+            r6Host.ReviewOnsetUtteranceId = "uConfirmOverwriteB";
+            r6Coord.IngestFinal("先别点A", "uConfirmOverwriteA",
+                trigger: new VoiceRouteTriggerContext("uConfirmOverwriteA", OnsetReviewId: sameRev, IsAuthoritativeFinal: true, ConfirmOnlyReviewId: sameRev));
+            r6Coord.IngestFinal("改用取消B", "uConfirmOverwriteB",
+                trigger: new VoiceRouteTriggerContext("uConfirmOverwriteB", OnsetReviewId: sameRev, IsAuthoritativeFinal: true, ConfirmOnlyReviewId: sameRev));
+            bool overwriteDispatchedHoldRelease = r6Host.DiscardedUids.Contains("uConfirmOverwriteA", StringComparer.Ordinal);
+            r6Release.TrySetResult();
+            await r6Coord.WhenIdle.WaitAsync(TimeSpan.FromSeconds(2)).ConfigureAwait(false);
+            check(overwriteDispatchedHoldRelease &&
+                  !r6Host.DiscardedUids.Contains("uConfirmOverwriteB", StringComparer.Ordinal) &&
+                  r6Host.ConfirmFinals.Any(f => f.ReviewId == sameRev && f.UtteranceId == "uConfirmOverwriteB"),
+                $"v1.86 R6 P1: Final B overwriting unsettled confirm-only Final A releases A's voice hold and delivers B (discarded=[{string.Join("|", r6Host.DiscardedUids)}], confirmFinals={r6Host.ConfirmFinals.Count})");
         }
     }
 

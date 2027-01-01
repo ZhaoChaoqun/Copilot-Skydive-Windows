@@ -813,15 +813,19 @@ public sealed class SingleTrackVoiceCoordinator : IDisposable
         bool singleUid = hostState.State == VoiceRouterState.ConfirmPending;
         double now = _clock();
         bool changed;
+        List<string>? displacedConfirmUids = null;
         lock (_gate)
         {
             if (_disposed)
                 return;
             UpdateLatestTriggerContextLocked(trigger ?? new VoiceRouteTriggerContext(utteranceId, IsAuthoritativeFinal: false));
             changed = _feed.IngestPartial(text, utteranceId, now, singleUtteranceOnly: singleUid);
+            displacedConfirmUids = CollectDisplacedConfirmOnlyUidsLocked();
             if (changed)
                 ScheduleDrainLocked();
         }
+        if (displacedConfirmUids is { Count: > 0 })
+            _host.OnStaleTriggerDiscarded(displacedConfirmUids, null);
     }
 
     public void IngestFinal(
@@ -858,6 +862,7 @@ public sealed class SingleTrackVoiceCoordinator : IDisposable
             if (_disposed)
                 return false;
             _feed.ClearPartial(clean);
+            _confirmOnlyReviewIdByUid.Remove(clean);
             removed = _plan.RemoveUnconfirmedSegment(clean);
             if (string.Equals(_latestTriggerContext?.TriggerUid, clean, StringComparison.Ordinal))
                 _latestTriggerContext = null;
@@ -958,6 +963,7 @@ public sealed class SingleTrackVoiceCoordinator : IDisposable
             if (_disposed)
                 return;
             _feed.ConsumeMatching(new HashSet<string>(StringComparer.Ordinal) { clean });
+            _confirmOnlyReviewIdByUid.Remove(clean);
             _plan.RetirePendingUtteranceId(clean);
             if (string.Equals(_latestTriggerContext?.TriggerUid, clean, StringComparison.Ordinal))
                 _latestTriggerContext = null;
@@ -1058,6 +1064,7 @@ public sealed class SingleTrackVoiceCoordinator : IDisposable
         cancelEpoch = hostState.TurnEpoch;
         bool runInline = false;
         bool rejectedExpiredConfirmOnly = false;
+        List<string>? displacedConfirmUids = null;
         VoiceRouteTriggerContext effectiveTrigger = trigger ?? new VoiceRouteTriggerContext(normUid, IsAuthoritativeFinal: true);
 
         lock (_gate)
@@ -1076,13 +1083,16 @@ public sealed class SingleTrackVoiceCoordinator : IDisposable
                 bool hadContent = _feed.IngestFinal(text, normUid, now, activeNewerUtteranceId, singleUtteranceOnly: singleUid);
                 if (effectiveTrigger.ConfirmOnlyReviewId is { } validConfirmOnlyId)
                 {
-                    if (normUid is not null)
+                    if (normUid is not null && trimmed.Length > 0)
                         _confirmOnlyReviewIdByUid[normUid] = (validConfirmOnlyId, _feed.Revision);
                 }
                 else if (normUid is not null)
                 {
                     _confirmOnlyReviewIdByUid.Remove(normUid);
                 }
+                // PR #196 R6 P1: If singleUtteranceOnly overwrite (or empty Final) displaced any unsettled
+                // confirm-only UID from _feed, collect it so we release its voice hold outside _gate!
+                displacedConfirmUids = CollectDisplacedConfirmOnlyUidsLocked();
 
             if (trimmed.Length == 0)
             {
@@ -1110,10 +1120,8 @@ public sealed class SingleTrackVoiceCoordinator : IDisposable
                 // remains in _feed, schedule a normal background drain cleanly without wedging single-flight!
                 if (!_feed.IsEmpty)
                     ScheduleDrainLocked();
-                return false;
             }
-
-            if (hadContent || !_feed.IsEmpty)
+            else if (hadContent || !_feed.IsEmpty)
             {
                 if (createWaiter)
                 {
@@ -1142,6 +1150,9 @@ public sealed class SingleTrackVoiceCoordinator : IDisposable
             _host.OnStaleTriggerDiscarded(normUid is not null ? [normUid] : [], effectiveTrigger);
             return false;
         }
+
+        if (displacedConfirmUids is { Count: > 0 })
+            _host.OnStaleTriggerDiscarded(displacedConfirmUids, null);
 
         return runInline;
     }
@@ -1243,27 +1254,27 @@ public sealed class SingleTrackVoiceCoordinator : IDisposable
         _ = RetireAllWorkAndReset(clearCompletedAnchor: clearCompletedAnchor, clearAmbient: true);
     }
 
-    private void SyncConfirmOnlyTrackingWithFeedLocked()
+    private List<string>? CollectDisplacedConfirmOnlyUidsLocked()
     {
         if (_confirmOnlyReviewIdByUid.Count == 0)
-            return;
-        if (_feed.IsEmpty)
-        {
-            _confirmOnlyReviewIdByUid.Clear();
-            return;
-        }
-        HashSet<string> live = new(_feed.UtteranceIds, StringComparer.Ordinal);
-        List<string>? dead = null;
+            return null;
+        HashSet<string>? live = _feed.IsEmpty ? null : new HashSet<string>(_feed.UtteranceIds, StringComparer.Ordinal);
+        List<string>? displaced = null;
         foreach (string uid in _confirmOnlyReviewIdByUid.Keys)
         {
-            if (!live.Contains(uid))
-                (dead ??= []).Add(uid);
+            if (live is null || !live.Contains(uid))
+                (displaced ??= []).Add(uid);
         }
-        if (dead is not null)
+        if (displaced is not null)
         {
-            foreach (string uid in dead)
+            foreach (string uid in displaced)
+            {
                 _confirmOnlyReviewIdByUid.Remove(uid);
+                if (string.Equals(_latestTriggerContext?.TriggerUid, uid, StringComparison.Ordinal))
+                    _latestTriggerContext = null;
+            }
         }
+        return displaced;
     }
 
     private bool PruneExpiredConfirmOnlySegmentsLocked(
@@ -1271,8 +1282,7 @@ public sealed class SingleTrackVoiceCoordinator : IDisposable
         ulong maxRevisionToPrune,
         out List<string>? prunedUids)
     {
-        prunedUids = null;
-        SyncConfirmOnlyTrackingWithFeedLocked();
+        prunedUids = CollectDisplacedConfirmOnlyUidsLocked();
         if (_confirmOnlyReviewIdByUid.Count == 0)
             return false;
         HashSet<string>? expired = null;
@@ -1288,7 +1298,7 @@ public sealed class SingleTrackVoiceCoordinator : IDisposable
         }
         if (expired is null)
             return false;
-        prunedUids = new List<string>(expired.Count);
+        prunedUids ??= new List<string>(expired.Count);
         foreach (string uid in expired)
         {
             _confirmOnlyReviewIdByUid.Remove(uid);
@@ -1598,6 +1608,7 @@ public sealed class SingleTrackVoiceCoordinator : IDisposable
                     lock (_gate)
                     {
                         _feed.Clear();
+                        _confirmOnlyReviewIdByUid.Clear();
                         mutedPostWaiters = new List<FinalRouteWaiter>(_pendingFinalWaiters);
                         _pendingFinalWaiters.Clear();
                     }
@@ -1728,6 +1739,8 @@ public sealed class SingleTrackVoiceCoordinator : IDisposable
                          !isSameUidUnconfirmedConfirm))
                     {
                         _feed.ConsumeMatchingKeys(snapshotSegmentKeys, new HashSet<string>(uids, StringComparer.Ordinal));
+                        for (int i = 0; i < uids.Count; i++)
+                            _confirmOnlyReviewIdByUid.Remove(uids[i]);
                         if (_feed.IsEmpty)
                             _latestTriggerContext = null;
                         settledWaiters = DetachWaitersUpToLocked(revision);
@@ -1752,6 +1765,7 @@ public sealed class SingleTrackVoiceCoordinator : IDisposable
 
                             case SemanticVoiceRouteDecision.Chat:
                                 consumed = _feed.ConsumeAll();
+                                _confirmOnlyReviewIdByUid.Clear();
                                 _latestTriggerContext = null;
                                 settledWaiters = DetachWaitersUpToLocked(revision);
                                 if (postHost.SpeakerAdmissionActive && !string.IsNullOrEmpty(consumed.Text))
@@ -1774,6 +1788,7 @@ public sealed class SingleTrackVoiceCoordinator : IDisposable
                                     else
                                     {
                                         consumed = _feed.ConsumeAll();
+                                        _confirmOnlyReviewIdByUid.Clear();
                                         _latestTriggerContext = null;
                                         settledWaiters = DetachWaitersUpToLocked(revision);
                                         runConfirmPending = true;
@@ -1798,6 +1813,7 @@ public sealed class SingleTrackVoiceCoordinator : IDisposable
                                     else
                                     {
                                         consumed = _feed.ConsumeAll();
+                                        _confirmOnlyReviewIdByUid.Clear();
                                         _latestTriggerContext = null;
                                         settledWaiters = DetachWaitersUpToLocked(revision);
                                         long? triggerVoiceGen = triggerCtx is { VoiceGeneration: > 0 } ? triggerCtx.VoiceGeneration : null;
@@ -1834,6 +1850,7 @@ public sealed class SingleTrackVoiceCoordinator : IDisposable
                                     else
                                     {
                                         consumed = _feed.ConsumeAll();
+                                        _confirmOnlyReviewIdByUid.Clear();
                                         _latestTriggerContext = null;
                                         settledWaiters = DetachWaitersUpToLocked(revision);
                                         _plan.Begin(consumed.Text, (ulong)Math.Max(0, postHost.TurnEpoch + 1), consumed.SpeechConfirmed, consumed.UtteranceIds, consumed.Segments);
@@ -1945,6 +1962,8 @@ public sealed class SingleTrackVoiceCoordinator : IDisposable
                                 if (adoptedTurnTask is not null || consumed.SpeechConfirmed)
                                 {
                                     _feed.ConsumeAdoptedSnapshot(revision, snapshotSegmentKeys, consumed.Segments);
+                                    for (int i = 0; i < consumed.UtteranceIds.Count; i++)
+                                        _confirmOnlyReviewIdByUid.Remove(consumed.UtteranceIds[i]);
                                     if (_feed.IsEmpty)
                                         _latestTriggerContext = null;
                                     settledWaiters = DetachWaitersUpToLocked(revision);
@@ -2044,6 +2063,7 @@ public sealed class SingleTrackVoiceCoordinator : IDisposable
             _activeDrainTask = Task.CompletedTask;
             _latestTriggerContext = null;
             _feed.Clear();
+            _confirmOnlyReviewIdByUid.Clear();
             _plan.ClearGoal(clearCompletedAnchor: true);
             _ambientBuffer.Clear();
             waitersToCancel = new List<FinalRouteWaiter>(_pendingFinalWaiters);
