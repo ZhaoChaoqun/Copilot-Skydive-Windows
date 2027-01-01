@@ -1056,7 +1056,6 @@ public sealed partial class AgentSession
                 {
                     if (_activeTurn is { } turn && ReferenceEquals(turn.Review, visibleReview))
                     {
-                        turn.Permit.InvalidateApprovedDispatch();
                         if (!visibleReview.Choice.TrySetResult(ActionReviewStatus.Cancelled))
                             visibleReview.Invalidated = true;
                     }

@@ -18,7 +18,6 @@ public sealed class AgentSessionOptions
     public int SettleMaxWaitMs { get; set; } = 900;
     public bool RequireScreenAccessForDesktop { get; set; } = true;
     public bool AllowDesktopControl { get; set; } = true;
-    public bool EnterpriseGuardrailEnabled { get; set; } = SkydiveEnvConfig.ResolveEnterpriseGuardrail();
     public bool EnableAutoCaptureOnTurnStart { get; set; } = true;
     public int PrefetchedFrameMaxAgeMs { get; set; } = 2000;
     /// <summary>Inter-command transition pacing (80ms after click/hotkey, 30ms between non-rapid press/text, 0ms rapid press).</summary>
@@ -5583,7 +5582,7 @@ public sealed partial class AgentSession : IDisposable
                             bool pinKeyboard = keyboard && (bindsField || requiresKeyboardFocus || isQuitShortcut ||
                                 coupledTarget.HasValue || isSplitCommit ||
                                 verifiedSearchTargetHwnd != 0 || reusingQuery ||
-                                _options.EnterpriseGuardrailEnabled || VoiceCommitRisk.RequiresBarrier(cmd.Action, heldInputs));
+                                VoiceCommitRisk.RequiresBarrier(cmd.Action, heldInputs));
                             // PR #173: Bounded cross-round ResultReady self-heal strictly for unmodified submit/selection keys
                             // after a non-partial search_not_query_ready revocation on a turn-owned Search window with zero focus drift!
                             if (keyboardFocusLoss is { Reason: "search_not_query_ready" } lossForHeal &&
@@ -5676,7 +5675,6 @@ public sealed partial class AgentSession : IDisposable
                             CommandDispatchCounter? activeCmdCounter = null;
                             string? activeCmdId = null;
                             bool revokedFocusForCurrentCommand = false;
-                            ActionReviewTarget? approvedTarget = null;
                             WithheldBeforeDispatchException? retryAfterBlock = null;
 
                             currentTurn.ExecutingNonSleepCommand = true;
@@ -5906,11 +5904,16 @@ public sealed partial class AgentSession : IDisposable
                                         return BuildInterruptedReport(currentTurn, stepsExecuted, totalToolCalls, turnStopwatch.ElapsedMilliseconds);
                                     }
 
-                                    bool guarded = _options.EnterpriseGuardrailEnabled &&
-                                        cmd.Action is HotkeyAction or PressKeysAction or HoldAction or ClickAction { Button: "left" }
-                                            or TextAction { IsStructured: true };
-                                    if (guarded || cmd.Action is ConfirmAction)
+                                    if (cmd.Action is ConfirmAction)
                                     {
+                                        if ((stepGoalExplicitlyUnconfirmed || !currentTurn.SpeechConfirmedForDispatchedGoal) &&
+                                            IsBlockedForUnconfirmedPartialTurn(cmd, frameForAction, stepFocusedUiSummary, out string confirmPartialReason))
+                                        {
+                                            result = ToolExecutionResult.Failure(
+                                                "voice.unconfirmed_partial_irreversible_blocked",
+                                                confirmPartialReason);
+                                            break;
+                                        }
                                         var review = await ReviewCommandAsync(currentTurn, stepPermit, stepGeneration, cmd,
                                             frameForAction, anchoredPixel, preCommandFocus, approvedRevision,
                                             parsedCommands.Any(static c => c.Action is CancelReviewAction), stepCt).ConfigureAwait(false);
@@ -5921,8 +5924,7 @@ public sealed partial class AgentSession : IDisposable
                                         }
                                         if (review.Status is { } status)
                                         {
-                                            if (status != ActionReviewStatus.Approved &&
-                                                !(cmd.Action is ConfirmAction && status == ActionReviewStatus.Elapsed))
+                                            if (status != ActionReviewStatus.Approved && status != ActionReviewStatus.Elapsed)
                                             {
                                                 currentTurn.InterruptReason ??= $"review.{status.ToString().ToLowerInvariant()}";
                                                 RecordCancelledCommands(currentTurn.EffectLedger, parsedCommands, i);
@@ -5930,13 +5932,8 @@ public sealed partial class AgentSession : IDisposable
                                             }
                                             reviewBoundary = true;
                                             needsPostActionSettle = true;
-                                            if (cmd.Action is ConfirmAction)
-                                            {
-                                                result = ToolExecutionResult.Success("{\"review\":\"observe_again\",\"executed\":false}");
-                                                break;
-                                            }
-                                            approvedRevision = review.Revision;
-                                            approvedTarget = review.Target;
+                                            result = ToolExecutionResult.Success("{\"review\":\"observe_again\",\"executed\":false}");
+                                            break;
                                         }
                                         if (!IsCurrentTurn(currentTurn.Epoch, turnCt) || stepCt.IsCancellationRequested ||
                                             preCommandFocus is not { IsValid: true } guardedFocus || !FocusMatches(guardedFocus) ||
@@ -6006,15 +6003,7 @@ public sealed partial class AgentSession : IDisposable
                                     }
 
                                     // PR #120 Round-1/2 P0/P1 + PR #165 R6 P1 #2: Re-verify permissions, speculative frame revision,
-                                    // review focus/revision, physical mouse takeover, AND user input tick right before dispatching to the OS!
-                                    if (guarded &&
-                                        (!IsCurrentTurn(currentTurn.Epoch, turnCt) || stepCt.IsCancellationRequested ||
-                                         preCommandFocus is not { IsValid: true } recheckedFocus || !FocusMatches(recheckedFocus) ||
-                                         stepPermit.Revision != approvedRevision))
-                                    {
-                                        currentTurn.InterruptReason ??= "review.target_changed";
-                                        return BuildInterruptedReport(currentTurn, stepsExecuted, totalToolCalls, turnStopwatch.ElapsedMilliseconds);
-                                    }
+                                    // physical mouse takeover, AND user input tick right before dispatching to the OS!
                                     if (requiredSearchFocusGeneration is { } finalReqGen && _desktop.FocusGeneration != finalReqGen)
                                     {
                                         RevokeKeyboardFocus("focus_drift", KeyboardDeliveryState.NotStarted);
@@ -6069,7 +6058,7 @@ public sealed partial class AgentSession : IDisposable
                                             ? CommandDispatchCounter.BeginScope(activeCmdCounter)
                                             : CommandDispatchCounter.SuppressScope();
                                         using var permitScope = ExecutionPermit.PushCurrent(stepPermit, approvedRevision,
-                                            guarded || pinKeyboard ? preCommandFocus : null, approvedTarget, currentTurn.PhysicalInput, commandScope);
+                                            pinKeyboard ? preCommandFocus : null, currentTurn.PhysicalInput, commandScope);
                                         if (invalidatedVirtualAnchor && (isAnchorConsumingMouseHold || isAnchorConsumingScroll))
                                         {
                                             result = ToolExecutionResult.Failure(
@@ -6314,11 +6303,6 @@ public sealed partial class AgentSession : IDisposable
                                         {
                                             dispatchYieldedToSteering = true;
                                             break;
-                                        }
-                                        if (approvedTarget is not null)
-                                        {
-                                            currentTurn.InterruptReason ??= "review.approval_superseded";
-                                            return BuildInterruptedReport(currentTurn, stepsExecuted, totalToolCalls, turnStopwatch.ElapsedMilliseconds);
                                         }
                                         if (turnCt.IsCancellationRequested || !IsCurrentTurn(currentTurn.Epoch, turnCt) || stepPermit.IsRevoked)
                                             return BuildInterruptedReport(currentTurn, stepsExecuted, totalToolCalls, turnStopwatch.ElapsedMilliseconds);

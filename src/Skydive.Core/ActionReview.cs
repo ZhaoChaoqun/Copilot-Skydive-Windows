@@ -130,16 +130,6 @@ public sealed partial class ExecutionPermit
             return _review is not null || observedRevision < _lastReviewChange;
     }
 
-    internal void InvalidateApprovedDispatch()
-    {
-        lock (_lock)
-        {
-            if (_lastReviewChange == _revision &&
-                _lastReviewOutcome is { Mode: ActionReviewMode.HardApproval, Status: ActionReviewStatus.Approved })
-                AdvanceRevisionLocked(ExecutionBlocker.PendingApproval);
-        }
-    }
-
     internal void EndReview(Guid id, ActionReviewStatus status)
     {
         if (status is not (ActionReviewStatus.Expired or ActionReviewStatus.Elapsed or ActionReviewStatus.Invalidated))

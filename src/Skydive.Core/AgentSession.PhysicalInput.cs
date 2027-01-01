@@ -38,7 +38,10 @@ public sealed partial class AgentSession
             if (turn.PhysicalYield is not null)
                 return true;
 
-            conflict = input.Conflict(demand | turn.InputDemand | held);
+            var reviewDemand = turn.Review is not null || turn.Permit.ActiveBlockers.HasFlag(ExecutionBlocker.PendingApproval)
+                ? CommandInputScope.MouseButton | CommandInputScope.Keyboard
+                : CommandInputScope.Passive;
+            conflict = input.Conflict(demand | turn.InputDemand | held | reviewDemand);
             if (conflict is null)
             {
                 if (dismissIdleCursor && input.Current?.Scope is PhysicalInputScope.Pointer or PhysicalInputScope.Click)

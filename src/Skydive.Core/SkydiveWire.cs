@@ -189,7 +189,7 @@ public sealed class SkydiveWireProtocol : IWireProtocol
         if (enabled.Contains("sleep"))
             sb.AppendLine("- sleep [MS] [hard]  (0..60000 ms; plain sleep >= 500ms may early-exit when UI settles; sleep MS hard strictly waits the full duration)");
         if (enabled.Contains("confirm"))
-            sb.AppendLine("- confirm MS X,Y  (1..60000 ms, absolute picture pixels only). Show a local pause at this point. End the batch here. After a fresh screenshot re-evaluate; timeout or Continue NEVER clicks or grants approval. Only the user can approve a locally guarded action.");
+            sb.AppendLine("- confirm MS X,Y  (1..60000 ms, absolute picture pixels only). Show a local pause at this point. End the batch here. After a fresh screenshot re-evaluate; timeout or Continue NEVER clicks or grants approval.");
         if (enabled.Contains("confirm.cancel"))
             sb.AppendLine("- confirm.cancel  (or confirm cancel) cancels a review only; it can never approve an action.");
         if (enabled.Contains("inspect"))

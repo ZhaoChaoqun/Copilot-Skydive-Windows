@@ -26,7 +26,7 @@ public sealed class DesktopEnvironmentAdapter : IDesktopEnvironment, IDisposable
         Actions = new DesktopActions(ActionGate, AppTracker);
         _mouseHookMonitor = new PhysicalMouseHookMonitor(_cursorSession.TakeoverTracker);
         if (uiDispatcher is not null)
-            ReviewHost = new WindowsActionReviewHost(uiDispatcher, _mouseHookMonitor, Actions);
+            ReviewHost = new WindowsActionReviewHost(uiDispatcher, _mouseHookMonitor);
         WireVirtualCursorCallbacks();
         _ownsServices = true;
     }

@@ -364,7 +364,6 @@ public sealed partial class AgentSession : ISingleTrackVoiceHost
                     turn.Review is { } pending &&
                     (!originReviewId.HasValue || pending.Prompt.Id == originReviewId.Value))
                 {
-                    turn.Permit.InvalidateApprovedDispatch();
                     if (!pending.Choice.TrySetResult(ActionReviewStatus.Cancelled))
                         pending.Invalidated = true;
                     cancelledReview = true;
@@ -462,7 +461,6 @@ public sealed partial class AgentSession : ISingleTrackVoiceHost
                 turn.Review is { } pending &&
                 pending.Prompt.Id == reviewId)
             {
-                turn.Permit.InvalidateApprovedDispatch();
                 pending.Invalidated = true;
                 pending.Choice.TrySetResult(ActionReviewStatus.Invalidated);
             }
@@ -719,6 +717,10 @@ public sealed partial class AgentSession : ISingleTrackVoiceHost
 
         switch (command.Action)
         {
+            case ConfirmAction:
+                reason = "Confirm review is deferred until live speech finishes.";
+                return true;
+
             case TextAction textAction:
                 if (textAction.Literal.Contains('\n', StringComparison.Ordinal) ||
                     textAction.Literal.Contains('\r', StringComparison.Ordinal))

@@ -21,7 +21,7 @@ public sealed partial class AgentSession
         }
     }
 
-    private readonly record struct ReviewDecision(ActionReviewStatus? Status, ActionReviewTarget? Target = null, ulong Revision = 0);
+    private readonly record struct ReviewDecision(ActionReviewStatus? Status, ulong Revision = 0);
 
     internal ActionReviewPrompt? VisibleReviewForTesting
     {
@@ -35,7 +35,6 @@ public sealed partial class AgentSession
         {
             InvalidateSteeringWindowLocked();
             holdWaiter = DetachContinuationHoldWaiterLocked(_activeTurn);
-            _activeTurn?.Permit.InvalidateApprovedDispatch();
             if (_activeTurn?.Review is { } pending)
             {
                 pending.Invalidated = true;
@@ -60,9 +59,9 @@ public sealed partial class AgentSession
             IsCurrentTurn(turn.Epoch, stepCt) && _activeResponseGeneration == generation &&
             !turn.HardRevoked && !turn.YieldRequested && !permit.IsRevoked && !permit.IsYielding;
 
-        bool pacing = command.Action is ConfirmAction;
-        if (command.Action is ConfirmAction at &&
-            (frame.Jpeg.Length == 0 || at.X >= frame.ImageWidth || at.Y >= frame.ImageHeight))
+        if (command.Action is not ConfirmAction pause)
+            return default;
+        if (frame.Jpeg.Length == 0 || pause.X >= frame.ImageWidth || pause.Y >= frame.ImageHeight)
             return blocked;
         ActionReviewTarget? target;
         try
@@ -74,24 +73,20 @@ public sealed partial class AgentSession
             return blocked;
         }
         if (target is null)
-            return pacing ? blocked : default;
+            return blocked;
         if (cancelInBatch)
             return new(ActionReviewStatus.Cancelled);
-        if (generation is null || pacing != (target.Kind == ReviewActionKind.Pacing) || target.Focus != focus ||
-            (command.Action is ClickAction && string.IsNullOrWhiteSpace(target.ControlIdentity)) ||
-            !FocusMatches(focus) || _desktop.HeldInputs.Count != 0 ||
-            command.Action is HoldAction or PressKeysAction { Repeat: > 1 })
+        if (generation is null || target.Kind != ReviewActionKind.Pacing || target.Focus != focus ||
+            !FocusMatches(focus) || _desktop.HeldInputs.Count != 0)
             return blocked;
 
-        TimeSpan duration = command.Action is ConfirmAction pause
-            ? TimeSpan.FromMilliseconds(pause.Milliseconds) : TimeSpan.FromSeconds(15);
+        TimeSpan duration = TimeSpan.FromMilliseconds(pause.Milliseconds);
         PendingActionReview pending;
         lock (_turnControlGate)
         {
             if (!OwnsPlanLocked() || turn.Review is not null || permit.Revision != revision || !permit.IsOpen)
                 return blocked;
-            var mode = pacing ? ActionReviewMode.SoftPacing : ActionReviewMode.HardApproval;
-            var review = permit.BeginReview(mode, focus, target.Point, duration);
+            var review = permit.BeginReview(ActionReviewMode.SoftPacing, focus, target.Point, duration);
             if (review is null)
                 return blocked;
             pending = new PendingActionReview(new(review.Id, turn.Epoch, generation, target, duration), command);
@@ -141,16 +136,11 @@ public sealed partial class AgentSession
                 await host.HideAsync(id).ConfigureAwait(false);
             }
 
-            if (status == ActionReviewStatus.Approved && !pacing &&
-                await host.InspectAsync(command.Action, frame, anchor, focus, deadline.Token).ConfigureAwait(false) != target)
-                status = ActionReviewStatus.Invalidated;
-
             if (deadline.IsCancellationRequested || elapsed.Elapsed >= duration)
-                status = stepCt.IsCancellationRequested ? ActionReviewStatus.Invalidated :
-                    pacing ? ActionReviewStatus.Elapsed : ActionReviewStatus.Expired;
+                status = stepCt.IsCancellationRequested ? ActionReviewStatus.Invalidated : ActionReviewStatus.Elapsed;
 
             if (!FocusMatches(focus) || _desktop.HasExternalInput || !DesktopControlEnabled || !ScreenAccessEnabled ||
-                turn.PhysicalInput?.Conflict(PhysicalInputGate.Classify(command.Action)) is not null)
+                turn.PhysicalInput?.Conflict(CommandInputScope.MouseButton | CommandInputScope.Keyboard) is not null)
                 status = ActionReviewStatus.Invalidated;
             lock (_turnControlGate)
             {
@@ -164,13 +154,12 @@ public sealed partial class AgentSession
                     if (!permit.TryResolveReview(id, turn.Epoch, status == ActionReviewStatus.Approved, focus))
                         status = ActionReviewStatus.Invalidated;
                 }
-                return new(status, status == ActionReviewStatus.Approved && !pacing ? target : null, permit.Revision);
+                return new(status, permit.Revision);
             }
         }
         catch (OperationCanceledException) when (deadline.IsCancellationRequested)
         {
-            status = stepCt.IsCancellationRequested ? ActionReviewStatus.Invalidated :
-                pacing ? ActionReviewStatus.Elapsed : ActionReviewStatus.Expired;
+            status = stepCt.IsCancellationRequested ? ActionReviewStatus.Invalidated : ActionReviewStatus.Elapsed;
             return new(status);
         }
         finally
@@ -237,7 +226,6 @@ public sealed partial class AgentSession
                         return false;
                     if (ReferenceEquals(turn.Review, pending))
                     {
-                        turn.Permit.InvalidateApprovedDispatch();
                         if (pending is not null && !pending.Choice.TrySetResult(ActionReviewStatus.Cancelled))
                             pending.Invalidated = true;
                     }
@@ -255,10 +243,13 @@ public sealed partial class AgentSession
                 !pending.Visible || pending.Invalidated || Volatile.Read(ref _voiceSessionGeneration) != voiceGeneration)
                 return true;
             var kind = pending.Prompt.Target.Kind;
+            bool kindMatches = kind == ReviewActionKind.Pacing
+                ? intent is not null
+                : kind != ReviewActionKind.Payment && intent == kind;
             if (uid is not null && bound && pending.VoiceUid == uid && pending.VoiceGeneration == voiceGeneration &&
                 metrics is { TranscriptRepaired: false } heard &&
                 double.IsFinite(heard.PeakRms) && heard.PeakRms >= _options.VadActiveTurnMinPeakRms &&
-                kind != ReviewActionKind.Payment && intent == kind)
+                kindMatches)
                 pending.Respond(pending.Prompt.Id, true);
         }
         return true;

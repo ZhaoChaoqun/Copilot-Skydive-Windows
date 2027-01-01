@@ -188,10 +188,6 @@ public static class WireAndTerraTests
         foreach (string invalidReview in new[] { "confirm", "confirm 0 10,20", "confirm 60001 1,2", "confirm NaN 1,2",
                      "confirm 20 +1,3", "confirm 20 1,-3", "confirm 20 1,NaN", "confirm 100 1,2 hard", "confirm approve", "confirm.cancel now" })
             Reject(invalidReview, check, invalidReview);
-        check(!SkydiveEnvConfig.ResolveEnterpriseGuardrail(_ => null) &&
-              !SkydiveEnvConfig.ResolveEnterpriseGuardrail(_ => "maybe") &&
-              SkydiveEnvConfig.ResolveEnterpriseGuardrail(key => key == "SKYDIVE_ENTERPRISE_GUARDRAIL" ? "true" : null),
-            "Enterprise guardrail requires affirmative opt-in");
 
         // 2. click: anchor-only left|right|middle, no dedup
         check(((ClickAction)SkydiveWireProtocol.ParseLine("click").Action).Button == "left", "wire click default left");

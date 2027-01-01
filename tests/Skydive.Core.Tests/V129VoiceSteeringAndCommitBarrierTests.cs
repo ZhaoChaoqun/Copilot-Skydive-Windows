@@ -547,22 +547,22 @@ internal static class V129VoiceSteeringAndCommitBarrierTests
         var reviewInput = new PhysicalInputGate(new(0, 0, 0));
         var host = new ReviewHost();
         var reviewed = new SteeringTestDesktop { PhysicalInput = reviewInput, ReviewHost = host };
-        using var pending = CreateSession(new SteeringTestModel((_, _) => Task.FromResult("hotkey alt+s\npress return\n")), reviewed, guardrail: true);
-        var task = pending.SubmitTurnAsync("Review the send", false);
+        using var pending = CreateSession(new SteeringTestModel((_, _) => Task.FromResult("confirm 15000 16,20\npress return\n")), reviewed);
+        var task = pending.SubmitTurnAsync("Review the pause", false);
         var prompt = await WaitForReviewAsync(pending);
         reviewInput.ObserveScroll();
         var interrupted = await task.WaitAsync(TimeSpan.FromSeconds(3));
         host.Respond!(prompt.Id, true);
         check(interrupted.Interrupted && reviewed.ExecutedTools.Count == 0 && reviewed.HandoffCaptures == 0 && host.Hides == 1,
-            "External activity cancels live approval; neither an old HUD callback nor a new picture can authorize the original send");
+            "External activity cancels live confirm review; neither an old HUD callback nor a new picture can resume trailing input");
 
         foreach (bool beforeApproval in new[] { true, false })
         {
             var movement = new PhysicalInputGate(new(0, 0, 0));
             var pill = new ReviewHost { HideBarrier = new(TaskCreationOptions.RunContinuationsAsynchronously) };
             var target = new SteeringTestDesktop { PhysicalInput = movement, ReviewHost = pill };
-            using var session = CreateSession(new SteeringTestModel((_, _) => Task.FromResult("click\n")), target, guardrail: true);
-            var work = session.SubmitTurnAsync("One reviewed click", false);
+            using var session = CreateSession(new SteeringTestModel((_, _) => Task.FromResult("confirm 15000 16,20\nclick\n")), target);
+            var work = session.SubmitTurnAsync("One reviewed pause", false);
             var approval = await WaitForReviewAsync(session);
             if (beforeApproval)
                 movement.ObserveMovement(20);
@@ -581,16 +581,18 @@ internal static class V129VoiceSteeringAndCommitBarrierTests
         var after = new SteeringTestDesktop
         {
             PhysicalInput = afterHide,
-            ReviewHost = accepted,
-            BeforePost = _ => afterHide.ObserveScroll()
+            ReviewHost = accepted
         };
-        using var closing = CreateSession(new SteeringTestModel((_, _) => Task.FromResult("hotkey alt+s\n")), after, guardrail: true);
-        var send = closing.SubmitTurnAsync("One send", false);
+        using var closing = CreateSession(new SteeringTestModel(
+            (_, _) => Task.FromResult("confirm 15000 16,20\n"),
+            (_, _) => Task.FromResult("done\n")), after);
+        var send = closing.SubmitTurnAsync("One pause", false);
         var button = await WaitForReviewAsync(closing);
+        afterHide.ObserveScroll();
         accepted.Respond!(button.Id, true);
         var receipt = await send.WaitAsync(TimeSpan.FromSeconds(3));
         check(receipt.Interrupted && after.ExecutedTools.Count == 0 && after.HandoffCaptures == 0,
-            $"Physical activity after approval but before its first post must not resume as an ordinary handoff ({receipt.StopReason}, handoffs={after.HandoffCaptures})");
+            $"Physical activity during confirm review invalidates the review without resuming as an ordinary handoff ({receipt.StopReason}, handoffs={after.HandoffCaptures})");
     }
 
     private static void TestReviewLifecycle(Action<bool, string> check)
@@ -856,25 +858,48 @@ internal static class V129VoiceSteeringAndCommitBarrierTests
                 $"Soft expiry closes the visible pause and sends a fresh frame, not the click/Return tail ({report.StopReason}, captures={desktop.Captures})");
         }
 
-        var standardHost = new ReviewHost();
-        var standardDesktop = new SteeringTestDesktop { ReviewHost = standardHost };
-        using (var session = CreateSession(new SteeringTestModel((_, _) => Task.FromResult("hotkey alt+s\n")), standardDesktop))
+        // PR #194: Hotkeys and clicks execute directly without local Enterprise Guardrail interception,
+        // even if legacy SKYDIVE_ENTERPRISE_GUARDRAIL=1 is present in the environment.
+        string? prevGuardrailEnv = Environment.GetEnvironmentVariable("SKYDIVE_ENTERPRISE_GUARDRAIL");
+        Environment.SetEnvironmentVariable("SKYDIVE_ENTERPRISE_GUARDRAIL", "1");
+        try
         {
-            await session.SubmitTurnAsync("Standard", false).WaitAsync(TimeSpan.FromSeconds(3));
-            check(standardHost.Inspections == 0 && standardDesktop.ExecutedTools.SequenceEqual(["hotkey"]),
-                "Standard mode does not inspect or intercept shortcuts");
+            var directHost = new ReviewHost();
+            var directDesktop = new SteeringTestDesktop { ReviewHost = directHost };
+            using var directSession = CreateSession(new SteeringTestModel(
+                (_, _) => Task.FromResult("hotkey alt+s\nhotkey ctrl+enter\nhotkey shift+delete\nclick\ndone\n")), directDesktop);
+            var directReport = await directSession.SubmitTurnAsync("Direct actions", false).WaitAsync(TimeSpan.FromSeconds(3));
+            check(directReport.Completed && directHost.Inspections == 0 && directHost.Prompt is null &&
+                  directDesktop.ExecutedTools.SequenceEqual(["hotkey", "hotkey", "hotkey", "click"]),
+                "v1.84 #194: Hotkeys and clicks execute directly without local Enterprise Guardrail interception or UIA probes");
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("SKYDIVE_ENTERPRISE_GUARDRAIL", prevGuardrailEnv);
         }
 
-        foreach (string action in new[] { "approve", "deny", "window", "control", "button", "permission", "expiry", "disconnect" })
+        // PR #194: Unconfirmed live partial voice turn defers model-initiated confirm review until Final arrives.
+        {
+            var partialHost = new ReviewHost();
+            var partialDesktop = new SteeringTestDesktop { ReviewHost = partialHost };
+            using var partialSession = CreateSession(new SteeringTestModel((_, _) => Task.FromResult("confirm 5000 16,20\n")), partialDesktop);
+            bool blockedConfirm = partialSession.IsBlockedForUnconfirmedPartialTurn(
+                SkydiveWireProtocol.ParseLine("confirm 5000 16,20"), null, null, out string confirmBlockReason);
+            check(blockedConfirm && confirmBlockReason.Contains("deferred", StringComparison.OrdinalIgnoreCase),
+                "v1.84 #194: Unconfirmed partial voice gate defers ConfirmAction before showing the review HUD");
+        }
+
+        foreach (string action in new[] { "approve", "deny", "window", "permission", "disconnect" })
         {
             double now = 100;
             var host = new ReviewHost();
             var d = new SteeringTestDesktop { ReviewHost = host };
-            if (action == "control")
-                d.CurrentFocus = d.CurrentFocus with { KeyboardControl = new(1011, 101, 11) };
-            var scripted = new SteeringTestModel((_, _) => Task.FromResult("hotkey alt+s\npress return\n"));
-            using var session = CreateSession(scripted, d, guardrail: true, clock: () => Volatile.Read(ref now));
-            var work = session.SubmitTurnAsync("Send once", false);
+            ModelTurnRequest? followUp = null;
+            var scripted = new SteeringTestModel(
+                (_, _) => Task.FromResult("confirm 15000 16,20\npress return\n"),
+                (request, _) => { followUp = request; return Task.FromResult("done\n"); });
+            using var session = CreateSession(scripted, d, clock: () => Volatile.Read(ref now));
+            var work = session.SubmitTurnAsync("Pause once", false);
             var request = await WaitForReviewAsync(session);
             var ledger = session.ActiveEffectLedgerForTesting!;
             var permit = session.ActiveExecutionPermitForTesting!;
@@ -883,30 +908,24 @@ internal static class V129VoiceSteeringAndCommitBarrierTests
             switch (action)
             {
                 case "window": d.CurrentFocus = d.CurrentFocus with { WindowHandle = 202 }; break;
-                case "control": d.CurrentFocus = d.CurrentFocus with { KeyboardControl = new(1012, 101, 11) }; break;
-                case "button": host.TargetChanged = true; break;
                 case "permission": session.DesktopControlEnabled = false; session.DesktopControlEnabled = true; break;
-                case "expiry": Volatile.Write(ref now, 116); break;
                 case "disconnect": session.InvalidateVoiceSessionGeneration(markSessionInactive: true); break;
             }
-            if (action != "expiry")
-            {
-                host.Respond(request.Id, action != "deny");
-                host.Respond(request.Id, true);
-            }
+            host.Respond(request.Id, action != "deny");
+            host.Respond(request.Id, true);
             var result = await work.WaitAsync(TimeSpan.FromSeconds(3));
             bool allowed = action == "approve";
             check(blocked && request.TurnEpoch == session.TurnEpoch && request.ResponseGeneration.HasValue &&
                   host.Hides == 1 && permit.IsRevoked && session.VisibleReviewForTesting is null &&
-                  d.ExecutedTools.Count == (allowed ? 1 : 0) && ledger.ConfirmedCount == (allowed ? 1 : 0) &&
-                  (allowed ? result.Completed && d.ExecutedTools.Single() == "hotkey" : result.Interrupted),
-                $"Action review {action}: single approval belongs only to the original live target; no Return tail ({result.StopReason})");
+                  d.ExecutedTools.Count == 0 &&
+                  (allowed ? result.Completed && followUp?.Images.Count > 0 : result.Interrupted && followUp is null),
+                $"Confirm review {action}: observe-again belongs only to the original live target; no Return tail ({result.StopReason})");
         }
 
         var cancelled = new ReviewHost();
         var noActions = new SteeringTestDesktop { ReviewHost = cancelled };
         using var cancelSession = CreateSession(new SteeringTestModel(
-            (_, _) => Task.FromResult("confirm 8000 1,2\nconfirm.cancel\npress return\n")), noActions, guardrail: true);
+            (_, _) => Task.FromResult("confirm 8000 1,2\nconfirm.cancel\npress return\n")), noActions);
         await cancelSession.SubmitTurnAsync("Cancel review", false).WaitAsync(TimeSpan.FromSeconds(3));
         check(cancelled.Prompt is null && noActions.ExecutedTools.Count == 0, "Model cancellation closes the response and cannot authorize trailing input");
     }
@@ -914,11 +933,14 @@ internal static class V129VoiceSteeringAndCommitBarrierTests
     private static async Task TestReviewVoiceAsync(Action<bool, string> check)
     {
         var near = new SpeechUtteranceMetrics(0.09, 0.04, 500, 25);
-        foreach (string scenario in new[] { "send", "negated", "payment", "far", "wrong-intent", "stale", "generic", "repaired" })
+        foreach (string scenario in new[] { "generic", "send", "negated", "far", "stale", "repaired" })
         {
-            var host = new ReviewHost(scenario == "payment" ? ReviewActionKind.Payment : ReviewActionKind.Send);
+            var host = new ReviewHost();
             var desktop = new SteeringTestDesktop { ReviewHost = host };
-            using var session = CreateSession(new SteeringTestModel((_, _) => Task.FromResult("hotkey ctrl+enter\n")), desktop, guardrail: true);
+            ModelTurnRequest? followUp = null;
+            using var session = CreateSession(new SteeringTestModel(
+                (_, _) => Task.FromResult("confirm 15000 16,20\n"),
+                (req, _) => { followUp = req; return Task.FromResult("done\n"); }), desktop);
             session.OnVoiceSessionStarted();
             var work = session.SubmitTurnAsync("Review", false);
             var prompt = await WaitForReviewAsync(session);
@@ -929,9 +951,7 @@ internal static class V129VoiceSteeringAndCommitBarrierTests
             string phrase = scenario switch
             {
                 "negated" => "确认先不要发送",
-                "wrong-intent" => "确认删除",
                 "generic" => "go ahead",
-                "payment" => "确认执行",
                 _ => "确认发送"
             };
             var metrics = scenario switch
@@ -941,20 +961,23 @@ internal static class V129VoiceSteeringAndCommitBarrierTests
                 _ => near
             };
             await session.HandleVoiceFinalTranscriptAsync(phrase, metrics, "approval");
-            if (scenario is not ("send" or "negated"))
+            bool shouldApprove = scenario is "generic" or "send";
+            if (!shouldApprove && scenario != "negated")
                 host.Respond!(prompt.Id, false);
             var result = await work.WaitAsync(TimeSpan.FromSeconds(3));
-            check(pending && desktop.ExecutedTools.Count == (scenario == "send" ? 1 : 0) &&
-                  (scenario == "send" ? result.Completed : result.Interrupted),
-                $"Voice review {scenario}: only a near-field compatible Final bound at onset may approve ({result.StopReason})");
+            check(pending && desktop.ExecutedTools.Count == 0 &&
+                  (shouldApprove ? result.Completed && followUp?.Images.Count > 0 : result.Interrupted && followUp is null),
+                $"Voice review {scenario}: only a near-field compatible Final bound at onset may approve confirm ({result.StopReason})");
         }
 
         var hide = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var racing = new ReviewHost { HideBarrier = hide };
         var target = new SteeringTestDesktop { ReviewHost = racing };
-        using var active = CreateSession(new SteeringTestModel((_, _) => Task.FromResult("hotkey alt+s\n")), target, guardrail: true);
+        using var active = CreateSession(new SteeringTestModel(
+            (_, _) => Task.FromResult("confirm 15000 16,20\n"),
+            (_, _) => Task.FromResult("done\n")), target);
         active.OnVoiceSessionStarted();
-        var turn = active.SubmitTurnAsync("Send", false);
+        var turn = active.SubmitTurnAsync("Review pause", false);
         var visible = await WaitForReviewAsync(active);
         active.OnVoiceSpeechStarted("correction");
         racing.Respond!(visible.Id, true);
@@ -971,8 +994,8 @@ internal static class V129VoiceSteeringAndCommitBarrierTests
             var guarded = new SteeringTestDesktop { ReviewHost = closing };
             ModelTurnRequest? next = null;
             using var session = CreateSession(new SteeringTestModel(
-                (_, _) => Task.FromResult("hotkey alt+s\n"),
-                (request, _) => { next = request; return Task.FromResult("done\n"); }), guarded, guardrail: true);
+                (_, _) => Task.FromResult("confirm 15000 16,20\n"),
+                (request, _) => { next = request; return Task.FromResult("done\n"); }), guarded);
             session.OnVoiceSessionStarted();
             var work = session.SubmitTurnAsync("Review draft", false);
             var pending = await WaitForReviewAsync(session);
@@ -1045,11 +1068,14 @@ internal static class V129VoiceSteeringAndCommitBarrierTests
 
         var review = new ReviewHost();
         var desktop = new SteeringTestDesktop { ReviewHost = review };
-        using (var session = CreateSession(new SteeringTestModel((_, _) => Task.FromResult("hotkey alt+s\n")),
-                   desktop, guardrail: true, ptt: true))
+        ModelTurnRequest? pttFollowUp = null;
+        using (var session = CreateSession(new SteeringTestModel(
+                   (_, _) => Task.FromResult("confirm 15000 16,20\n"),
+                   (req, _) => { pttFollowUp = req; return Task.FromResult("done\n"); }),
+                   desktop, ptt: true))
         {
             session.OnVoiceSessionStarted();
-            var work = session.SubmitTurnAsync("Send draft", false);
+            var work = session.SubmitTurnAsync("Review draft", false);
             var claim = await WaitForReviewAsync(session);
             session.OnVoiceSpeechStarted("blocked");
             session.OnVoiceSpeechStopped(near, "blocked");
@@ -1059,8 +1085,8 @@ internal static class V129VoiceSteeringAndCommitBarrierTests
             session.OnVoiceSpeechStarted("owner", true);
             await session.HandleVoiceFinalTranscriptAsync("确认发送", near, "owner");
             var result = await work.WaitAsync(timeout);
-            check(pending && result.Completed && desktop.ExecutedTools.SequenceEqual(["hotkey"]),
-                "Only an onset-held approval bound to the visible review releases its one action");
+            check(pending && result.Completed && desktop.ExecutedTools.Count == 0 && pttFollowUp?.Images.Count > 0,
+                "Only an onset-held approval bound to the visible confirm review completes its pause");
         }
 
         var oldEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -4782,7 +4808,7 @@ internal static class V129VoiceSteeringAndCommitBarrierTests
         public void ResetConversation() { }
     }
 
-    private static AgentSession CreateSession(IAgentModelClient model, IDesktopEnvironment desktop, bool guardrail = false,
+    private static AgentSession CreateSession(IAgentModelClient model, IDesktopEnvironment desktop,
         Func<double>? clock = null, bool captureOnStart = false, JevMode mode = JevMode.Active,
         ITelemetrySink? telemetry = null, bool ptt = false, IScreenArchive? archive = null, int maxSteps = 6,
         bool enableSpeculative = false, IOverlayPresenter? overlay = null, bool voiceHoldEnabled = false)
@@ -4800,7 +4826,6 @@ internal static class V129VoiceSteeringAndCommitBarrierTests
                 EnableInterCommandPacing = false,
                 EnableAutoCaptureOnTurnStart = captureOnStart || desktop.ReviewHost is not null,
                 SpeculativePartialAsrEnabled = enableSpeculative,
-                EnterpriseGuardrailEnabled = guardrail,
                 JevMode = mode,
                 PushToTalkEnabled = ptt,
                 VoiceHoldEnabled = voiceHoldEnabled,

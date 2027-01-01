@@ -420,9 +420,6 @@ public sealed class DesktopActions
         var postWarpGate = _actionGate.VerifyTargetAtPoint(at, blockSystemChrome: false, out nint clickedWindow);
         if (!postWarpGate.Allowed)
             return ToolExecutionResult.Failure(postWarpGate.Code, postWarpGate.Message);
-        if (ExecutionPermit.CurrentApprovedTarget is { } reviewed &&
-            (at != reviewed.Point || !await WindowsActionReviewHost.VerifyButtonAsync(reviewed, ct).ConfigureAwait(false)))
-            return ToolExecutionResult.Failure("review.target_changed", "The approved button changed before dispatch.");
         ct.ThrowIfCancellationRequested();
         if (IsInputAborted?.Invoke() == true)
             return ToolExecutionResult.Failure("input.user_takeover", "Aborted click right before dispatch due to physical user takeover or environment change.");
@@ -1117,9 +1114,6 @@ public sealed class DesktopActions
             if ((keyboardTarget ?? ExecutionPermit.CurrentGuardedFocus) is { } focus &&
                 (ReadKeyboardFocus() is not { IsValid: true } live || !focus.MatchesKeyboard(live)))
                 throw new VoiceSupersededInputException("The foreground input target changed.");
-            if (ExecutionPermit.CurrentApprovedTarget is not null &&
-                !ExecutionPermit.HasPostedInput && ReviewControls.HasHeldShortcut())
-                throw new VoiceSupersededInputException("A physical modifier or review shortcut is still pressed.");
 
             uint posted = 0;
             for (int i = 0; i < chunk.Count; i++)
@@ -1140,7 +1134,7 @@ public sealed class DesktopActions
             return posted;
         }
 
-        uint sent = ExecutionPermit.PostInput(ExecutionPermit.CurrentApprovedTarget is not null, Post);
+        uint sent = ExecutionPermit.PostInput(false, Post);
         if (sent != (uint)chunk.Count)
         {
             if (sent > 0 || ExecutionPermit.HasPostedInput)
@@ -1250,7 +1244,7 @@ public sealed class DesktopActions
         PressPacingProfile pacing = PressPacingProfile.Resolve(keySpec.CanonicalName, heldInputs);
         var keyTarget = ExecutionPermit.CurrentGuardedFocus;
         bool canNavigate = repeat > 1 && keyTarget?.KeyboardControl is not null &&
-            expectedForegroundHwnd == 0 && ExecutionPermit.CurrentApprovedTarget is null &&
+            expectedForegroundHwnd == 0 &&
             SessionCaptureCoordinator.IsFieldNavigationKey(keySpec.CanonicalName, heldInputs);
         // PR #189: Pre-allocate paired (down, up) INPUT buffers atomically BEFORE posting any keyDown
         // so scan-code lookup or event construction can never fail after keyDown has entered the OS queue!
@@ -2285,9 +2279,6 @@ public sealed class DesktopActions
                 if (!matches || (documentEdit != 0 && ReadDocumentEdit(focus) != documentEdit))
                     throw new VoiceSupersededInputException("The foreground input target changed.");
             }
-            if (gateWithPermit && ExecutionPermit.CurrentApprovedTarget is not null &&
-                !ExecutionPermit.HasPostedInput && ReviewControls.HasHeldShortcut())
-                throw new VoiceSupersededInputException("A physical modifier or review shortcut is still pressed.");
             if (warp is { } target)
                 OnProgrammaticWarp?.Invoke(target);
             uint count = InvokeSendInput(inputs);
@@ -2298,7 +2289,7 @@ public sealed class DesktopActions
         }
 
         uint sent = gateWithPermit
-            ? ExecutionPermit.PostInput(commitRisk || ExecutionPermit.CurrentApprovedTarget is not null, Send, expectedRevision)
+            ? ExecutionPermit.PostInput(commitRisk, Send, expectedRevision)
             : Send();
         if (sent != (uint)inputs.Length)
         {
@@ -2429,39 +2420,6 @@ public sealed class DesktopActions
             "middle" => (MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP),
             _ => throw new ArgumentOutOfRangeException(nameof(normalizedButton))
         };
-
-    internal static ReviewActionKind? GuardedShortcut(WireAction action, string app, IReadOnlyList<string> held)
-    {
-        string? chord = action switch
-        {
-            HotkeyAction hotkey => hotkey.Chord,
-            PressKeysAction press => press.Key,
-            HoldAction hold => hold.Target,
-            _ => null
-        };
-        if (chord is null || !TryParseChord(chord, out var keys, out _))
-            return null;
-
-        string process = app.ToLowerInvariant();
-        bool outlook = process is "outlook" or "olk" or "hxoutlook";
-        bool messaging = outlook || process is "teams" or "ms-teams" or "slack";
-        ReviewActionKind? risk = null;
-        var mods = VoiceCommitRisk.ExtractHeldModifiers(held);
-        foreach (var key in keys)
-        {
-            mods |= VoiceCommitRisk.ModifierFlagFromVirtualKey(key.VirtualKey);
-            if ((messaging && mods == VoiceCommitRisk.ModifierFlags.Control && key.VirtualKey == VoiceCommitRisk.VkReturn) ||
-                (outlook && mods == VoiceCommitRisk.ModifierFlags.Alt && key.VirtualKey == VoiceCommitRisk.VkS))
-                risk = ReviewActionKind.Send;
-            if (process == "explorer" &&
-                ((key.VirtualKey == VoiceCommitRisk.VkDelete && mods is VoiceCommitRisk.ModifierFlags.None or VoiceCommitRisk.ModifierFlags.Shift) ||
-                 (key.VirtualKey == VoiceCommitRisk.VkD && mods == VoiceCommitRisk.ModifierFlags.Control)))
-                risk = ReviewActionKind.Delete;
-        }
-        if (risk is not null && keys.Count(k => VoiceCommitRisk.ModifierFlagFromVirtualKey(k.VirtualKey) == 0) != 1)
-            throw new AssistantException("需要确认的快捷键只能包含一个操作键。");
-        return risk;
-    }
 
     private static bool TryParseChord(string chord, out List<KeySpec> keys, out string? error)
     {

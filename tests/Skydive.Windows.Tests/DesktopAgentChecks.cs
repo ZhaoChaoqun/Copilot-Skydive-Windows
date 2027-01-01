@@ -5531,27 +5531,33 @@ internal static class DesktopAgentChecks
 
     private static async Task CheckReviewHudAsync()
     {
-        Check(DesktopActions.GuardedShortcut(new HotkeyAction("lalt+s"), "OUTLOOK", []) == ReviewActionKind.Send &&
-              DesktopActions.GuardedShortcut(new HotkeyAction("ctrl+enter"), "ms-teams", []) == ReviewActionKind.Send &&
-              DesktopActions.GuardedShortcut(new PressKeysAction("return"), "Slack", ["rctrl"]) == ReviewActionKind.Send &&
-              DesktopActions.GuardedShortcut(new HotkeyAction("shift+delete"), "explorer", []) == ReviewActionKind.Delete &&
-              DesktopActions.GuardedShortcut(new PressKeysAction("return"), "SearchHost", []) is null &&
-              DesktopActions.GuardedShortcut(new PressKeysAction("left"), "Teams", []) is null &&
-              DesktopActions.GuardedShortcut(new HotkeyAction("ctrl+enter"), "Code", []) is null,
-            "Windows guardrail recognizes only verified mail, message and Explorer shortcuts including held modifiers");
-        Check(WindowsActionReviewHost.ClassifyButton(System.Windows.Automation.ControlType.Button, "确认付款") == ReviewActionKind.Payment &&
-              WindowsActionReviewHost.ClassifyButton(System.Windows.Automation.ControlType.MenuItem, "Delete") == ReviewActionKind.Delete &&
-              WindowsActionReviewHost.ClassifyButton(System.Windows.Automation.ControlType.Text, "Send") is null &&
-              WindowsActionReviewHost.ClassifyButton(System.Windows.Automation.ControlType.Button, "Send feedback about the app") is null,
-            "Review classification requires an exact action label and a clickable UIA role");
-
         var work = ScreenCaptureService.GetMonitorWorkAreaForPoint(new DesktopPixel(0, 0));
         var point = new DesktopPixel((int)work.Right - 14, (int)work.Bottom - 14);
+        var invalidFocus = new LiveFocusIdentity(0, 0, 1);
+        var dummyFrame = new CapturedFrame(194, DateTimeOffset.UtcNow, CreateSyntheticJpeg(1280, 720), 1280, 720,
+            new PixelRect(0, 0, 1280, 720), 101, 0, "Outlook", "Inbox", false);
+        using var dummyMonitor = new PhysicalMouseHookMonitor(new PhysicalMouseTakeoverTracker());
+        var reviewHost = new WindowsActionReviewHost(Dispatcher.CurrentDispatcher, dummyMonitor);
+        string? prevGuardrail = Environment.GetEnvironmentVariable("SKYDIVE_ENTERPRISE_GUARDRAIL");
+        Environment.SetEnvironmentVariable("SKYDIVE_ENTERPRISE_GUARDRAIL", "1");
+        try
+        {
+            // PR #194: Non-ConfirmAction commands return null immediately BEFORE foreground app resolution or UIA probes.
+            bool nonConfirmDirect =
+                await reviewHost.InspectAsync(new HotkeyAction("lalt+s"), dummyFrame, point, invalidFocus, CancellationToken.None) is null &&
+                await reviewHost.InspectAsync(new HotkeyAction("ctrl+enter"), dummyFrame, point, invalidFocus, CancellationToken.None) is null &&
+                await reviewHost.InspectAsync(new HotkeyAction("shift+delete"), dummyFrame, point, invalidFocus, CancellationToken.None) is null &&
+                await reviewHost.InspectAsync(new ClickAction("left"), dummyFrame, point, invalidFocus, CancellationToken.None) is null &&
+                await reviewHost.InspectAsync(new HoldAction("left"), dummyFrame, point, invalidFocus, CancellationToken.None) is null;
+            Check(nonConfirmDirect,
+                "v1.84 #194: WindowsActionReviewHost ignores hotkeys/clicks/holds directly with zero UIA probes even when SKYDIVE_ENTERPRISE_GUARDRAIL=1");
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("SKYDIVE_ENTERPRISE_GUARDRAIL", prevGuardrail);
+        }
+
         var target = new ActionReviewTarget(ReviewActionKind.Send, point, new(101, 1001, 1), "Outlook");
-        var unknownIdentity = await WindowsActionReviewHost.ProbeButtonAsync(
-            () => (target, () => throw new COMException("provider disappeared")), CancellationToken.None);
-        Check(unknownIdentity is { Kind: ReviewActionKind.Send, ControlIdentity: null },
-            "UIA failure after recognizing a risky button preserves its classification without granting a usable identity");
         var prompt = new ActionReviewPrompt(Guid.NewGuid(), 12, 8, target, TimeSpan.FromSeconds(5));
         var signals = new List<(Guid, bool)>();
         var controls = new ReviewControls(prompt, (id, yes) => signals.Add((id, yes)));
