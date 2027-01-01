@@ -1,3 +1,4 @@
+using System.Runtime.InteropServices;
 using System.Windows.Threading;
 using Skydive.Core;
 
@@ -7,6 +8,17 @@ internal sealed class WindowsActionReviewHost(
     Dispatcher dispatcher, PhysicalMouseHookMonitor monitor) : IActionReviewHost
 {
     private ActionReviewHud? _hud;
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct NativePoint
+    {
+        public int X;
+        public int Y;
+    }
+
+    [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool GetCursorPos(out NativePoint lpPoint);
 
     public Task<ActionReviewTarget?> InspectAsync(WireAction action, CapturedFrame frame, DesktopPixel? anchor,
         LiveFocusIdentity focus, CancellationToken ct)
@@ -35,7 +47,8 @@ internal sealed class WindowsActionReviewHost(
             var controls = new ReviewControls(prompt, respond);
             var hud = new ActionReviewHud(prompt, controls);
             _hud = hud;
-            return hud.Show() && monitor.ArmReview(prompt.TurnEpoch, controls);
+            DesktopPixel? pointer = GetCursorPos(out var pt) ? new DesktopPixel(pt.X, pt.Y) : null;
+            return hud.Show(pointer) && monitor.ArmReview(prompt.TurnEpoch, controls);
         }, DispatcherPriority.Send, ct).Task;
 
     public Task HideAsync(Guid id) => dispatcher.InvokeAsync(() =>

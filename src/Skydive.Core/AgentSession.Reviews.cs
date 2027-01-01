@@ -116,18 +116,31 @@ public sealed partial class AgentSession
                 {
                     deadline.Token.ThrowIfCancellationRequested();
                     if (!FocusMatches(focus) || !DesktopControlEnabled || !ScreenAccessEnabled || _desktop.HasExternalInput)
-                        return blocked;
+                    {
+                        status = ActionReviewStatus.Invalidated;
+                        break;
+                    }
                     lock (_turnControlGate)
+                    {
                         if (!OwnsPlanLocked() || pending.Invalidated)
-                            return blocked;
+                        {
+                            status = ActionReviewStatus.Invalidated;
+                            break;
+                        }
+                    }
                     if (permit.EvaluateReview() is { Status: ActionReviewStatus.Expired or ActionReviewStatus.Elapsed } terminal)
                     {
                         status = terminal.Status;
-                        return new(status);
+                        break;
                     }
                     await Task.WhenAny(pending.Choice.Task, Task.Delay(50, deadline.Token)).ConfigureAwait(false);
                 }
-                status = await pending.Choice.Task.ConfigureAwait(false);
+                if (pending.Choice.Task.IsCompleted)
+                    status = await pending.Choice.Task.ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (deadline.IsCancellationRequested)
+            {
+                status = stepCt.IsCancellationRequested ? ActionReviewStatus.Invalidated : ActionReviewStatus.Elapsed;
             }
             finally
             {
@@ -136,18 +149,37 @@ public sealed partial class AgentSession
                 await host.HideAsync(id).ConfigureAwait(false);
             }
 
-            if (deadline.IsCancellationRequested || elapsed.Elapsed >= duration)
+            // Unified post-hide terminal resolution: Cancelled and Invalidated strictly take precedence over
+            // Elapsed (even when HideAsync crosses the deadline), and Approved/Elapsed must pass live physical/focus checks.
+            if (pending.Choice.Task.IsCompletedSuccessfully &&
+                pending.Choice.Task.Result is ActionReviewStatus.Cancelled or ActionReviewStatus.Invalidated)
+            {
+                status = pending.Choice.Task.Result;
+            }
+            else if (status == ActionReviewStatus.Approved && (deadline.IsCancellationRequested || elapsed.Elapsed >= duration))
+            {
                 status = stepCt.IsCancellationRequested ? ActionReviewStatus.Invalidated : ActionReviewStatus.Elapsed;
+            }
 
-            if (!FocusMatches(focus) || _desktop.HasExternalInput || !DesktopControlEnabled || !ScreenAccessEnabled ||
-                turn.PhysicalInput?.Conflict(CommandInputScope.MouseButton | CommandInputScope.Keyboard) is not null)
-                status = ActionReviewStatus.Invalidated;
+            if (status is ActionReviewStatus.Approved or ActionReviewStatus.Elapsed)
+            {
+                if (stepCt.IsCancellationRequested || !FocusMatches(focus) || _desktop.HasExternalInput ||
+                    !DesktopControlEnabled || !ScreenAccessEnabled ||
+                    turn.PhysicalInput?.Conflict(CommandInputScope.MouseButton | CommandInputScope.Keyboard) is not null)
+                {
+                    status = ActionReviewStatus.Invalidated;
+                }
+            }
+
             lock (_turnControlGate)
             {
-                if (!OwnsPlanLocked() || pending.Invalidated || !ReferenceEquals(turn.Review, pending) ||
-                    !ReferenceEquals(command, pending.Command) || _focusDriftedDuringVoiceHold ||
-                    permit.ActiveBlockers != ExecutionBlocker.PendingApproval)
+                if (status is ActionReviewStatus.Approved or ActionReviewStatus.Elapsed &&
+                    (!OwnsPlanLocked() || pending.Invalidated || !ReferenceEquals(turn.Review, pending) ||
+                     !ReferenceEquals(command, pending.Command) || _focusDriftedDuringVoiceHold ||
+                     permit.ActiveBlockers != ExecutionBlocker.PendingApproval))
+                {
                     status = ActionReviewStatus.Invalidated;
+                }
 
                 if (status is ActionReviewStatus.Approved or ActionReviewStatus.Cancelled)
                 {
@@ -156,11 +188,6 @@ public sealed partial class AgentSession
                 }
                 return new(status, permit.Revision);
             }
-        }
-        catch (OperationCanceledException) when (deadline.IsCancellationRequested)
-        {
-            status = stepCt.IsCancellationRequested ? ActionReviewStatus.Invalidated : ActionReviewStatus.Elapsed;
-            return new(status);
         }
         finally
         {

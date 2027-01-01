@@ -928,6 +928,44 @@ internal static class V129VoiceSteeringAndCommitBarrierTests
             (_, _) => Task.FromResult("confirm 8000 1,2\nconfirm.cancel\npress return\n")), noActions);
         await cancelSession.SubmitTurnAsync("Cancel review", false).WaitAsync(TimeSpan.FromSeconds(3));
         check(cancelled.Prompt is null && noActions.ExecutedTools.Count == 0, "Model cancellation closes the response and cannot authorize trailing input");
+
+        // v1.84 R1 P1 #2: Cancelled strictly takes precedence over Elapsed even if HideAsync crosses deadline,
+        // and physical conflict during Elapsed hide invalidates instead of continuing to observe_again!
+        {
+            var cancelHide = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var cancelHost = new ReviewHost { HideBarrier = cancelHide };
+            var cancelDesktop = new SteeringTestDesktop { ReviewHost = cancelHost };
+            ModelTurnRequest? cancelFollowUp = null;
+            using var s = CreateSession(new SteeringTestModel(
+                (_, _) => Task.FromResult("confirm 40 16,20\n"),
+                (req, _) => { cancelFollowUp = req; return Task.FromResult("done\n"); }), cancelDesktop);
+            var w = s.SubmitTurnAsync("Cancel before deadline", false);
+            var p = await WaitForReviewAsync(s);
+            cancelHost.Respond!(p.Id, false);
+            await cancelHost.Closing.Task.WaitAsync(TimeSpan.FromSeconds(2));
+            await Task.Delay(70); // Force HideAsync to cross the 40ms confirm deadline
+            cancelHide.SetResult();
+            var r = await w.WaitAsync(TimeSpan.FromSeconds(3));
+            check(r.Interrupted && cancelFollowUp is null,
+                $"v1.84 R1 P1 #2: Cancelled never downgrades to Elapsed when HideAsync crosses deadline ({r.StopReason})");
+        }
+        {
+            var elapsedInput = new PhysicalInputGate(new(0, 0, 0));
+            var elapsedHide = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var elapsedHost = new ReviewHost { HideBarrier = elapsedHide };
+            var elapsedDesktop = new SteeringTestDesktop { PhysicalInput = elapsedInput, ReviewHost = elapsedHost };
+            ModelTurnRequest? elapsedFollowUp = null;
+            using var s = CreateSession(new SteeringTestModel(
+                (_, _) => Task.FromResult("confirm 30 16,20\n"),
+                (req, _) => { elapsedFollowUp = req; return Task.FromResult("done\n"); }), elapsedDesktop);
+            var w = s.SubmitTurnAsync("Conflict during elapsed hide", false);
+            await elapsedHost.Closing.Task.WaitAsync(TimeSpan.FromSeconds(2));
+            elapsedInput.ObserveScroll();
+            elapsedHide.SetResult();
+            var r = await w.WaitAsync(TimeSpan.FromSeconds(3));
+            check(r.Interrupted && elapsedFollowUp is null,
+                $"v1.84 R1 P1 #2: Physical conflict during Elapsed hide invalidates review instead of continuing ({r.StopReason})");
+        }
     }
 
     private static async Task TestReviewVoiceAsync(Action<bool, string> check)
