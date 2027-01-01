@@ -7129,35 +7129,25 @@ public sealed partial class PersistentVoiceClient : IDisposable
             }
             prev = Interlocked.Exchange(ref _connectionState, (int)state);
         }
-        if (deferNotifications)
+        void NotifyStateChanged()
         {
-            deferredStateNotify = () =>
-            {
-                try { EmitDiscards(startupDiscards); } catch { }
-                if (prev != (int)state)
-                {
-                    try { ConnectionStateChanged?.Invoke(state); } catch { }
-                    bool wasDormant = prev == (int)VoiceConnectionState.Hibernating;
-                    bool isDormant = state == VoiceConnectionState.Hibernating;
-                    if (wasDormant != isDormant)
-                    {
-                        try { DormancyChanged?.Invoke(isDormant); } catch { }
-                    }
-                }
-            };
-        }
-        else
-        {
-            EmitDiscards(startupDiscards);
+            try { EmitDiscards(startupDiscards); } catch { }
             if (prev != (int)state)
             {
-                ConnectionStateChanged?.Invoke(state);
+                try { ConnectionStateChanged?.Invoke(state); } catch { }
                 bool wasDormant = prev == (int)VoiceConnectionState.Hibernating;
                 bool isDormant = state == VoiceConnectionState.Hibernating;
                 if (wasDormant != isDormant)
-                    DormancyChanged?.Invoke(isDormant);
+                {
+                    try { DormancyChanged?.Invoke(isDormant); } catch { }
+                }
             }
         }
+
+        if (deferNotifications)
+            deferredStateNotify = NotifyStateChanged;
+        else
+            NotifyStateChanged();
         return true;
     }
 

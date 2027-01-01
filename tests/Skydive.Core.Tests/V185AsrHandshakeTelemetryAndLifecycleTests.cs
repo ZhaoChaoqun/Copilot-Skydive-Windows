@@ -564,6 +564,49 @@ internal static class V185AsrHandshakeTelemetryAndLifecycleTests
               wakeTelemetryEvents.Length == 1 &&
               Equals(wakeTelemetryEvents[0].Fields["connect_trigger"], "first_audio"),
             $"v1.85 #195 R3 P1#2: connectOnStart=false speech wake preserves first utterance & telemetry when Ready subscribers throw (stateThrows={wakeStateThrows}, connThrows={wakeConnectedThrows}, events={wakeTelemetryEvents.Length}, received={received3})");
+
+        // Codex R4 P1: Real Hibernating -> Connecting -> Ready dormant wake where DormancyChanged(false) throws
+        // MUST NOT abort handshake before ConnectAsync or drop the first post-dormancy spoken utterance!
+        var telemetry4 = new CapturingTelemetrySink();
+        int dormancyExitThrows = 0;
+        var dormantWakeCompletedTcs = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var client4 = new PersistentVoiceClient(
+            socketFactory: () => new StagedHandshakeSocket(autoAckAndCompleteCommits: true),
+            connectOnStart: true,
+            telemetry: telemetry4)
+        {
+            IdleDormancyTimeout = TimeSpan.FromMilliseconds(70)
+        };
+        client4.DormancyChanged += dormant =>
+        {
+            if (!dormant && Interlocked.Increment(ref dormancyExitThrows) == 1)
+                throw new InvalidOperationException("simulated DormancyChanged(false) boom on Hibernating->Connecting");
+        };
+        client4.CompletedTranscriptReceived += (_, text, _) => dormantWakeCompletedTcs.TrySetResult(text);
+
+        var ch4 = Channel.CreateUnbounded<byte[]>();
+        using var cts4 = new CancellationTokenSource(TimeSpan.FromSeconds(6));
+        Task run4 = client4.RunAsync(ch4.Reader.ReadAllAsync(cts4.Token), cts4.Token);
+
+        await WaitUntilAsync(() => client4.ConnectionState == VoiceConnectionState.Ready);
+        await WaitUntilAsync(() => client4.ConnectionState == VoiceConnectionState.Hibernating);
+
+        for (int i = 0; i < 15; i++)
+            await ch4.Writer.WriteAsync(CreateLoudChunk40ms(), cts4.Token);
+        for (int i = 0; i < 30; i++)
+            await ch4.Writer.WriteAsync(new byte[PersistentVoiceClient.ChunkBytes40ms], cts4.Token);
+
+        string received4 = await dormantWakeCompletedTcs.Task.WaitAsync(TimeSpan.FromSeconds(3));
+        var dormantWakeEvents = telemetry4.GetEvents("transcription.connected");
+        ch4.Writer.TryComplete();
+        await client4.StopAsync();
+        await run4;
+
+        check(Volatile.Read(ref dormancyExitThrows) == 1 &&
+              received4 == "ok" &&
+              dormantWakeEvents.Length == 2 &&
+              Equals(dormantWakeEvents[1].Fields["connect_trigger"], "dormant_wake"),
+            $"v1.85 #195 R4 P1: Hibernating->Connecting DormancyChanged(false) exception still completes dormant_wake and delivers Final (throws={dormancyExitThrows}, events={dormantWakeEvents.Length}, received={received4})");
     }
 
     private static async Task TestHandshakeFailureFactoryThrowAndWasapiFaultLifecycleHardeningAsync(Action<bool, string> check)
