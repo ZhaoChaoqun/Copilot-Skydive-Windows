@@ -966,6 +966,28 @@ internal static class V129VoiceSteeringAndCommitBarrierTests
             check(r.Interrupted && elapsedFollowUp is null,
                 $"v1.84 R1 P1 #2: Physical conflict during Elapsed hide invalidates review instead of continuing ({r.StopReason})");
         }
+        {
+            // v1.84 R2 P1 #2: Observed focus drift invalidation is irreversible even if a concurrent Approve arrives
+            // and focus returns during HideAsync!
+            var driftHide = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var driftHost = new ReviewHost { HideBarrier = driftHide };
+            var driftDesktop = new SteeringTestDesktop { ReviewHost = driftHost };
+            ModelTurnRequest? driftFollowUp = null;
+            using var s = CreateSession(new SteeringTestModel(
+                (_, _) => Task.FromResult("confirm 15000 16,20\n"),
+                (req, _) => { driftFollowUp = req; return Task.FromResult("done\n"); }), driftDesktop);
+            var w = s.SubmitTurnAsync("Drift then approve", false);
+            var p = await WaitForReviewAsync(s);
+            var originalFocus = driftDesktop.CurrentFocus;
+            driftDesktop.CurrentFocus = originalFocus with { WindowHandle = 999 };
+            await driftHost.Closing.Task.WaitAsync(TimeSpan.FromSeconds(2));
+            driftHost.Respond!(p.Id, true);
+            driftDesktop.CurrentFocus = originalFocus;
+            driftHide.SetResult();
+            var r = await w.WaitAsync(TimeSpan.FromSeconds(3));
+            check(r.Interrupted && driftFollowUp is null,
+                $"v1.84 R2 P1 #2: Observed focus invalidation is irreversible even if Approve races during HideAsync ({r.StopReason})");
+        }
     }
 
     private static async Task TestReviewVoiceAsync(Action<bool, string> check)

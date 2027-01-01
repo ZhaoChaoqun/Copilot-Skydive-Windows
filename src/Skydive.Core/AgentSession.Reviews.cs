@@ -95,6 +95,7 @@ public sealed partial class AgentSession
 
         Guid id = pending.Prompt.Id;
         var status = ActionReviewStatus.Invalidated;
+        bool observedInvalidation = false;
         var elapsed = Stopwatch.StartNew();
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(stepCt);
         deadline.CancelAfter(duration);
@@ -112,35 +113,46 @@ public sealed partial class AgentSession
                     pending.Visible = true;
 
                 // Observe drift only for the lifetime of a visible review, never while idle.
+                ActionReviewStatus? observedTerminal = null;
                 while (!pending.Choice.Task.IsCompleted)
                 {
                     deadline.Token.ThrowIfCancellationRequested();
                     if (!FocusMatches(focus) || !DesktopControlEnabled || !ScreenAccessEnabled || _desktop.HasExternalInput)
                     {
-                        status = ActionReviewStatus.Invalidated;
+                        observedInvalidation = true;
+                        observedTerminal = ActionReviewStatus.Invalidated;
                         break;
                     }
                     lock (_turnControlGate)
                     {
                         if (!OwnsPlanLocked() || pending.Invalidated)
                         {
-                            status = ActionReviewStatus.Invalidated;
+                            observedInvalidation = true;
+                            observedTerminal = ActionReviewStatus.Invalidated;
                             break;
                         }
                     }
                     if (permit.EvaluateReview() is { Status: ActionReviewStatus.Expired or ActionReviewStatus.Elapsed } terminal)
                     {
-                        status = terminal.Status;
+                        observedTerminal = terminal.Status;
                         break;
                     }
                     await Task.WhenAny(pending.Choice.Task, Task.Delay(50, deadline.Token)).ConfigureAwait(false);
                 }
-                if (pending.Choice.Task.IsCompleted)
+
+                // Never allow a racing Approved callback to overwrite an observed invalidation!
+                if (observedInvalidation)
+                    status = ActionReviewStatus.Invalidated;
+                else if (observedTerminal is { } terminalStatus)
+                    status = terminalStatus;
+                else if (pending.Choice.Task.IsCompleted)
                     status = await pending.Choice.Task.ConfigureAwait(false);
             }
             catch (OperationCanceledException) when (deadline.IsCancellationRequested)
             {
-                status = stepCt.IsCancellationRequested ? ActionReviewStatus.Invalidated : ActionReviewStatus.Elapsed;
+                status = observedInvalidation || stepCt.IsCancellationRequested
+                    ? ActionReviewStatus.Invalidated
+                    : ActionReviewStatus.Elapsed;
             }
             finally
             {
@@ -149,9 +161,14 @@ public sealed partial class AgentSession
                 await host.HideAsync(id).ConfigureAwait(false);
             }
 
-            // Unified post-hide terminal resolution: Cancelled and Invalidated strictly take precedence over
-            // Elapsed (even when HideAsync crosses the deadline), and Approved/Elapsed must pass live physical/focus checks.
-            if (pending.Choice.Task.IsCompletedSuccessfully &&
+            // Unified post-hide terminal resolution: observed invalidation is irreversible; Cancelled/Invalidated
+            // strictly take precedence over Elapsed (even when HideAsync crosses the deadline); Approved/Elapsed
+            // must pass live physical/focus checks.
+            if (observedInvalidation)
+            {
+                status = ActionReviewStatus.Invalidated;
+            }
+            else if (pending.Choice.Task.IsCompletedSuccessfully &&
                 pending.Choice.Task.Result is ActionReviewStatus.Cancelled or ActionReviewStatus.Invalidated)
             {
                 status = pending.Choice.Task.Result;

@@ -5616,6 +5616,22 @@ internal static class DesktopAgentChecks
               bounds.Top > pointer.Y && bounds.Top - pointer.Y < 16 * ScreenCaptureService.GetMonitorDpiScaleForPoint(pointer) &&
               ringBounds.Left <= point.X && ringBounds.Right > point.X && ringBounds.Top <= point.Y && ringBounds.Bottom > point.Y,
             "Reviewed clicks put the pill within reach, not under the pointer, and keep the target ring at the actual action");
+
+        // v1.84 R2 P1 #1: When live pointer sits outside work area (e.g. on taskbar), pill uses full monitor bounds
+        // so it stays within <16 DIP reach of the pointer instead of clamping far away into work area!
+        var fullMon = ScreenCaptureService.GetMonitorBoundsForPoint(pointer);
+        if (fullMon.IsValid && fullMon.Bottom > work.Bottom + 4)
+        {
+            var taskbarCursor = new DesktopPixel(fullMon.Left + fullMon.Width / 2, (int)(fullMon.Bottom - 4));
+            double edgeScale = ScreenCaptureService.GetMonitorDpiScaleForPoint(taskbarCursor);
+            using var edgeHud = new ActionReviewHud(prompt, new ReviewControls(prompt, (_, _) => { }));
+            bool edgeShown = edgeHud.Show(taskbarCursor);
+            var edgeBounds = ExternalAppTracker.GetWindowBounds(new WindowInteropHelper(edgeHud.Pill).Handle);
+            long verticalDist = Math.Min(Math.Abs(taskbarCursor.Y - edgeBounds.Bottom), Math.Abs(edgeBounds.Top - taskbarCursor.Y));
+            Check(edgeShown && fullMon.Contains(edgeBounds) && !ClickEffectWindowFilter.ContainsPixel(edgeBounds, taskbarCursor) &&
+                  verticalDist < 16 * edgeScale,
+                $"v1.84 R2 P1 #1: Taskbar-edge pointer keeps confirm pill within <16 DIP reach using full monitor bounds (dist={verticalDist}px, scale={edgeScale:F2})");
+        }
     }
 
     private static async Task CheckLocalAccessAsync(CancellationToken ct)
