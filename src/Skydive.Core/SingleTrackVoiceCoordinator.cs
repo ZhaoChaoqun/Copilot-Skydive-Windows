@@ -619,6 +619,7 @@ public sealed class SingleTrackVoiceCoordinator : IDisposable
     private readonly RouterRecentAmbientBuffer _ambientBuffer;
     private readonly CancellationTokenSource _disposeCts = new();
     private readonly List<FinalRouteWaiter> _pendingFinalWaiters = [];
+    private readonly Dictionary<string, Guid> _confirmOnlyReviewIdByUid = new(StringComparer.Ordinal);
 
     private VoiceRouteTriggerContext? _latestTriggerContext;
     private VoiceRouterState? _lastEvaluatedRouterState;
@@ -1063,6 +1064,17 @@ public sealed class SingleTrackVoiceCoordinator : IDisposable
                 return false;
 
             VoiceRouteTriggerContext effectiveTrigger = trigger ?? new VoiceRouteTriggerContext(normUid, IsAuthoritativeFinal: true);
+            if (effectiveTrigger.ConfirmOnlyReviewId is { } confirmOnlyId)
+            {
+                if (hostState.State != VoiceRouterState.ConfirmPending || hostState.ActiveReviewId != confirmOnlyId)
+                    return false;
+                if (normUid is not null)
+                    _confirmOnlyReviewIdByUid[normUid] = confirmOnlyId;
+            }
+            else if (normUid is not null)
+            {
+                _confirmOnlyReviewIdByUid.Remove(normUid);
+            }
             UpdateLatestTriggerContextLocked(effectiveTrigger);
             bool hadContent = _feed.IngestFinal(text, normUid, now, activeNewerUtteranceId, singleUtteranceOnly: singleUid);
 
@@ -1192,6 +1204,7 @@ public sealed class SingleTrackVoiceCoordinator : IDisposable
             _lastEvaluatedRouterState = null;
             _lastEvaluatedLiveSpeaker = null;
             _feed.Clear();
+            _confirmOnlyReviewIdByUid.Clear();
             _plan.ClearGoal(clearCompletedAnchor: clearCompletedAnchor);
             if (clearAmbient)
                 _ambientBuffer.Clear();
@@ -1215,6 +1228,28 @@ public sealed class SingleTrackVoiceCoordinator : IDisposable
     public void Reset(bool clearCompletedAnchor = true)
     {
         _ = RetireAllWorkAndReset(clearCompletedAnchor: clearCompletedAnchor, clearAmbient: true);
+    }
+
+    private bool PruneExpiredConfirmOnlySegmentsLocked(SingleTrackHostState hostState)
+    {
+        if (_confirmOnlyReviewIdByUid.Count == 0)
+            return false;
+        HashSet<string>? expired = null;
+        foreach (var (uid, reqRevId) in _confirmOnlyReviewIdByUid)
+        {
+            if (hostState.State != VoiceRouterState.ConfirmPending || hostState.ActiveReviewId != reqRevId)
+                (expired ??= new HashSet<string>(StringComparer.Ordinal)).Add(uid);
+        }
+        if (expired is null)
+            return false;
+        foreach (string uid in expired)
+        {
+            _confirmOnlyReviewIdByUid.Remove(uid);
+            if (string.Equals(_latestTriggerContext?.TriggerUid, uid, StringComparison.Ordinal))
+                _latestTriggerContext = null;
+        }
+        _feed.ConsumeMatching(expired);
+        return true;
     }
 
     private void ScheduleDrainLocked()
@@ -1300,6 +1335,7 @@ public sealed class SingleTrackVoiceCoordinator : IDisposable
 
                     _drainNeedsRepass = false;
                     _feed.PruneExpired(now);
+                    _ = PruneExpiredConfirmOnlySegmentsLocked(preHost);
                     if (_feed.IsEmpty)
                     {
                         suppressedWaiters = new List<FinalRouteWaiter>(_pendingFinalWaiters);
@@ -1567,10 +1603,23 @@ public sealed class SingleTrackVoiceCoordinator : IDisposable
                         _plan.TurnEpoch == (ulong)Math.Max(0, postHost.TurnEpoch) &&
                         !string.IsNullOrEmpty(activeUid) &&
                         _plan.UtteranceIds.Contains(activeUid, StringComparer.Ordinal);
+                    bool confirmOnlyPruned = PruneExpiredConfirmOnlySegmentsLocked(postHost);
                     bool confirmOnlyExpired =
                         triggerCtx?.ConfirmOnlyReviewId is { } confirmOnlyId &&
                         (postHost.State != VoiceRouterState.ConfirmPending || postHost.ActiveReviewId != confirmOnlyId);
-                    if (confirmOnlyExpired ||
+                    if (confirmOnlyPruned)
+                    {
+                        if (_feed.IsEmpty)
+                        {
+                            settledWaiters = DetachWaitersUpToLocked(revision);
+                            staleFrozenEpoch = true;
+                        }
+                        else
+                        {
+                            staleRevision = true;
+                        }
+                    }
+                    else if (confirmOnlyExpired ||
                         (triggerCtx?.PreflightTurnEpoch is { } frozenEp &&
                          postHost.TurnEpoch != frozenEp &&
                          !isSameUidUnconfirmedConfirm))

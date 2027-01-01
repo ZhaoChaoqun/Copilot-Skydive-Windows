@@ -273,6 +273,49 @@ internal static class V186ThreeClassRouterNoVoiceBrakingAndPostEnterSettleTests
             AgentTurnReport muteRep = await muteTurn.WaitAsync(TimeSpan.FromSeconds(3)).ConfigureAwait(false);
             check(muteRep.Interrupted && muteModel.Requests.Count == 1,
                 $"v1.86 R2 P1#2/#4: muting voice during HideAsync fails closed instead of continuing with wiped plan (interrupted={muteRep.Interrupted}, calls={muteModel.Requests.Count})");
+
+            // (f) Codex R4 P1#5: Per-UID ConfirmOnlyReviewId pruning drops expired confirm-only Final A BEFORE
+            //     calling the router while preserving ordinary Final B that arrived after the review closed!
+            Guid expiredRevId = Guid.NewGuid();
+            var coordHost = new ConfirmOnlyFakeHost { State = VoiceRouterState.ConfirmPending, TurnEpoch = 1, ActiveReviewId = expiredRevId };
+            var routeEnter = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var routeRelease = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var routedTexts = new ConcurrentQueue<string>();
+            int callN = 0;
+            using var coord = new SingleTrackVoiceCoordinator(
+                coordHost,
+                async (inp, _, _, _, ct) =>
+                {
+                    routedTexts.Enqueue(inp.Text);
+                    if (Interlocked.Increment(ref callN) == 1)
+                    {
+                        routeEnter.TrySetResult();
+                        await routeRelease.Task.WaitAsync(ct).ConfigureAwait(false);
+                        return new VoiceRouterVerdict(SemanticVoiceRouteDecision.Wait, new Dictionary<SemanticVoiceRouteDecision, double>(), 1.0);
+                    }
+                    return new VoiceRouterVerdict(SemanticVoiceRouteDecision.Run, new Dictionary<SemanticVoiceRouteDecision, double>(), 1.0);
+                });
+
+            // Block drain in Idle first, then enqueue confirm-only Final A while ConfirmPending, then close review and enqueue normal Final B!
+            coordHost.State = VoiceRouterState.Idle;
+            coord.IngestPartial("等", "u0");
+            await routeEnter.Task.WaitAsync(TimeSpan.FromSeconds(2)).ConfigureAwait(false);
+            coordHost.State = VoiceRouterState.ConfirmPending;
+            coord.IngestFinal("普通闲聊A", "uConfirmOnlyA", trigger: new VoiceRouteTriggerContext("uConfirmOnlyA", OnsetReviewId: expiredRevId, IsAuthoritativeFinal: true, ConfirmOnlyReviewId: expiredRevId));
+            // Confirm card closes -> state returns to Idle, normal Final B arrives!
+            coordHost.State = VoiceRouterState.Idle;
+            coordHost.ActiveReviewId = null;
+            coord.IngestFinal("打开计算器B", "uNormalB", trigger: new VoiceRouteTriggerContext("uNormalB", IsAuthoritativeFinal: true));
+            routeRelease.TrySetResult();
+            await coord.WhenIdle.WaitAsync(TimeSpan.FromSeconds(2)).ConfigureAwait(false);
+
+            bool prunedAOnlyBeforeRouter =
+                !routedTexts.Any(t => t.Contains("普通闲聊A", StringComparison.Ordinal)) &&
+                coordHost.RunGoals.Count == 1 &&
+                !coordHost.RunGoals[0].Contains("普通闲聊A", StringComparison.Ordinal) &&
+                coordHost.RunGoals[0].Contains("打开计算器B", StringComparison.Ordinal);
+            check(prunedAOnlyBeforeRouter,
+                $"v1.86 R4 P1#5: expired ConfirmOnlyReviewId Final A is pruned per-UID before routing while preserving normal Final B (routed=[{string.Join("|", routedTexts)}], goals=[{string.Join("|", coordHost.RunGoals)}])");
         }
     }
 
@@ -616,5 +659,25 @@ internal static class V186ThreeClassRouterNoVoiceBrakingAndPostEnterSettleTests
     {
         public string ReadMemory(string? fileName = null) => string.Empty;
         public string PatchMemory(string fileName, string content, string mode) => string.Empty;
+    }
+
+    private sealed class ConfirmOnlyFakeHost : ISingleTrackVoiceHost
+    {
+        public VoiceRouterState State { get; set; } = VoiceRouterState.Idle;
+        public long TurnEpoch { get; set; } = 1;
+        public Guid? ActiveReviewId { get; set; }
+        public List<string> RunGoals { get; } = [];
+        public SingleTrackHostState CaptureState() => new(State, TurnEpoch, ActiveReviewId, null, false, false, "TestApp");
+        public LiveSpeakerHint GetLiveSpeakerHint(string? utteranceId) => LiveSpeakerHint.Unknown;
+        public Task OnRunFromIdleAsync(string goal, IReadOnlyList<string> utteranceIds, bool speechConfirmed, long preAwaitEpoch, CancellationToken ct)
+        {
+            RunGoals.Add(goal);
+            return Task.CompletedTask;
+        }
+        public Task OnRedirectConfirmedAsync(string replacementGoal, IReadOnlyList<string> utteranceIds, long preAwaitEpoch, CancellationToken ct) => Task.CompletedTask;
+        public Task OnCancelPartialRedirectAsync(long preAwaitEpoch, CancellationToken ct) => Task.CompletedTask;
+        public Task OnStopAsync(VoiceRouterState originState, long preAwaitEpoch, Guid? originReviewId, IReadOnlyList<string> retiredUtteranceIds, CancellationToken ct) => Task.CompletedTask;
+        public Task OnConfirmPendingFinalAsync(string finalText, string? utteranceId, Guid reviewId, ActionReviewVoiceMatch deterministicMatch, CancellationToken ct) => Task.CompletedTask;
+        public Task OnCancelUnconfirmedTurnAsync(long preAwaitEpoch, CancellationToken ct) => Task.CompletedTask;
     }
 }
