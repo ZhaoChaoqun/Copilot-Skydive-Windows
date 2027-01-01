@@ -1729,6 +1729,7 @@ public sealed partial class AgentSession
         // Skip admission completely for already-resolved or cancelled utterances so existing cancelled-transcript
         // discard telemetry runs without triggering any speaker-admission side effects!
         string trimmedForAdmission = text.Trim();
+        Guid? confirmOnlyExemptionReviewId = null;
         if (trimmedForAdmission.Length > 0 && !alreadyResolvedOrCancelledForAdmission)
         {
             Guid? boundConfirmReviewId = null;
@@ -1761,6 +1762,7 @@ public sealed partial class AgentSession
                 boundConfirmReviewId: boundConfirmReviewId).ConfigureAwait(false);
             if (!EffectiveEntryStillValid())
                 return null;
+            confirmOnlyExemptionReviewId = admission.ConfirmGateExemptionReviewId;
 
             if (!admission.ShouldProceed && !admission.BypassAsTerminal)
             {
@@ -2186,7 +2188,8 @@ public sealed partial class AgentSession
             IsAuthoritativeFinal: true,
             VoiceGeneration: capturedVoiceGen,
             PreflightTurnEpoch: preflightTurnEpoch ?? initialRouteEpoch,
-            EntryStillValid: EffectiveEntryStillValid);
+            EntryStillValid: EffectiveEntryStillValid,
+            ConfirmOnlyReviewId: confirmOnlyExemptionReviewId);
 
         return await _voiceCoordinator.IngestFinalAndAwaitRouteAsync(
             finalPrompt,

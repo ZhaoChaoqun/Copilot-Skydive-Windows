@@ -2988,6 +2988,8 @@ public sealed partial class AgentSession : IDisposable
                     isContinuation = replayStep.IsContinuation;
                     currentStepDirtyGoalAck = replayStep.DirtyGoalAck;
                     currentStepDirtyGoalVoiceGen = replayStep.DirtyGoalVoiceGeneration;
+                    currentStepDirtyWasMidTurnContinuation = replayStep.DirtyGoalWasMidTurnContinuation;
+                    currentStepDirtyPriorDispatchedConfirmed = replayStep.DirtyGoalPriorDispatchedConfirmed;
                     stepGoalExplicitlyUnconfirmed = currentStepDirtyGoalAck is { SpeechConfirmed: false };
                     if (stepGoalExplicitlyUnconfirmed &&
                         !VerifyAndDowngradeUnconfirmedDirtyVoice(currentTurn, currentStepDirtyGoalVoiceGen, turnCt))
@@ -3722,12 +3724,20 @@ public sealed partial class AgentSession : IDisposable
                 // failure or revoked screen access!) and queues a single_track_drain continuation with full ActiveGoal!
                 async Task<(bool Queued, AgentTurnReport? TerminalReport)> PrepareSingleTrackDirtyGoalContinuationAsync(
                     SingleTrackPlan.DirtyGoalSnapshot dirtyGoal,
-                    bool isMidTurnContinuation = false)
+                    bool isMidTurnContinuation = false,
+                    bool? preservedPriorDispatchedConfirmed = null)
                 {
                     long? dirtyVoiceGen = dirtyGoal.VoiceGeneration;
                     bool priorDispatchedConfirmed;
-                    lock (_turnControlGate)
-                        priorDispatchedConfirmed = currentTurn.SpeechConfirmedForDispatchedGoal;
+                    if (preservedPriorDispatchedConfirmed is { } preserved)
+                    {
+                        priorDispatchedConfirmed = preserved;
+                    }
+                    else
+                    {
+                        lock (_turnControlGate)
+                            priorDispatchedConfirmed = currentTurn.SpeechConfirmedForDispatchedGoal;
+                    }
                     if (!dirtyGoal.SpeechConfirmed)
                     {
                         // R4/R5 P1: Before the very first await (SafeReleaseAllHeldInputsAsync / CaptureAfterInputAsync),
@@ -3945,7 +3955,8 @@ public sealed partial class AgentSession : IDisposable
                             {
                                 var (reQueued, reTerm) = await PrepareSingleTrackDirtyGoalContinuationAsync(
                                     refreshedBeforeSend,
-                                    isMidTurnContinuation: currentStepDirtyWasMidTurnContinuation).ConfigureAwait(false);
+                                    isMidTurnContinuation: currentStepDirtyWasMidTurnContinuation,
+                                    preservedPriorDispatchedConfirmed: currentStepDirtyPriorDispatchedConfirmed).ConfigureAwait(false);
                                 if (reTerm is not null)
                                     return reTerm;
                                 if (reQueued)
@@ -4090,7 +4101,9 @@ public sealed partial class AgentSession : IDisposable
                         DeliveredHistoricalEpochs: pendingDeliveredHistoricalEpochs,
                         RequiresAuthorizedImage: handoff is not null || currentStepDirtyGoalAck is not null,
                         DirtyGoalAck: currentStepDirtyGoalAck,
-                        DirtyGoalVoiceGeneration: currentStepDirtyGoalVoiceGen);
+                        DirtyGoalVoiceGeneration: currentStepDirtyGoalVoiceGen,
+                        DirtyGoalWasMidTurnContinuation: currentStepDirtyWasMidTurnContinuation,
+                        DirtyGoalPriorDispatchedConfirmed: currentStepDirtyPriorDispatchedConfirmed);
                     return true;
                 }
 
@@ -9713,7 +9726,9 @@ public sealed partial class AgentSession : IDisposable
         IReadOnlyList<(long Epoch, long LedgerRevision)>? DeliveredHistoricalEpochs = null,
         bool RequiresAuthorizedImage = false,
         SingleTrackPlan.DirtyGoalSnapshot? DirtyGoalAck = null,
-        long? DirtyGoalVoiceGeneration = null);
+        long? DirtyGoalVoiceGeneration = null,
+        bool DirtyGoalWasMidTurnContinuation = false,
+        bool DirtyGoalPriorDispatchedConfirmed = true);
 
     private void EmitSay(string text)
     {

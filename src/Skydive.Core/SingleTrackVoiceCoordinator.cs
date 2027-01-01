@@ -457,7 +457,8 @@ public sealed record VoiceRouteTriggerContext(
     bool IsAuthoritativeFinal = false,
     long VoiceGeneration = 0,
     long? PreflightTurnEpoch = null,
-    Func<bool>? EntryStillValid = null);
+    Func<bool>? EntryStillValid = null,
+    Guid? ConfirmOnlyReviewId = null);
 
 /// <summary>
 /// Immutable host state snapshot queried under lock by <see cref="SingleTrackVoiceCoordinator"/>
@@ -1566,9 +1567,13 @@ public sealed class SingleTrackVoiceCoordinator : IDisposable
                         _plan.TurnEpoch == (ulong)Math.Max(0, postHost.TurnEpoch) &&
                         !string.IsNullOrEmpty(activeUid) &&
                         _plan.UtteranceIds.Contains(activeUid, StringComparer.Ordinal);
-                    if (triggerCtx?.PreflightTurnEpoch is { } frozenEp &&
-                        postHost.TurnEpoch != frozenEp &&
-                        !isSameUidUnconfirmedConfirm)
+                    bool confirmOnlyExpired =
+                        triggerCtx?.ConfirmOnlyReviewId is { } confirmOnlyId &&
+                        (postHost.State != VoiceRouterState.ConfirmPending || postHost.ActiveReviewId != confirmOnlyId);
+                    if (confirmOnlyExpired ||
+                        (triggerCtx?.PreflightTurnEpoch is { } frozenEp &&
+                         postHost.TurnEpoch != frozenEp &&
+                         !isSameUidUnconfirmedConfirm))
                     {
                         _feed.ConsumeMatchingKeys(snapshotSegmentKeys, new HashSet<string>(uids, StringComparer.Ordinal));
                         if (_feed.IsEmpty)

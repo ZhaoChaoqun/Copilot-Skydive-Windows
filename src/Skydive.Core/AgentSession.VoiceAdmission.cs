@@ -13,7 +13,8 @@ public sealed partial class AgentSession
         VoiceAdmissionDecision Decision,
         string? UtteranceId,
         bool BrakeOnly,
-        bool BypassAsTerminal = false);
+        bool BypassAsTerminal = false,
+        Guid? ConfirmGateExemptionReviewId = null);
 
     private readonly SpeakerEmbeddingEngine _speakerEmbeddingEngine;
     private readonly SpeakerProfileStore _speakerProfileStore;
@@ -547,6 +548,25 @@ public sealed partial class AgentSession
             includeTier2Header: false,
             confirmPendingActive: liveConfirmPendingActive);
 
+        Guid? confirmGateExemptionReviewId = null;
+        if (liveConfirmPendingActive && decision.ShouldExecute && boundConfirmReviewId is { } activeRevId)
+        {
+            // PR #196 R3 P1#5: Tag utterances that ONLY passed admission via the Confirm Gate exemption so
+            // SingleTrackVoiceCoordinator enforces ConfirmPending + matching ReviewId all the way to dispatch!
+            VoiceAdmissionDecision ordinaryDecision = _voiceAdmissionPolicy.EvaluateAddressee(
+                transcript: finalPrompt,
+                match: match,
+                recentAmbient: activeAmbient,
+                mode: interactionMode,
+                hasActiveTurn: HasActiveTurn,
+                nowMonotonicSeconds: nowMono,
+                isPushToTalkActive: isPushToTalkHeld,
+                includeTier2Header: false,
+                confirmPendingActive: false);
+            if (!ordinaryDecision.ShouldExecute)
+                confirmGateExemptionReviewId = activeRevId;
+        }
+
         int effectiveVoicedMs = match?.VoicedMs ?? (int)Math.Round(utteranceMetrics?.SpeechDurationMs ?? 0.0);
         RecordVoiceSpeakerShadowTelemetry(match, effectiveVoicedMs, interactionMode, admissionMode, decision, utteranceId);
 
@@ -678,7 +698,7 @@ public sealed partial class AgentSession
                 }
             }
         }
-        return new VoiceAdmissionEvaluationOutcome(true, decision, utteranceId, BrakeOnly: false);
+        return new VoiceAdmissionEvaluationOutcome(true, decision, utteranceId, BrakeOnly: false, ConfirmGateExemptionReviewId: confirmGateExemptionReviewId);
     }
 
     /// <summary>
