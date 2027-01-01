@@ -209,7 +209,7 @@ public sealed class DesktopAgentHost : IDisposable
                     ? prewarm.PrewarmResponsesConnectionAsync()
                     : Task.CompletedTask;
                 Task voiceWake = voice is not null && !_disposed && _voiceForwardingGate.IsEnabled(generation)
-                    ? voice.WakeIfDormantAsync()
+                    ? voice.WakeIfDormantAsync("proactive_wake")
                     : Task.CompletedTask;
                 await Task.WhenAll(httpWarm, voiceWake).ConfigureAwait(false);
             }
@@ -851,7 +851,7 @@ public sealed class DesktopAgentHost : IDisposable
                 }
                 var httpWarm = _prewarmCoordinator!.PrewarmResponsesConnectionAsync();
                 Task voiceWake = activeVoice is not null && _voiceForwardingGate.IsEnabled(activeVoiceGen)
-                    ? activeVoice.WakeIfDormantAsync()
+                    ? activeVoice.WakeIfDormantAsync("proactive_wake")
                     : Task.CompletedTask;
                 Task screenWarm = includeScreen && _screenAccessEnabled && _desktop != null
                     ? _desktop.CaptureScreenAsync(highDetail: false, roiOnFullImage: null, CancellationToken.None)
@@ -1113,17 +1113,8 @@ public sealed class DesktopAgentHost : IDisposable
             }
         };
 
-        voice.TranscriptionConnected += (model, activeVad) =>
-        {
-            if (!_voiceForwardingGate.IsCurrent(generation))
-                return;
-            _telemetry?.RecordEvent("transcription.connected", _session?.Snapshot.TurnId ?? 0, new Dictionary<string, object?>
-            {
-                ["model"] = model,
-                ["vad"] = activeVad
-            });
-        };
-
+        // PR #195: PersistentVoiceClient emits unified stage-breakdown `transcription.connected` telemetry directly
+        // on handshake completion (no duplicate Host RecordEvent here).
         voice.DormancyChanged += dormant =>
         {
             if (!_voiceForwardingGate.IsCurrent(generation))
@@ -1383,7 +1374,22 @@ public sealed class DesktopAgentHost : IDisposable
         }
         SyncPublishedVoiceMuteOffLock();
 
-        voice.Start(audio.Capture40msChunksAsync(cts.Token), cts.Token);
+        if (!voiceToken.IsCancellationRequested && _voiceForwardingGate.IsCurrent(generation))
+        {
+            try
+            {
+                voice.Start(audio.Capture40msChunksAsync(voiceToken), voiceToken);
+            }
+            catch (ObjectDisposedException)
+            {
+                // Stopped concurrently between publication and Start().
+                return;
+            }
+        }
+        else
+        {
+            return;
+        }
         RaiseSnapshot(VoiceInteractionMode switch
         {
             VoiceInteractionMode.PushToTalk => "语音识别中 · 按住 Ctrl+Alt+Space 说话 · 可随时喊停",

@@ -113,6 +113,23 @@ public sealed partial class PersistentVoiceClient
             return [.. expired];
         }
 
+        public (int TotalBytes, double? OldestEnqueuedAt) GetBufferedAudioSnapshot()
+        {
+            int totalBytes = 0;
+            double? oldest = null;
+            for (var node = _pending.First; node is not null; node = node.Next)
+            {
+                var cmd = node.Value;
+                if (cmd.Payload is not { Length: > 0 } payload)
+                    continue;
+                totalBytes += payload.Length;
+                double ts = cmd.EnqueuedAt > 0.0 ? cmd.EnqueuedAt : cmd.CreatedAt;
+                if (ts > 0.0 && (!oldest.HasValue || ts < oldest.Value))
+                    oldest = ts;
+            }
+            return (totalBytes, oldest);
+        }
+
         public string[] Drain()
         {
             var ids = _pending.Select(c => c.UtteranceId).Distinct(StringComparer.Ordinal).ToArray();
