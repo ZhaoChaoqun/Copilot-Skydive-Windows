@@ -128,11 +128,11 @@ public sealed class CloudDecisionSidecar : IDisposable
 
         if (backend == DecisionBackend.Local)
         {
-            Uri? localUri = LlamaGemmaDecisionClient.ResolveLoopbackLocalUrl(read(SkydiveEnvConfig.DecisionLocalUrlEnvVar));
+            Uri? localUri = LocalDecisionSidecar.ResolveLoopbackLocalUrl(read(SkydiveEnvConfig.DecisionLocalUrlEnvVar));
             if (localUri is null)
                 return Disabled("non_loopback_local_url");
 
-            ILocalDecisionPredictor predictor = localPredictor ?? new LlamaGemmaDecisionClient(localUri, handler);
+            ILocalDecisionPredictor predictor = localPredictor ?? new LocalDecisionSidecar(localUri, handler);
             // Windows safety invariant: local backend defaults to shadow (observe-only) unless active is explicitly configured!
             return new CloudDecisionSidecar(
                 backend: DecisionBackend.Local,
@@ -262,7 +262,7 @@ public sealed class CloudDecisionSidecar : IDisposable
         string finalTranscript,
         CancellationToken ct = default)
     {
-        const double budgetMs = LlamaGemmaDecisionClient.DefaultHandoffTimeoutSeconds * 1000.0;
+        const double budgetMs = LocalDecisionSidecar.DefaultHandoffTimeoutSeconds * 1000.0;
         ILocalDecisionPredictor? predictor;
         CancellationTokenSource? verifyCts = null;
         lock (_gate)
@@ -896,7 +896,7 @@ public sealed class CloudDecisionSidecar : IDisposable
             if (_backend == DecisionBackend.Local)
             {
                 // macOS Platt-calibrated Gemma cancel threshold (0.32847715446080833), independent from cloud 0.15/0.85!
-                correction = reason is null && cancel >= LlamaGemmaDecisionClient.GemmaCancelThreshold;
+                correction = reason is null && cancel >= LocalDecisionSidecar.GemmaCancelThreshold;
                 positive = reason is null && !correction && start >= _threshold;
             }
             else
@@ -929,7 +929,7 @@ public sealed class CloudDecisionSidecar : IDisposable
             PlanSuggested?.Invoke(proposal);
     }
 
-    // ── 5-Class Single-Track Semantic Router Bridge (macOS PR #190) ──
+    // ── 3-Class Single-Track Speech Gate Bridge (macOS PR #196: wait / chat / run) ──
 
     private static readonly IReadOnlyDictionary<SemanticVoiceRouteDecision, double> EmptyRouteProbabilities =
         new Dictionary<SemanticVoiceRouteDecision, double>();
@@ -938,14 +938,12 @@ public sealed class CloudDecisionSidecar : IDisposable
         SemanticVoiceRouteDecision winner) => new Dictionary<SemanticVoiceRouteDecision, double>
     {
         [SemanticVoiceRouteDecision.Wait] = winner == SemanticVoiceRouteDecision.Wait ? 1.0 : 0.0,
-        [SemanticVoiceRouteDecision.Ambient] = winner == SemanticVoiceRouteDecision.Ambient ? 1.0 : 0.0,
-        [SemanticVoiceRouteDecision.Run] = winner == SemanticVoiceRouteDecision.Run ? 1.0 : 0.0,
-        [SemanticVoiceRouteDecision.Redirect] = winner == SemanticVoiceRouteDecision.Redirect ? 1.0 : 0.0,
-        [SemanticVoiceRouteDecision.Stop] = winner == SemanticVoiceRouteDecision.Stop ? 1.0 : 0.0
+        [SemanticVoiceRouteDecision.Chat] = winner == SemanticVoiceRouteDecision.Chat ? 1.0 : 0.0,
+        [SemanticVoiceRouteDecision.Run] = winner == SemanticVoiceRouteDecision.Run ? 1.0 : 0.0
     };
 
     /// <summary>
-    /// Warms up the 1-slot 5-class semantic router (<c>id_slot=0</c> for local Gemma; no-op for cloud/disposed).
+    /// Warms up the 1-slot 3-class local speech gate (<c>id_slot=0</c> for local backend; no-op for cloud/disposed).
     /// </summary>
     public async Task WarmUpRouterAsync(CancellationToken ct = default)
     {
@@ -961,12 +959,15 @@ public sealed class CloudDecisionSidecar : IDisposable
     }
 
     /// <summary>
-    /// Unified 5-class semantic router (<c>wait / ambient / run / redirect / stop</c>) across all 3 session
-    /// states (<c>idle</c>, <c>running</c>, <c>confirm_pending</c>). Honors Windows shadow/off safety policy:
-    /// when not explicitly <c>active</c>, always delegates to <see cref="DeterministicFallbackRoute"/>.
+    /// Unified 3-class pure-text speech gate (<c>wait / chat / run</c>). Delegates to the local 1-slot sidecar
+    /// when active, maps cloud SystemOne scores onto the same 3-class contract when configured for <c>Cloud</c>,
+    /// and degrades cleanly through <see cref="DeterministicFallbackRoute"/> when unavailable or disabled
+    /// (zero <c>.stop</c>/<c>.redirect</c>, zero voice-side braking).
     /// </summary>
     public async Task<VoiceRouterVerdict> RouteAsync(
         VoiceRouterInput input,
+        VoiceRouterState state = VoiceRouterState.Idle,
+        bool speechConfirmed = false,
         string frontmostApp = "",
         CancellationToken ct = default)
     {
@@ -1003,59 +1004,67 @@ public sealed class CloudDecisionSidecar : IDisposable
                 "empty_input");
         }
 
-        // 0ms deterministic pure emergency brake FIRST — overrides Other, Overlap, model & fallback.
-        if (LlamaGemmaDecisionClient.IsPureEmergencyBrake(trimmed))
-        {
-            return new VoiceRouterVerdict(
-                SemanticVoiceRouteDecision.Stop,
-                OneHotRouteProbabilities(SemanticVoiceRouteDecision.Stop),
-                0.0,
-                "brake_only");
-        }
-
-        // 0ms high-confidence non-owner short-circuit to Ambient.
+        // 0ms high-confidence CAM++ non-owner & overlap short-circuits.
         if (input.LiveSpeaker == LiveSpeakerHint.Other)
         {
             return new VoiceRouterVerdict(
-                SemanticVoiceRouteDecision.Ambient,
-                OneHotRouteProbabilities(SemanticVoiceRouteDecision.Ambient),
+                SemanticVoiceRouteDecision.Chat,
+                OneHotRouteProbabilities(SemanticVoiceRouteDecision.Chat),
                 0.0,
                 "speaker_other");
         }
+        if (input.LiveSpeaker == LiveSpeakerHint.Overlap)
+        {
+            return new VoiceRouterVerdict(
+                SemanticVoiceRouteDecision.Wait,
+                OneHotRouteProbabilities(SemanticVoiceRouteDecision.Wait),
+                0.0,
+                "speaker_overlap");
+        }
 
         if (!IsActive)
-            return DeterministicFallbackRoute(input, reason: "router_disabled");
+            return DeterministicFallbackRoute(input, state, speechConfirmed, reason: "router_disabled");
 
         if (_backend == DecisionBackend.Local)
         {
             ILocalDecisionPredictor? predictor = _localPredictor;
             if (predictor is null)
-                return DeterministicFallbackRoute(input, reason: "local_model_missing");
-            return await predictor.RouteAsync(input, ct).ConfigureAwait(false);
+                return DeterministicFallbackRoute(input, state, speechConfirmed, reason: "local_model_missing");
+            VoiceRouterVerdict verdict = await predictor.RouteAsync(input, ct).ConfigureAwait(false);
+            if (verdict.IsFallback)
+            {
+                string rawReason = verdict.ShortCircuitedReason is { } r
+                    ? (r.StartsWith("fallback:", StringComparison.Ordinal) ? r["fallback:".Length..] : r)
+                    : "local_fallback";
+                return DeterministicFallbackRoute(input, state, speechConfirmed, reason: rawReason, latencyMs: verdict.LatencyMs);
+            }
+            return verdict;
         }
 
         if (_backend == DecisionBackend.Cloud)
-            return await RouteViaCloudSystemOneAsync(input, frontmostApp, ct).ConfigureAwait(false);
+            return await RouteViaCloudSystemOneAsync(input, state, speechConfirmed, frontmostApp, ct).ConfigureAwait(false);
 
-        return DeterministicFallbackRoute(input, reason: "invalid_backend");
+        return DeterministicFallbackRoute(input, state, speechConfirmed, reason: "invalid_backend");
     }
 
     private async Task<VoiceRouterVerdict> RouteViaCloudSystemOneAsync(
         VoiceRouterInput input,
+        VoiceRouterState state,
+        bool speechConfirmed,
         string frontmostApp,
         CancellationToken ct)
     {
         string trimmed = (input.Text ?? string.Empty).Trim();
 
         // Confirm Gate stays strictly deterministic/fail-closed on cloud backend (never approve partial).
-        if (input.State == VoiceRouterState.ConfirmPending)
-            return DeterministicFallbackRoute(input, reason: "cloud_confirm_gate");
+        if (state == VoiceRouterState.ConfirmPending)
+            return DeterministicFallbackRoute(input, state, speechConfirmed, reason: "cloud_confirm_gate");
 
         if (input.LiveSpeaker == LiveSpeakerHint.Overlap)
         {
             return new VoiceRouterVerdict(
                 SemanticVoiceRouteDecision.Wait,
-                EmptyRouteProbabilities,
+                OneHotRouteProbabilities(SemanticVoiceRouteDecision.Wait),
                 0.0,
                 "speaker_overlap");
         }
@@ -1077,11 +1086,11 @@ public sealed class CloudDecisionSidecar : IDisposable
 
             // Single-flight mutual exclusion shared with legacy shadow/active pump: never stack concurrent cloud HTTP calls.
             if (_inFlight is not null || _cloudRouteFlightToken.HasValue)
-                return DeterministicFallbackRoute(input, reason: "cloud_in_flight");
+                return DeterministicFallbackRoute(input, state, speechConfirmed, reason: "cloud_in_flight");
 
             startedMs = _nowMs();
             // Cadence throttle applies strictly to streaming partials; Finals bypass cadence so completions never stall.
-            if (!input.SpeechConfirmed &&
+            if (!speechConfirmed &&
                 _cadenceMs > 0 &&
                 double.IsFinite(_lastCloudRouteStartedMs) &&
                 (startedMs - _lastCloudRouteStartedMs) < _cadenceMs)
@@ -1096,7 +1105,7 @@ public sealed class CloudDecisionSidecar : IDisposable
             if (_http is null || _http.BaseAddress is null ||
                 !string.Equals(_http.BaseAddress.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase))
             {
-                return DeterministicFallbackRoute(input, reason: "missing_or_insecure_endpoint");
+                return DeterministicFallbackRoute(input, state, speechConfirmed, reason: "missing_or_insecure_endpoint");
             }
 
             _cloudRouteFlightToken = flightToken;
@@ -1146,7 +1155,7 @@ public sealed class CloudDecisionSidecar : IDisposable
                     return new VoiceRouterVerdict(SemanticVoiceRouteDecision.Wait, EmptyRouteProbabilities, cancelMs, "cancelled");
                 }
                 double authFailMs = Math.Max(0.0, _nowMs() - startedMs);
-                return DeterministicFallbackRoute(input, reason: "auth_failed", latencyMs: authFailMs);
+                return DeterministicFallbackRoute(input, state, speechConfirmed, reason: "auth_failed", latencyMs: authFailMs);
             }
 
             string effectiveApp = string.IsNullOrWhiteSpace(frontmostApp)
@@ -1168,28 +1177,28 @@ public sealed class CloudDecisionSidecar : IDisposable
                 {
                     user_partial_transcript = trimmed,
                     frontmost_app = effectiveApp,
-                    active_turn_status = input.State == VoiceRouterState.Running ? "active" : "idle"
+                    active_turn_status = state == VoiceRouterState.Running ? "active" : "idle"
                 },
                 questions = new
                 {
                     can_start_now = new
                     {
                         type = "noul",
-                        instructions = LlamaGemmaDecisionClient.CanStartNowInstructions,
+                        instructions = LocalDecisionSidecar.CanStartNowInstructions,
                         criteria = new
                         {
-                            @true = LlamaGemmaDecisionClient.CanStartNowTrueCriteria,
-                            @false = LlamaGemmaDecisionClient.CanStartNowFalseCriteria
+                            @true = LocalDecisionSidecar.CanStartNowTrueCriteria,
+                            @false = LocalDecisionSidecar.CanStartNowFalseCriteria
                         }
                     },
                     is_cancel_or_correction = new
                     {
                         type = "noul",
-                        instructions = LlamaGemmaDecisionClient.CancelInstructions,
+                        instructions = LocalDecisionSidecar.CancelInstructions,
                         criteria = new
                         {
-                            @true = LlamaGemmaDecisionClient.CancelTrueCriteria,
-                            @false = LlamaGemmaDecisionClient.CancelFalseCriteria
+                            @true = LocalDecisionSidecar.CancelTrueCriteria,
+                            @false = LocalDecisionSidecar.CancelFalseCriteria
                         }
                     }
                 }
@@ -1220,7 +1229,7 @@ public sealed class CloudDecisionSidecar : IDisposable
                 double timeoutMs = Math.Max(0.0, _nowMs() - startedMs);
                 if (IsCanceled())
                     return new VoiceRouterVerdict(SemanticVoiceRouteDecision.Wait, EmptyRouteProbabilities, timeoutMs, "cancelled");
-                return DeterministicFallbackRoute(input, reason: "cloud_timeout", latencyMs: timeoutMs);
+                return DeterministicFallbackRoute(input, state, speechConfirmed, reason: "cloud_timeout", latencyMs: timeoutMs);
             }
             catch (OperationCanceledException) when (IsCanceled())
             {
@@ -1250,7 +1259,7 @@ public sealed class CloudDecisionSidecar : IDisposable
                 if (statusCode != 200)
                 {
                     string reason = statusCode is >= 300 and < 400 ? "cloud_redirect_rejected" : $"cloud_http_{statusCode}";
-                    return DeterministicFallbackRoute(input, reason: reason, latencyMs: latencyMs);
+                    return DeterministicFallbackRoute(input, state, speechConfirmed, reason: reason, latencyMs: latencyMs);
                 }
 
                 byte[] bytes = await reply.Content.ReadAsByteArrayAsync(linkedCts.Token).ConfigureAwait(false);
@@ -1263,87 +1272,66 @@ public sealed class CloudDecisionSidecar : IDisposable
                 try { parsed = TryReadScores(bytes, out start, out cancel); }
                 catch (JsonException) { parsed = false; }
                 if (!parsed)
-                    return DeterministicFallbackRoute(input, reason: "cloud_malformed_response", latencyMs: latencyMs);
+                    return DeterministicFallbackRoute(input, state, speechConfirmed, reason: "cloud_malformed_response", latencyMs: latencyMs);
 
                 double pCancel = Math.Clamp(cancel, 0.0, 1.0);
                 double pStart = Math.Clamp(start, 0.0, 1.0);
 
                 if (pCancel >= 0.85)
                 {
-                    if (input.State == VoiceRouterState.Running)
-                    {
-                        bool isBrakeOnly = VoiceBrakeClassifier.ClassifyBrakeIntent(trimmed).Kind == VoiceBrakeIntentKind.BrakeOnly;
-                        SemanticVoiceRouteDecision decision = isBrakeOnly
-                            ? SemanticVoiceRouteDecision.Stop
-                            : SemanticVoiceRouteDecision.Redirect;
-                        return new VoiceRouterVerdict(
-                            decision,
-                            new Dictionary<SemanticVoiceRouteDecision, double>
-                            {
-                                [decision] = pCancel,
-                                [SemanticVoiceRouteDecision.Run] = pStart
-                            },
-                            latencyMs,
-                            "cloud_cancel_or_correction");
-                    }
-                    if (ActiveTurnBargeInGuard.IsExplicitCancelOrStopUtterance(trimmed))
-                    {
-                        return new VoiceRouterVerdict(
-                            SemanticVoiceRouteDecision.Stop,
-                            new Dictionary<SemanticVoiceRouteDecision, double>
-                            {
-                                [SemanticVoiceRouteDecision.Stop] = pCancel,
-                                [SemanticVoiceRouteDecision.Run] = pStart
-                            },
-                            latencyMs,
-                            "cloud_idle_cancel");
-                    }
+                    double pRun = Math.Max(pStart, pCancel);
+                    return new VoiceRouterVerdict(
+                        SemanticVoiceRouteDecision.Run,
+                        new Dictionary<SemanticVoiceRouteDecision, double>
+                        {
+                            [SemanticVoiceRouteDecision.Wait] = Math.Max(0.0, 1.0 - pRun),
+                            [SemanticVoiceRouteDecision.Chat] = 0.0,
+                            [SemanticVoiceRouteDecision.Run] = pRun
+                        },
+                        latencyMs,
+                        "cloud_cancel_or_correction");
                 }
 
-                if (pStart >= _threshold && pCancel <= 0.15)
+                if (pStart >= _threshold)
                 {
                     return new VoiceRouterVerdict(
                         SemanticVoiceRouteDecision.Run,
                         new Dictionary<SemanticVoiceRouteDecision, double>
                         {
-                            [SemanticVoiceRouteDecision.Run] = pStart,
-                            [SemanticVoiceRouteDecision.Stop] = pCancel
+                            [SemanticVoiceRouteDecision.Wait] = Math.Max(0.0, 1.0 - pStart),
+                            [SemanticVoiceRouteDecision.Chat] = 0.0,
+                            [SemanticVoiceRouteDecision.Run] = pStart
                         },
                         latencyMs,
                         null);
                 }
 
-                // Restrict final_anti_drop_convergence on Cloud SystemOne strictly to Idle:
-                // while Running, low-start non-cancel Finals stay Ambient (never aborting or re-triggering!).
-                if (input.State == VoiceRouterState.Idle &&
-                    input.SpeechConfirmed &&
-                    !LlamaGemmaDecisionClient.IsExplicitHoldPhrase(trimmed))
+                if (state == VoiceRouterState.Idle && speechConfirmed)
                 {
                     return new VoiceRouterVerdict(
                         SemanticVoiceRouteDecision.Run,
                         new Dictionary<SemanticVoiceRouteDecision, double>
                         {
-                            [SemanticVoiceRouteDecision.Run] = pStart,
-                            [SemanticVoiceRouteDecision.Stop] = pCancel
+                            [SemanticVoiceRouteDecision.Wait] = Math.Max(0.0, 1.0 - pStart),
+                            [SemanticVoiceRouteDecision.Chat] = 0.0,
+                            [SemanticVoiceRouteDecision.Run] = pStart
                         },
                         latencyMs,
-                        "final_anti_drop_convergence");
+                        "cloud_final_run");
                 }
 
-                if (input.State == VoiceRouterState.Running &&
-                    input.SpeechConfirmed &&
-                    !LlamaGemmaDecisionClient.IsExplicitHoldPhrase(trimmed))
+                if (state == VoiceRouterState.Running && speechConfirmed)
                 {
                     return new VoiceRouterVerdict(
-                        SemanticVoiceRouteDecision.Ambient,
+                        SemanticVoiceRouteDecision.Chat,
                         new Dictionary<SemanticVoiceRouteDecision, double>
                         {
-                            [SemanticVoiceRouteDecision.Ambient] = Math.Max(0.0, 1.0 - pStart),
-                            [SemanticVoiceRouteDecision.Run] = pStart,
-                            [SemanticVoiceRouteDecision.Stop] = pCancel
+                            [SemanticVoiceRouteDecision.Wait] = 0.0,
+                            [SemanticVoiceRouteDecision.Chat] = Math.Max(0.0, 1.0 - pStart),
+                            [SemanticVoiceRouteDecision.Run] = pStart
                         },
                         latencyMs,
-                        "cloud_running_low_start_ambient");
+                        "cloud_running_low_start_chat");
                 }
 
                 return new VoiceRouterVerdict(
@@ -1351,8 +1339,8 @@ public sealed class CloudDecisionSidecar : IDisposable
                     new Dictionary<SemanticVoiceRouteDecision, double>
                     {
                         [SemanticVoiceRouteDecision.Wait] = Math.Max(0.0, 1.0 - pStart),
-                        [SemanticVoiceRouteDecision.Run] = pStart,
-                        [SemanticVoiceRouteDecision.Stop] = pCancel
+                        [SemanticVoiceRouteDecision.Chat] = 0.0,
+                        [SemanticVoiceRouteDecision.Run] = pStart
                     },
                     latencyMs,
                     null);
@@ -1368,7 +1356,7 @@ public sealed class CloudDecisionSidecar : IDisposable
             double errMs = Math.Max(0.0, _nowMs() - startedMs);
             if (IsCanceled())
                 return new VoiceRouterVerdict(SemanticVoiceRouteDecision.Wait, EmptyRouteProbabilities, errMs, "cancelled");
-            return DeterministicFallbackRoute(input, reason: "cloud_transport_failed", latencyMs: errMs);
+            return DeterministicFallbackRoute(input, state, speechConfirmed, reason: "cloud_transport_failed", latencyMs: errMs);
         }
         finally
         {
@@ -1381,16 +1369,20 @@ public sealed class CloudDecisionSidecar : IDisposable
     }
 
     /// <summary>
-    /// Deterministic 5-class fallback preserving all safety invariants when decision sidecar is
-    /// off/shadow/null or cloud scoring is unavailable (aligned 1:1 with macOS PR #190 Round-2).
-    /// Callable statically even when <see cref="CloudDecisionSidecar"/> is <c>null</c>.
+    /// Deterministic 3-class fallback when the local router is disabled (<c>SKYDIVE_CLOUD_DECISION_MODE=off</c>
+    /// or <c>shadow</c>) or unavailable (aligned 1:1 with macOS PR #196): partials wait for ASR Final,
+    /// confirmed Finals route <see cref="SemanticVoiceRouteDecision.Run"/>, and CAM++ <c>Other</c>/<c>Overlap</c>
+    /// short-circuit cleanly with zero voice-side braking.
     /// </summary>
     public static VoiceRouterVerdict DeterministicFallbackRoute(
         VoiceRouterInput input,
+        VoiceRouterState state = VoiceRouterState.Idle,
+        bool speechConfirmed = false,
         string reason = "router_disabled",
         double latencyMs = 0.0)
     {
         ArgumentNullException.ThrowIfNull(input);
+        _ = state;
 
         string trimmed = (input.Text ?? string.Empty).Trim();
         if (trimmed.Length == 0)
@@ -1402,182 +1394,26 @@ public sealed class CloudDecisionSidecar : IDisposable
                 "empty_input");
         }
 
-        if (LlamaGemmaDecisionClient.IsPureEmergencyBrake(trimmed))
-        {
-            return new VoiceRouterVerdict(
-                SemanticVoiceRouteDecision.Stop,
-                OneHotRouteProbabilities(SemanticVoiceRouteDecision.Stop),
-                latencyMs,
-                "brake_only");
-        }
-
         if (input.LiveSpeaker == LiveSpeakerHint.Other)
         {
             return new VoiceRouterVerdict(
-                SemanticVoiceRouteDecision.Ambient,
-                OneHotRouteProbabilities(SemanticVoiceRouteDecision.Ambient),
+                SemanticVoiceRouteDecision.Chat,
+                OneHotRouteProbabilities(SemanticVoiceRouteDecision.Chat),
                 latencyMs,
                 "speaker_other");
-        }
-
-        if (input.State == VoiceRouterState.ConfirmPending)
-        {
-            if (!input.SpeechConfirmed)
-            {
-                if (ActionReviewVoiceMatcher.ShouldCancelOnPartial(trimmed))
-                {
-                    return new VoiceRouterVerdict(
-                        SemanticVoiceRouteDecision.Stop,
-                        EmptyRouteProbabilities,
-                        latencyMs,
-                        "fallback:confirm_partial_cancel");
-                }
-                return new VoiceRouterVerdict(
-                    SemanticVoiceRouteDecision.Wait,
-                    EmptyRouteProbabilities,
-                    latencyMs,
-                    "fallback:confirm_partial_wait");
-            }
-
-            if (input.LiveSpeaker == LiveSpeakerHint.Overlap)
-            {
-                return new VoiceRouterVerdict(
-                    SemanticVoiceRouteDecision.Wait,
-                    EmptyRouteProbabilities,
-                    latencyMs,
-                    "speaker_overlap");
-            }
-
-            ActionReviewVoiceMatch reviewMatch = ActionReviewVoiceMatcher.EvaluateFinalTranscript(trimmed);
-            return reviewMatch.Kind switch
-            {
-                ActionReviewVoiceOutcomeKind.Cancel => new VoiceRouterVerdict(
-                    SemanticVoiceRouteDecision.Stop,
-                    EmptyRouteProbabilities,
-                    latencyMs,
-                    "fallback:confirm_final_cancel"),
-                ActionReviewVoiceOutcomeKind.Approve => new VoiceRouterVerdict(
-                    SemanticVoiceRouteDecision.Run,
-                    EmptyRouteProbabilities,
-                    latencyMs,
-                    "fallback:confirm_final_approve"),
-                _ => new VoiceRouterVerdict(
-                    SemanticVoiceRouteDecision.Run,
-                    EmptyRouteProbabilities,
-                    latencyMs,
-                    "fallback:confirm_final_correction")
-            };
         }
 
         if (input.LiveSpeaker == LiveSpeakerHint.Overlap)
         {
             return new VoiceRouterVerdict(
                 SemanticVoiceRouteDecision.Wait,
-                EmptyRouteProbabilities,
+                OneHotRouteProbabilities(SemanticVoiceRouteDecision.Wait),
                 latencyMs,
                 "speaker_overlap");
         }
 
-        List<string> segments = ActiveTurnBargeInGuard.NormalizeSegments(trimmed);
-        if (input.State == VoiceRouterState.Running)
-        {
-            if (LlamaGemmaDecisionClient.IsExplicitHoldPhrase(trimmed))
-            {
-                return new VoiceRouterVerdict(
-                    SemanticVoiceRouteDecision.Wait,
-                    EmptyRouteProbabilities,
-                    latencyMs,
-                    "fallback:explicit_hold");
-            }
-            if (!input.SpeechConfirmed)
-            {
-                if (ActiveTurnBargeInGuard.IsStandaloneBrake(segments))
-                {
-                    return new VoiceRouterVerdict(
-                        SemanticVoiceRouteDecision.Stop,
-                        EmptyRouteProbabilities,
-                        latencyMs,
-                        "fallback:partial_brake");
-                }
-                return new VoiceRouterVerdict(
-                    SemanticVoiceRouteDecision.Wait,
-                    EmptyRouteProbabilities,
-                    latencyMs,
-                    $"fallback:{reason}");
-            }
-
-            VoiceBrakeIntent brakeIntent = VoiceBrakeClassifier.ClassifyBrakeIntent(trimmed);
-            if (brakeIntent.Kind == VoiceBrakeIntentKind.BrakeOnly)
-            {
-                return new VoiceRouterVerdict(
-                    SemanticVoiceRouteDecision.Stop,
-                    EmptyRouteProbabilities,
-                    latencyMs,
-                    "fallback:final_brake");
-            }
-            if (brakeIntent.Kind == VoiceBrakeIntentKind.BrakeAndSteer)
-            {
-                return new VoiceRouterVerdict(
-                    SemanticVoiceRouteDecision.Redirect,
-                    EmptyRouteProbabilities,
-                    latencyMs,
-                    "fallback:brake_and_redirect");
-            }
-            if (ActiveTurnBargeInGuard.IsStandaloneBrake(segments))
-            {
-                return new VoiceRouterVerdict(
-                    SemanticVoiceRouteDecision.Stop,
-                    EmptyRouteProbabilities,
-                    latencyMs,
-                    "fallback:final_brake");
-            }
-            // Under offline/disabled fallback while Running, ordinary non-brake Finals route as
-            // non-preemptive Run (preserving active SSE without aborting, draining follow-ups cleanly).
-            return new VoiceRouterVerdict(
-                SemanticVoiceRouteDecision.Run,
-                EmptyRouteProbabilities,
-                latencyMs,
-                $"fallback:{reason}");
-        }
-
-        // State == Idle
-        if (!input.SpeechConfirmed)
-        {
-            return new VoiceRouterVerdict(
-                SemanticVoiceRouteDecision.Wait,
-                EmptyRouteProbabilities,
-                latencyMs,
-                $"fallback:{reason}");
-        }
-        if (LlamaGemmaDecisionClient.IsExplicitHoldPhrase(trimmed))
-        {
-            return new VoiceRouterVerdict(
-                SemanticVoiceRouteDecision.Wait,
-                EmptyRouteProbabilities,
-                latencyMs,
-                "fallback:explicit_hold");
-        }
-
-        VoiceBrakeIntent idleIntent = VoiceBrakeClassifier.ClassifyBrakeIntent(trimmed);
-        if (idleIntent.Kind == VoiceBrakeIntentKind.BrakeAndSteer)
-        {
-            return new VoiceRouterVerdict(
-                SemanticVoiceRouteDecision.Run,
-                EmptyRouteProbabilities,
-                latencyMs,
-                "fallback:idle_compound_redirect");
-        }
-        if (idleIntent.Kind == VoiceBrakeIntentKind.BrakeOnly ||
-            ActiveTurnBargeInGuard.IsExplicitCancelOrStopUtterance(trimmed))
-        {
-            return new VoiceRouterVerdict(
-                SemanticVoiceRouteDecision.Stop,
-                EmptyRouteProbabilities,
-                latencyMs,
-                "fallback:idle_cancel");
-        }
         return new VoiceRouterVerdict(
-            SemanticVoiceRouteDecision.Run,
+            speechConfirmed ? SemanticVoiceRouteDecision.Run : SemanticVoiceRouteDecision.Wait,
             EmptyRouteProbabilities,
             latencyMs,
             $"fallback:{reason}");

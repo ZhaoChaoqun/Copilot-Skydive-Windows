@@ -386,8 +386,6 @@ public sealed partial class AgentSession
             return new VoiceAdmissionEvaluationOutcome(true, VoiceAdmissionDecision.Admit(), utteranceId, BrakeOnly: false);
         }
 
-        bool pureUrgentBrake = VoiceAdmissionPolicy.IsUrgentBrakePhrase(finalPrompt);
-
         // Shadow mode is strictly observation-only and non-blocking: it NEVER delays or drops a Final
         // (including when ClearSpeakerProfilesAsync bumps _voiceAdmissionEpoch during observation!).
         if (admissionMode == SpeakerAdmissionRuntimeMode.Shadow)
@@ -395,7 +393,7 @@ public sealed partial class AgentSession
             ClearPendingVoiceAdmissionForUid(utteranceId);
             bool hasActiveTurnNow = HasActiveTurn;
             VoiceSpeakerUtteranceEvaluation? readyEval = _speakerAudioTap.LatestEvaluation(utteranceId);
-            if (SpeakerMatchOverrideForTesting is not null || readyEval is not null || pureUrgentBrake || string.IsNullOrEmpty(utteranceId))
+            if (SpeakerMatchOverrideForTesting is not null || readyEval is not null || string.IsNullOrEmpty(utteranceId))
             {
                 SpeakerMatchResult? shadowMatch = SpeakerMatchOverrideForTesting?.Invoke(utteranceId, finalPrompt)
                     ?? readyEval?.Match;
@@ -456,7 +454,7 @@ public sealed partial class AgentSession
         }
 
         VoiceSpeakerUtteranceEvaluation? tapEvaluation = _speakerAudioTap.LatestEvaluation(utteranceId);
-        if (tapEvaluation is null && !pureUrgentBrake && !string.IsNullOrEmpty(utteranceId) && SpeakerMatchOverrideForTesting is null)
+        if (tapEvaluation is null && !string.IsNullOrEmpty(utteranceId) && SpeakerMatchOverrideForTesting is null)
         {
             tapEvaluation = await _speakerAudioTap.GetEvaluationAsync(utteranceId, maxWaitMs: 40.0, ct).ConfigureAwait(false);
         }
@@ -610,10 +608,7 @@ public sealed partial class AgentSession
 
         if (!decision.ShouldExecute)
         {
-            // Compound brake phrase from a suppressed speaker (e.g. high-conf other_1 saying "别发，改给玉林"):
-            // honor the urgent brake-only safety stop without admitting or executing the replacement target!
-            bool brakeOnly = VoiceAdmissionPolicy.HasUrgentBrakePrefix(finalPrompt);
-            if (!admissionEpochInvalidated && !brakeOnly && decision.AmbientEntry is { } entry)
+            if (!admissionEpochInvalidated && decision.AmbientEntry is { } entry)
             {
                 // Atomically verify admission epoch, Active mode, and non-clearing state under _voiceAdmissionGate
                 // so ClearSpeakerProfiles / ResetVoiceAdmissionState / mode switch can NEVER retain stale ambient!
@@ -631,10 +626,10 @@ public sealed partial class AgentSession
                 }
             }
             ClearPendingVoiceAdmissionForUid(utteranceId);
-            return new VoiceAdmissionEvaluationOutcome(false, decision, utteranceId, BrakeOnly: brakeOnly);
+            return new VoiceAdmissionEvaluationOutcome(false, decision, utteranceId, BrakeOnly: false);
         }
 
-        if (admissionEpochInvalidated || decision.Kind == VoiceAdmissionDecisionKind.BrakeBypass)
+        if (admissionEpochInvalidated)
         {
             ClearPendingVoiceAdmissionForUid(utteranceId);
         }

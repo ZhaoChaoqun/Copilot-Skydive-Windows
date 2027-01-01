@@ -5,8 +5,8 @@ using System.Text;
 namespace Skydive.Core;
 
 /// <summary>
-/// Coarse session lifecycle state passed into the 1-slot 5-class semantic voice router
-/// (aligned 1:1 with macOS PR #187 <c>VoiceRouterState</c>).
+/// Coarse session lifecycle state tracked by the single-track voice orchestrator
+/// (aligned 1:1 with macOS PR #196 <c>VoiceRouterState</c>).
 /// </summary>
 public enum VoiceRouterState
 {
@@ -16,23 +16,20 @@ public enum VoiceRouterState
 }
 
 /// <summary>
-/// 5-class semantic routing outcome emitted by the local single-token Gemma router
-/// (aligned 1:1 with macOS PR #187 <c>VoiceRouteDecision</c>; named distinctly from the
-/// legacy acoustic <see cref="VoiceRouteDecision"/> in <c>VoiceSteering.cs</c> so Wave 1
-/// coexists with zero production-path changes).
+/// 3-class pure-text speech gate outcome emitted by <see cref="LocalDecisionSidecar"/> and
+/// <see cref="CloudDecisionSidecar"/> (aligned 1:1 with macOS PR #196 <c>VoiceRouteDecision</c>:
+/// <c>wait</c> / <c>chat</c> / <c>run</c>, zero voice-side <c>.stop</c>/<c>.redirect</c>).
 /// </summary>
 public enum SemanticVoiceRouteDecision
 {
     Wait,
-    Ambient,
-    Run,
-    Redirect,
-    Stop
+    Chat,
+    Run
 }
 
 /// <summary>
 /// Streaming speaker hint produced by sliding-window CAM++ evaluation and consumed by the
-/// semantic voice router (aligned 1:1 with macOS PR #187 <c>LiveSpeakerHint</c>).
+/// 3-class speech gate (aligned 1:1 with macOS PR #196 <c>LiveSpeakerHint</c>).
 /// </summary>
 public enum LiveSpeakerHint
 {
@@ -47,10 +44,8 @@ public static class VoiceSemanticRouterExtensions
     public static readonly SemanticVoiceRouteDecision[] AllDecisions =
     [
         SemanticVoiceRouteDecision.Wait,
-        SemanticVoiceRouteDecision.Ambient,
-        SemanticVoiceRouteDecision.Run,
-        SemanticVoiceRouteDecision.Redirect,
-        SemanticVoiceRouteDecision.Stop
+        SemanticVoiceRouteDecision.Chat,
+        SemanticVoiceRouteDecision.Run
     ];
 
     public static string ToWireValue(this VoiceRouterState state) => state switch
@@ -62,15 +57,13 @@ public static class VoiceSemanticRouterExtensions
     };
 
     /// <summary>
-    /// Exact lowercase single-token label scored by <c>llama-server</c> (<c>wait</c>/<c>chat</c>/<c>run</c>/<c>change</c>/<c>stop</c>).
+    /// Exact lowercase single-token label scored by <c>llama-server</c> (<c>wait</c>/<c>chat</c>/<c>run</c>).
     /// </summary>
     public static string ToSemanticTokenLabel(this SemanticVoiceRouteDecision decision) => decision switch
     {
         SemanticVoiceRouteDecision.Wait => "wait",
-        SemanticVoiceRouteDecision.Ambient => "chat",
+        SemanticVoiceRouteDecision.Chat => "chat",
         SemanticVoiceRouteDecision.Run => "run",
-        SemanticVoiceRouteDecision.Redirect => "change",
-        SemanticVoiceRouteDecision.Stop => "stop",
         _ => "wait"
     };
 
@@ -85,18 +78,16 @@ public static class VoiceSemanticRouterExtensions
 }
 
 /// <summary>
-/// Input payload evaluated by the 1-slot 5-class semantic Gemma voice router.
+/// Pure-text input payload evaluated by the 1-slot 3-class local speech gate
+/// (aligned 1:1 with macOS PR #196 <c>VoiceRouterInput</c>).
 /// </summary>
 public sealed record VoiceRouterInput(
-    VoiceRouterState State,
-    string ActiveGoal = "",
-    bool SpeechConfirmed = false,
     string Text = "",
     LiveSpeakerHint LiveSpeaker = LiveSpeakerHint.Unknown);
 
 /// <summary>
-/// Routing decision, full 5-class normalized probabilities (empty on cancellation/fallback),
-/// measured latency, and optional short-circuit / safety-override / fallback reason.
+/// Routing decision, full 3-class normalized probabilities (empty on cancellation/fallback),
+/// measured latency, and optional short-circuit / fallback reason.
 /// </summary>
 public sealed record VoiceRouterVerdict(
     SemanticVoiceRouteDecision Decision,

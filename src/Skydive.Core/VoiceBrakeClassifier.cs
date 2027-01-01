@@ -130,10 +130,6 @@ public static class VoiceBrakeClassifier
         if (trimmed.Length == 0)
             return VoiceBrakeIntent.None;
 
-        // Explicit hold/pause phrases ("wait", "hold on", "等一下", "稍等") are NEVER emergency stops.
-        if (LlamaGemmaDecisionClient.IsExplicitHoldPhrase(trimmed))
-            return VoiceBrakeIntent.None;
-
         List<string> segments = ActiveTurnBargeInGuard.NormalizeSegments(trimmed);
         if (ActiveTurnBargeInGuard.IsStandaloneBrake(segments))
             return VoiceBrakeIntent.BrakeOnly("active_turn_brake");
@@ -341,20 +337,6 @@ public readonly record struct ActionReviewVoiceMatch(
 /// </summary>
 public static class ActionReviewVoiceMatcher
 {
-    /// <summary>
-    /// Partials may ONLY cancel a pending review on a standalone cancel/stop brake (never approve Confirm Gate).
-    /// </summary>
-    public static bool ShouldCancelOnPartial(string? transcript)
-    {
-        string trimmed = (transcript ?? string.Empty).Trim();
-        if (trimmed.Length == 0 || LlamaGemmaDecisionClient.IsExplicitHoldPhrase(trimmed))
-            return false;
-
-        List<string> segments = ActiveTurnBargeInGuard.NormalizeSegments(trimmed);
-        return ActiveTurnBargeInGuard.IsStandaloneBrake(segments) ||
-               VoiceBrakeClassifier.ClassifyBrakeIntent(trimmed).Kind == VoiceBrakeIntentKind.BrakeOnly;
-    }
-
     /// <summary>
     /// Evaluates an authoritative Final transcript against canonical Confirm Gate cancel and
     /// action-specific approval phrases (preserving exact Windows <see cref="ReviewActionKind"/> matching).

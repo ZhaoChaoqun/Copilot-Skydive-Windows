@@ -200,24 +200,17 @@ internal static class V123OverlayInkCaptureTests
             Task<AgentTurnReport?> t1 = session.HandleVoiceFinalTranscriptAsync("Draw a flower", itemId: "u001");
             await turn1Drew.Task.WaitAsync(TimeSpan.FromSeconds(3));
 
-            // Voice barge-in while Turn 1 already drew -> PR #120 cooperative voice steering keeps Turn 1 alive,
-            // MUST NOT coalesce/replay "Draw a flower", delivers one-shot "Interrupted drawing:", and on transport drop
-            // rolls back while preserving provisional visual summary into Turn 3!
-            session.VoiceRouterOverrideForTesting = (inp, _, _) => Task.FromResult(
-                new VoiceRouterVerdict(
-                    inp.State == VoiceRouterState.Running
-                        ? SemanticVoiceRouteDecision.Redirect
-                        : SemanticVoiceRouteDecision.Run,
-                    new Dictionary<SemanticVoiceRouteDecision, double>(),
-                    0.0));
-            session.OnVoiceSpeechStarted("u002");
-            session.OnVoiceSpeechStopped(itemId: "u002");
-            var t2 = await session.HandleVoiceFinalTranscriptAsync("Make it bigger", itemId: "u002");
-            session.VoiceRouterOverrideForTesting = null;
+            // Physical interrupt (PR #196: voice-side 0ms braking removed; physical interrupt/stop pauses drawing)
+            // preserves PendingVisualSummary across transport rollback into Turn 3 without replaying "Draw a flower"!
+            await session.InterruptAsync("test_interrupt");
             releaseTurn1.TrySetResult();
             var t1Report = await t1;
 
             bool survivedRollback = !string.IsNullOrEmpty(session.PendingVisualSummaryForTesting);
+
+            session.OnVoiceSpeechStarted("u002");
+            session.OnVoiceSpeechStopped(itemId: "u002");
+            var t2 = await session.HandleVoiceFinalTranscriptAsync("Make it bigger", itemId: "u002");
 
             // Turn 3 succeeds -> receives surviving "Interrupted drawing:" and does NOT contain "Draw a flower" replay in user prompt,
             // then normal completion clears PendingVisualSummary so Turn 4 receives ZERO stale notice!
@@ -242,7 +235,7 @@ internal static class V123OverlayInkCaptureTests
                 turn3Prompt.Contains("Interrupted drawing:", StringComparison.Ordinal);
             bool absentInT4 = !turn4Prompt.Contains("Interrupted drawing:", StringComparison.Ordinal);
 
-            check(t2 is null && t1Report is not null && !t1Report.Completed && survivedRollback &&
+            check(t2 is not null && !t2.Completed && t1Report is not null && !t1Report.Completed && survivedRollback &&
                   t3 is { Completed: true } && clearedAfterNormalDone &&
                   t4 is { Completed: true } && noVoiceReplay && deliveredToT2AndSurvivedToT3 && absentInT4,
                 "v1.23 PR108: VisualProgress prevents voice replay after drawing, preserves provisional handoff across rollback, and clears on normal completion");

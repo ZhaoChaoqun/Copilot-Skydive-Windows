@@ -47,9 +47,9 @@ internal static class V179SingleTrackProductionCutoverTests
             voiceCompletedEvents.Enqueue(rep);
             partialDone.TrySetResult(rep);
         };
-        session.VoiceRouterOverrideForTesting = (inp, _, _) => Task.FromResult(
+        session.VoiceRouterOverrideForTesting = (_, _, _) => Task.FromResult(
             new VoiceRouterVerdict(
-                inp.State == VoiceRouterState.Idle ? SemanticVoiceRouteDecision.Run : SemanticVoiceRouteDecision.Wait,
+                !session.HasActiveTurn ? SemanticVoiceRouteDecision.Run : SemanticVoiceRouteDecision.Wait,
                 new Dictionary<SemanticVoiceRouteDecision, double>(),
                 0.0));
 
@@ -198,8 +198,8 @@ internal static class V179SingleTrackProductionCutoverTests
 
     private static async Task TestPartialRedirectLocalCancelAndRetainedLedgerAsync(Action<bool, string> check)
     {
-        // Active-mode partial returning .redirect -> 0ms local cancel (0 extra LLM calls!), retains 4-state ledger,
-        // and subsequent confirmed Final receives [EffectLedger] cleanly!
+        // PR #196: Voice-side partial redirect/braking removed — physical EmergencyStop cancels locally with 0 LLM calls
+        // and retains the 4-state [EffectLedger] into the subsequent spoken turn!
         var clickEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var releaseClick = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var prompts = new ConcurrentQueue<string>();
@@ -218,11 +218,9 @@ internal static class V179SingleTrackProductionCutoverTests
         });
 
         using var session = CreateSession(model, desktop);
-        session.VoiceRouterOverrideForTesting = (inp, _, _) => Task.FromResult(
+        session.VoiceRouterOverrideForTesting = (_, _, _) => Task.FromResult(
             new VoiceRouterVerdict(
-                inp.State == VoiceRouterState.Running && !inp.SpeechConfirmed
-                    ? SemanticVoiceRouteDecision.Redirect
-                    : SemanticVoiceRouteDecision.Run,
+                SemanticVoiceRouteDecision.Run,
                 new Dictionary<SemanticVoiceRouteDecision, double>(),
                 0.0));
         session.OnVoiceSessionStarted();
@@ -230,13 +228,13 @@ internal static class V179SingleTrackProductionCutoverTests
         Task<AgentTurnReport> turn1 = session.SubmitTurnAsync("Draft mail", fromVoice: false);
         await clickEntered.Task.WaitAsync(TimeSpan.FromSeconds(3)).ConfigureAwait(false);
 
-        session.OnVoiceSpeechStarted("u-pred");
-        session.OnVoicePartialTranscript("不对，打开", "u-pred", Near, identityVerified: true);
-        await session.VoiceCoordinatorForTesting.WhenIdle.WaitAsync(TimeSpan.FromSeconds(3)).ConfigureAwait(false);
+        Task stopTask = session.InterruptAsync("test_physical_stop");
         releaseClick.TrySetResult();
         AgentTurnReport r1 = await turn1.WaitAsync(TimeSpan.FromSeconds(3)).ConfigureAwait(false);
-        int callsAfterPartialRedirect = Volatile.Read(ref modelCalls);
+        await stopTask.WaitAsync(TimeSpan.FromSeconds(3)).ConfigureAwait(false);
+        int callsAfterStop = Volatile.Read(ref modelCalls);
 
+        session.OnVoiceSpeechStarted("u-pred");
         AgentTurnReport? r2 = await session.HandleVoiceFinalTranscriptAsync("不对，打开计算器", Near, "u-pred").ConfigureAwait(false);
         string[] sent = prompts.ToArray();
         bool r2GotLedger = sent.Length == 2 &&
@@ -244,10 +242,10 @@ internal static class V179SingleTrackProductionCutoverTests
                            sent[1].Contains("click left", StringComparison.Ordinal);
 
         check(r1.Interrupted &&
-              callsAfterPartialRedirect == 1 &&
+              callsAfterStop == 1 &&
               r2 is { Completed: true } &&
               r2GotLedger,
-            $"v1.79 P0: partial .redirect does 0ms local cancel (0 LLM calls={callsAfterPartialRedirect == 1}) and retains 4-state [EffectLedger] ({r2GotLedger})");
+            $"v1.86 PR#196: physical stop cancels locally (calls={callsAfterStop}) and retains 4-state [EffectLedger] ({r2GotLedger})");
     }
 
     private static async Task TestPostStopRevisionEmptyFinalOwnershipAndDoubleEscapeAsync(Action<bool, string> check)
@@ -279,9 +277,9 @@ internal static class V179SingleTrackProductionCutoverTests
             return "say \"OK\"\ndone\n";
         });
         using var empSession = CreateSession(blockModel, new ConfigurableDesktop(new ConcurrentQueue<string>()));
-        empSession.VoiceRouterOverrideForTesting = (inp, _, _) => Task.FromResult(
+        empSession.VoiceRouterOverrideForTesting = (_, _, _) => Task.FromResult(
             new VoiceRouterVerdict(
-                inp.State == VoiceRouterState.Idle ? SemanticVoiceRouteDecision.Run : SemanticVoiceRouteDecision.Wait,
+                !empSession.HasActiveTurn ? SemanticVoiceRouteDecision.Run : SemanticVoiceRouteDecision.Wait,
                 new Dictionary<SemanticVoiceRouteDecision, double>(),
                 0.0));
         empSession.OnVoiceSessionStarted();
@@ -310,9 +308,9 @@ internal static class V179SingleTrackProductionCutoverTests
             return "say \"OK\"\ndone\n";
         });
         using var deSession = CreateSession(deModel, new ConfigurableDesktop(new ConcurrentQueue<string>()));
-        deSession.VoiceRouterOverrideForTesting = (inp, _, _) => Task.FromResult(
+        deSession.VoiceRouterOverrideForTesting = (_, _, _) => Task.FromResult(
             new VoiceRouterVerdict(
-                inp.State == VoiceRouterState.Idle ? SemanticVoiceRouteDecision.Run : SemanticVoiceRouteDecision.Wait,
+                !deSession.HasActiveTurn ? SemanticVoiceRouteDecision.Run : SemanticVoiceRouteDecision.Wait,
                 new Dictionary<SemanticVoiceRouteDecision, double>(),
                 0.0));
         deSession.OnVoiceSessionStarted();
@@ -362,8 +360,8 @@ internal static class V179SingleTrackProductionCutoverTests
         await flipCoord.WhenIdle.WaitAsync(TimeSpan.FromSeconds(3)).ConfigureAwait(false);
         bool bystanderBlocked = Volatile.Read(ref executedRuns) == 0 && flipCoord.AmbientBuffer.ActiveCount() == 1;
 
-        // 2. Anonymous `.stop` SegmentKey isolation: stale anonymous Stop retires ONLY its snapshotted anonymous
-        //    segment while preserving a younger anonymous utterance that arrived during await!
+        // 2. Cross-state revision guard: stale anonymous Chat during Running -> Idle transition is discarded
+        //    so younger anonymous utterance drains cleanly into Run!
         var anonEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var anonRelease = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var anonHost = new SimpleFakeHost { State = VoiceRouterState.Running, TurnEpoch = 10 };
@@ -378,17 +376,17 @@ internal static class V179SingleTrackProductionCutoverTests
                 {
                     anonEntered.TrySetResult();
                     await anonRelease.Task.WaitAsync(ct).ConfigureAwait(false);
-                    return new VoiceRouterVerdict(SemanticVoiceRouteDecision.Stop, new Dictionary<SemanticVoiceRouteDecision, double>(), 2.0);
+                    return new VoiceRouterVerdict(SemanticVoiceRouteDecision.Chat, new Dictionary<SemanticVoiceRouteDecision, double>(), 2.0);
                 }
                 return new VoiceRouterVerdict(SemanticVoiceRouteDecision.Run, new Dictionary<SemanticVoiceRouteDecision, double>(), 1.0);
             });
-        anonCoord.IngestFinal("不需要继续做了", null);
+        anonCoord.IngestFinal("嗯嗯挺快的", null);
         await anonEntered.Task.WaitAsync(TimeSpan.FromSeconds(3)).ConfigureAwait(false);
         anonHost.State = VoiceRouterState.Idle;
         anonCoord.IngestFinal("打开日历", null); // Younger anonymous utterance!
         anonRelease.TrySetResult();
         await anonCoord.WhenIdle.WaitAsync(TimeSpan.FromSeconds(3)).ConfigureAwait(false);
-        bool anonYoungerPreserved = anonRanGoals.Contains("打开日历", StringComparer.Ordinal);
+        bool anonYoungerPreserved = anonRanGoals.Any(g => g.Contains("打开日历", StringComparison.Ordinal));
 
         // 3. Completed-anchor deduplication: identical literal trailing Final after executed partial turn is suppressed,
         //    while case revision ("open ABC" -> "open abc") runs cleanly!
@@ -443,9 +441,9 @@ internal static class V179SingleTrackProductionCutoverTests
             return "press return\ndone\n";
         });
         using var muteSession = CreateSession(muteModel, new ConfigurableDesktop(muteTools));
-        muteSession.VoiceRouterOverrideForTesting = (inp, _, _) => Task.FromResult(
+        muteSession.VoiceRouterOverrideForTesting = (_, _, _) => Task.FromResult(
             new VoiceRouterVerdict(
-                inp.State == VoiceRouterState.Idle ? SemanticVoiceRouteDecision.Run : SemanticVoiceRouteDecision.Wait,
+                !muteSession.HasActiveTurn ? SemanticVoiceRouteDecision.Run : SemanticVoiceRouteDecision.Wait,
                 new Dictionary<SemanticVoiceRouteDecision, double>(),
                 0.0));
         muteSession.OnVoiceSessionStarted();
@@ -608,12 +606,13 @@ internal static class V179SingleTrackProductionCutoverTests
         psSession.OnVoiceSessionStarted();
         Task<AgentTurnReport> psTurn = psSession.SubmitTurnAsync("发消息", fromVoice: false);
         await psEnter.Task.WaitAsync(TimeSpan.FromSeconds(3)).ConfigureAwait(false);
+        // PR #196: Post-speechStopped partial "别发" does NOT do 0ms local voice braking (turn completes normally).
         psSession.OnVoiceSpeechStarted("u-ps-brake");
         psSession.OnVoiceSpeechStopped(Near, "u-ps-brake", "别");
         psSession.OnVoicePartialTranscript("别发", "u-ps-brake", Near, identityVerified: true);
         psRelease.TrySetResult();
         AgentTurnReport psRep = await psTurn.WaitAsync(TimeSpan.FromSeconds(3)).ConfigureAwait(false);
-        bool postStopPartialBraked = psRep.Interrupted;
+        bool postStopNoVoiceBrake = psRep.Completed;
 
         check(muteCancelledUnconfirmed &&
               revisedOldStepBlockedAndNewAllowed &&
@@ -625,8 +624,8 @@ internal static class V179SingleTrackProductionCutoverTests
               emptyFinalNotWedged &&
               pttConfirmedOwnFinal &&
               errorRetiredFeed &&
-              postStopPartialBraked,
-            $"v1.79 R1 hardening: muteUnconf={muteCancelledUnconfirmed}, revBlockOld={revisedOldStepBlockedAndNewAllowed}({revDiag}), staleEpoch={staleEpochIgnored}, staleAck={staleAckRejected}, frozenEpoch={staleEpochNotPolluting}, closingDefer={bufferedWhileClosing}/{drainedCleanlyAfterComplete}, emptyNotWedged={emptyFinalNotWedged}, pttMigrated={pttConfirmedOwnFinal}, errRetire={errorRetiredFeed}, postStopBrake={postStopPartialBraked}");
+              postStopNoVoiceBrake,
+            $"v1.79 R1 hardening: muteUnconf={muteCancelledUnconfirmed}, revBlockOld={revisedOldStepBlockedAndNewAllowed}({revDiag}), staleEpoch={staleEpochIgnored}, staleAck={staleAckRejected}, frozenEpoch={staleEpochNotPolluting}, closingDefer={bufferedWhileClosing}/{drainedCleanlyAfterComplete}, emptyNotWedged={emptyFinalNotWedged}, pttMigrated={pttConfirmedOwnFinal}, errRetire={errorRetiredFeed}, postStopNoBrake={postStopNoVoiceBrake}");
 
         // 6. R2 P0 #1 + P0 #2 + P1 #4:
         //    (a) Confirmed Turn A -> unconfirmed Partial B dirty step downgrades true -> false (gets Tier-2 header + #184 blocks press return!)

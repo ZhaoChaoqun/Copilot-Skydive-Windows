@@ -43,6 +43,8 @@ public sealed partial class AgentSession : ISingleTrackVoiceHost
 
     private Task<VoiceRouterVerdict> EvaluateSemanticVoiceRouterAsync(
         VoiceRouterInput input,
+        VoiceRouterState state,
+        bool speechConfirmed,
         string frontmostApp,
         CancellationToken ct)
     {
@@ -50,9 +52,9 @@ public sealed partial class AgentSession : ISingleTrackVoiceHost
             return testOverride(input, frontmostApp, ct);
 
         if (_cloudDecision is { IsActive: true } sidecar)
-            return sidecar.RouteAsync(input, frontmostApp, ct);
+            return sidecar.RouteAsync(input, state, speechConfirmed, frontmostApp, ct);
 
-        return Task.FromResult(CloudDecisionSidecar.DeterministicFallbackRoute(input, reason: "router_disabled"));
+        return Task.FromResult(CloudDecisionSidecar.DeterministicFallbackRoute(input, state, speechConfirmed, reason: "router_disabled"));
     }
 
     // --- ISingleTrackVoiceHost implementation ---
@@ -413,6 +415,137 @@ public sealed partial class AgentSession : ISingleTrackVoiceHost
         ReleaseVoiceHold(uid);
         if (speechConfirmed)
             RestoreIdleListeningHudIfInactive();
+    }
+
+    Task<Task<AgentTurnReport?>?> ISingleTrackVoiceHost.OnConfirmPendingVoiceRunAsync(
+        string finalText,
+        IReadOnlyList<string> utteranceIds,
+        IReadOnlyList<SingleTrackPlan.GoalSegment> segments,
+        long preAwaitEpoch,
+        Guid reviewId,
+        ActionReviewVoiceMatch deterministicMatch,
+        VoiceRouteTriggerContext? trigger,
+        CancellationToken ct)
+    {
+        string? primaryUid = utteranceIds.Count == 1 ? utteranceIds[0] : trigger?.TriggerUid;
+        long voiceGen = trigger is { VoiceGeneration: > 0 } ? trigger.VoiceGeneration : Volatile.Read(ref _voiceSessionGeneration);
+        long expectedEpoch = trigger?.PreflightTurnEpoch ?? preAwaitEpoch;
+
+        // Strict single-UID, near-field RMS, non-repaired transcript, and onset review binding enforcement!
+        bool meetsAcousticConfirmGate =
+            !string.IsNullOrEmpty(primaryUid) &&
+            utteranceIds.Count == 1 &&
+            trigger?.OnsetReviewId == reviewId &&
+            trigger.UtteranceMetrics is { TranscriptRepaired: false } heard &&
+            double.IsFinite(heard.PeakRms) &&
+            heard.PeakRms >= _options.VadActiveTurnMinPeakRms;
+
+        if (!meetsAcousticConfirmGate)
+        {
+            if (deterministicMatch.Kind == ActionReviewVoiceOutcomeKind.Cancel)
+            {
+                _telemetry.RecordEvent("action_review.voice_cancel_rejected_onset_mismatch", Snapshot.TurnId, new Dictionary<string, object?>
+                {
+                    ["review_id"] = reviewId.ToString(),
+                    ["onset_review_id"] = trigger?.OnsetReviewId?.ToString() ?? "none"
+                });
+            }
+            else if (trigger?.UtteranceMetrics is { } farMetrics &&
+                     (!double.IsFinite(farMetrics.PeakRms) || farMetrics.PeakRms < _options.VadActiveTurnMinPeakRms))
+            {
+                _telemetry.RecordEvent(
+                    "action_review.voice_ignored_far_field",
+                    Snapshot.TurnId,
+                    VoiceTelemetryPrivacy.BuildActionReviewFarFieldIgnoredFields(finalText, farMetrics.PeakRms, _telemetry.KeepText));
+            }
+            ReleaseVoiceHoldsForUtterances(utteranceIds, primaryUid);
+            return Task.FromResult<Task<AgentTurnReport?>?>(null);
+        }
+
+        string? updatedLiveTranscript = null;
+        bool wakeContinuation = false;
+
+        if (deterministicMatch.Kind == ActionReviewVoiceOutcomeKind.Approve)
+        {
+            lock (_turnControlGate)
+            {
+                if (_activeTurn is { } turn &&
+                    turn.Epoch == expectedEpoch &&
+                    Volatile.Read(ref _voiceSessionGeneration) == voiceGen &&
+                    turn.Review is { Visible: true, Invalidated: false } pending &&
+                    pending.Prompt.Id == reviewId &&
+                    string.Equals(pending.VoiceUid, primaryUid, StringComparison.Ordinal) &&
+                    pending.VoiceGeneration == voiceGen)
+                {
+                    ReviewActionKind kind = pending.Prompt.Target.Kind;
+                    bool kindMatches = kind == ReviewActionKind.Pacing
+                        ? deterministicMatch.ApprovedActionKind.HasValue
+                        : kind != ReviewActionKind.Payment && deterministicMatch.ApprovedActionKind == kind;
+                    if (kindMatches)
+                        pending.Respond(reviewId, approve: true);
+                }
+            }
+            ReleaseVoiceHoldsForUtterances(utteranceIds, primaryUid);
+            if (!string.IsNullOrEmpty(primaryUid))
+                MarkUtteranceResolved(primaryUid);
+            return Task.FromResult<Task<AgentTurnReport?>?>(null);
+        }
+
+        // PR #196: Cancel or spoken correction on Confirm Gate dismisses/invalidates the pending review
+        // WITHOUT calling BrakeVoice or revoking ExecutionPermit, updating SingleTrackPlan FIRST under
+        // canonical lock order `_turnControlGate -> _voiceCoordinator._gate` so the next continuation
+        // round delivers `[Action review]` + `[Updated goal]` to the LLM cleanly!
+        ActionReviewStatus targetStatus = deterministicMatch.Kind == ActionReviewVoiceOutcomeKind.Cancel
+            ? ActionReviewStatus.Cancelled
+            : ActionReviewStatus.Invalidated;
+
+        lock (_turnControlGate)
+        {
+            if (_activeTurn is { } turn &&
+                turn.Epoch == expectedEpoch &&
+                Volatile.Read(ref _voiceSessionGeneration) == voiceGen &&
+                turn.Review is { Visible: true, Invalidated: false } pending &&
+                pending.Prompt.Id == reviewId &&
+                string.Equals(pending.VoiceUid, primaryUid, StringComparison.Ordinal) &&
+                pending.VoiceGeneration == voiceGen)
+            {
+                if (_voiceCoordinator.TryApplyInFlightRunForEpoch(
+                    expectedEpoch,
+                    finalText,
+                    speechConfirmed: true,
+                    utteranceIds,
+                    segments,
+                    voiceGen,
+                    out string updatedGoal,
+                    out _,
+                    out bool planDirty))
+                {
+                    updatedLiveTranscript = updatedGoal;
+                    if (!planDirty)
+                    {
+                        turn.SpeechConfirmedForDispatchedGoal = true;
+                        turn.EffectiveUserInput = updatedGoal;
+                        if (!string.IsNullOrEmpty(primaryUid))
+                            turn.EffectiveUtteranceId = primaryUid;
+                    }
+                }
+                if (pending.ResolveFromVoice(reviewId, targetStatus))
+                    wakeContinuation = true;
+            }
+        }
+
+        ReleaseVoiceHoldsForUtterances(utteranceIds, primaryUid);
+        if (!string.IsNullOrEmpty(primaryUid))
+            MarkUtteranceResolved(primaryUid);
+        if (updatedLiveTranscript is not null)
+        {
+            string liveGoal = updatedLiveTranscript;
+            UpdateSnapshotIf(() => TurnEpoch == expectedEpoch, s => s with { LiveTranscript = liveGoal });
+        }
+        if (wakeContinuation)
+            WakeContinuationSpeechHoldWaiter();
+
+        return Task.FromResult<Task<AgentTurnReport?>?>(null);
     }
 
     Task ISingleTrackVoiceHost.OnConfirmPendingFinalAsync(
@@ -815,7 +948,7 @@ public sealed partial class AgentSession : ISingleTrackVoiceHost
         string k = (raw ?? string.Empty).Trim().ToLowerInvariant();
         return k switch
         {
-            "enter" or "return" or "numpadenter" or "kp_enter" or "kpenter" => "return",
+            "enter" or "return" or "numpadenter" or "kp_enter" or "keypad_enter" or "kpenter" => "return",
             "del" or "delete" or "forwarddelete" or "kp_delete" => "delete",
             "alt" or "lalt" or "ralt" or "menu" or "lmenu" or "rmenu" or "option" or "opt" or "roption" => "alt",
             "ctrl" or "control" or "lctrl" or "rctrl" or "lcontrol" or "rcontrol" => "ctrl",

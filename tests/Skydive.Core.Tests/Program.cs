@@ -117,6 +117,7 @@ Skydive.Core.Tests.V181KaldiFbankAndOnnxSpeakerTests.Run(Check);
 await Skydive.Core.Tests.V182PartialClauseTimelineAndWakePrewarmTests.RunAsync(Check);
 await Skydive.Core.Tests.V183ScreenFaceAnchorTrackingTests.RunAsync(Check);
 await Skydive.Core.Tests.V185AsrHandshakeTelemetryAndLifecycleTests.RunAsync(Check);
+await Skydive.Core.Tests.V186ThreeClassRouterNoVoiceBrakingAndPostEnterSettleTests.RunAsync(Check);
 await Skydive.Core.Tests.ArchitectureContractTests.RunAsync(Check);
 
 // Eval suite dry-run & storage isolation verification

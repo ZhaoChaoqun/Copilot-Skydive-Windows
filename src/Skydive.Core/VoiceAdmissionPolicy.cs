@@ -703,10 +703,6 @@ public sealed class VoiceAdmissionPolicy
         if (trimmed.Length == 0)
             return VoiceAdmissionDecision.IgnoreAmbient(null);
 
-        // HARD SAFETY INVARIANT #1: Urgent brake/cancel phrases ALWAYS bypass verification & suppression.
-        if (IsUrgentBrakePhrase(trimmed))
-            return VoiceAdmissionDecision.BrakeBypass;
-
         double now = nowMonotonicSeconds ?? RecentAmbientBuffer.DefaultMonotonicSeconds();
         var validAmbient = new List<AmbientUtteranceEntry>(recentAmbient?.Count ?? 0);
         if (recentAmbient is not null)

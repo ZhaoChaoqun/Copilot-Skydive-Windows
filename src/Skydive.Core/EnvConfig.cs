@@ -79,6 +79,7 @@ public static class SkydiveEnvConfig
     public const string ReplyActionOrderEnvVar = "SKYDIVE_REPLY_ACTION_ORDER";
     public const string MaxContinuationTurnsEnvVar = "SKYDIVE_MAX_CONTINUATION_TURNS";
     public const string ContinuationSpeechHoldMsEnvVar = "SKYDIVE_CONTINUATION_SPEECH_HOLD_MS";
+    public const string PostEnterSettleMsEnvVar = "SKYDIVE_POST_ENTER_SETTLE_MS";
     public const string TranscriptionModelEnvVar = "SKYDIVE_TRANSCRIPTION_MODEL";
     public const string TranscriptionUrlEnvVar = "SKYDIVE_TRANSCRIPTION_URL";
     public const string TranscriptionApiKeyEnvVar = "SKYDIVE_TRANSCRIPTION_API_KEY";
@@ -137,6 +138,9 @@ public static class SkydiveEnvConfig
     /// <summary>Default bounded continuation-boundary follow-up speech hold window (`SKYDIVE_CONTINUATION_SPEECH_HOLD_MS`, macOS #170 + #173 net default `2800ms`; `0` disables).</summary>
     public const double DefaultContinuationSpeechHoldMs = 2800.0;
     public const double MaxContinuationSpeechHoldMs = 5000.0;
+    /// <summary>Default brief UI settle wait (ms) after a commit key (`press enter`/`return`) before continuation screenshot (`SKYDIVE_POST_ENTER_SETTLE_MS`, macOS #196 default `350ms`; `0` disables).</summary>
+    public const double DefaultPostEnterSettleMs = 350.0;
+    public const double MaxPostEnterSettleMs = 2000.0;
 
     /// <summary>Phase 0 benchmark sweet spot (`1056px`): cuts uncached vision tokens ~42% while preserving coordinate accuracy (PR #33).</summary>
     public const int DefaultCaptureMaxWidth = 1056;
@@ -1180,6 +1184,29 @@ public static class SkydiveEnvConfig
             return Math.Clamp(parsed, 0.0, MaxContinuationSpeechHoldMs);
         }
         return DefaultContinuationSpeechHoldMs;
+    }
+
+    /// <summary>
+    /// Resolves brief UI settle wait (ms) after a commit key (`press enter` / `press return` / `ctrl+enter`)
+    /// before capturing the continuation screenshot (`SKYDIVE_POST_ENTER_SETTLE_MS`, default `350`, `0` disables,
+    /// clamped to `[0, 2000]`; aligned 1:1 with macOS PR #196).
+    /// </summary>
+    public static double ResolvePostEnterSettleMs(Func<string, string?>? envReader = null)
+    {
+        envReader ??= GetValue;
+        return ParsePostEnterSettleMs(envReader(PostEnterSettleMsEnvVar));
+    }
+
+    public static double ParsePostEnterSettleMs(string? raw)
+    {
+        if (!string.IsNullOrWhiteSpace(raw) &&
+            double.TryParse(raw.Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out double parsed) &&
+            double.IsFinite(parsed) &&
+            parsed >= 0.0)
+        {
+            return Math.Min(MaxPostEnterSettleMs, parsed);
+        }
+        return DefaultPostEnterSettleMs;
     }
 
     public static int ParseTerraMaxOutputTokens(string? raw)

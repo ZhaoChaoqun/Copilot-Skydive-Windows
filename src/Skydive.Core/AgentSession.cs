@@ -10,6 +10,8 @@ public sealed class AgentSessionOptions
     public int MaxStepsPerTurn { get; set; } = SkydiveEnvConfig.DefaultMaxContinuationTurns;
     /// <summary>Bounded continuation-boundary hold window (ms) for active follow-up voice speech (`SKYDIVE_CONTINUATION_SPEECH_HOLD_MS`, macOS #170 + #173 default `2800ms`; `0` disables).</summary>
     public double ContinuationSpeechHoldMs { get; set; } = SkydiveEnvConfig.ResolveContinuationSpeechHoldMs();
+    /// <summary>Brief UI settle wait (ms) after a commit key (`press enter`/`return`/`ctrl+enter`) before continuation screenshot (`SKYDIVE_POST_ENTER_SETTLE_MS`, macOS #196 default `350ms`; `0` disables).</summary>
+    public double PostEnterSettleMs { get; set; } = SkydiveEnvConfig.ResolvePostEnterSettleMs();
     /// <summary>Enables speech-start static-desktop visual KV cache warmup and exact screenshot reuse (`SKYDIVE_VISUAL_KV_WARMUP`, macOS #168 + #173, default `true`).</summary>
     public bool VisualKvWarmupEnabled { get; set; } = SkydiveEnvConfig.ResolveVisualKvWarmupEnabled();
     /// <summary>Per-batch command safety cap (default 100; 0 = unlimited, aligned with macOS 9d392ed &amp; 00e911e).</summary>
@@ -4459,6 +4461,7 @@ public sealed partial class AgentSession : IDisposable
 
                 // Execute parsed commands serially in FIFO order.
                 var executedCommands = new List<WireCommand>(parsedCommands.Count);
+                var succeededCommands = new List<WireCommand>(parsedCommands.Count);
                 var lineResults = new List<WireLineResult>(parsedCommands.Count);
                 var batchSayLines = new List<string>();
                 var recalledAttachments = new List<FrameAttachment>();
@@ -4469,6 +4472,7 @@ public sealed partial class AgentSession : IDisposable
                 bool anyFailed = false;
                 bool batchTruncated = false;
                 bool needsPostActionSettle = false;
+                bool submittedLauncherCommitInBatch = false;
                 bool capturedFreshForStep = false;
                 bool batchHasObservingCommand = parsedCommands.Any(c => _wire.RequiresPostActionObservation(c.ToolName));
                 bool prematureCompletionSuppressed = false;
@@ -5926,6 +5930,20 @@ public sealed partial class AgentSession : IDisposable
                                         {
                                             if (status != ActionReviewStatus.Approved && status != ActionReviewStatus.Elapsed)
                                             {
+                                                if (review.FromVoiceFinal)
+                                                {
+                                                    // PR #196: Verified Confirm Gate voice-Final rejection or spoken correction
+                                                    // cleanly cancels/invalidates the review WITHOUT revoking ExecutionPermit or
+                                                    // aborting the turn, feeding `[Action review]` + `[Updated goal]` to the LLM
+                                                    // on the immediately following continuation round!
+                                                    reviewBoundary = true;
+                                                    needsPostActionSettle = true;
+                                                    result = ToolExecutionResult.Success(
+                                                        status == ActionReviewStatus.Cancelled
+                                                            ? "{\"review\":\"cancelled_by_user\",\"executed\":false}"
+                                                            : "{\"review\":\"invalidated_by_voice_correction\",\"executed\":false}");
+                                                    break;
+                                                }
                                                 currentTurn.InterruptReason ??= $"review.{status.ToString().ToLowerInvariant()}";
                                                 RecordCancelledCommands(currentTurn.EffectLedger, parsedCommands, i);
                                                 return BuildInterruptedReport(currentTurn, stepsExecuted, totalToolCalls, turnStopwatch.ElapsedMilliseconds);
@@ -6421,6 +6439,8 @@ public sealed partial class AgentSession : IDisposable
                                 {
                                     // PR #50 + PR #170 R2 P2 #6: Count each completed external OS action strictly ONCE (never per retry)!
                                     batchExternalOsActionsExecuted++;
+                                    if (result.Ok && verifiedSearchTargetHwnd != 0 && SessionCaptureCoordinator.IsSubmitKeyPress(cmd.Action))
+                                        submittedLauncherCommitInBatch = true;
                                     EmitTurnTtfActionIfNeeded(currentTurn.TurnId, cmd.ToolName);
                                     _captureCoordinator.RecordExternalOsActionExecuted();
                                     if (!result.Ok)
@@ -6729,6 +6749,8 @@ public sealed partial class AgentSession : IDisposable
                     totalToolExecMs += toolSw.ElapsedMilliseconds;
 
                     executedCommands.Add(cmd);
+                    if (result.Ok)
+                        succeededCommands.Add(cmd);
                     lineResults.Add(new WireLineResult(cmd.RawLine, cmd.ToolName, result.Ok, result.SummaryJson));
                     if (result.Ok && cmd.Action is not InvalidCommandAction)
                         effectiveCompletedCommandCount++;
@@ -7335,7 +7357,84 @@ public sealed partial class AgentSession : IDisposable
                     bool changed;
                     bool settled;
 
-                    bool isRapidKeyboardBatch = AdaptiveWaitController.IsRapidKeyboardContinuation(
+                    // PR #196: Configurable, interruptible post-Enter UI settle (default 350ms, 0 disables)
+                    // after commit keys (`press enter`/`return`/`ctrl+enter`) NOT followed by stop/sleep and NOT
+                    // submitting a Windows Search/Start launcher query, so Electron/web chat apps finish rendering
+                    // before the continuation screenshot without stacking a second WaitForSettleAsync wait.
+                    bool postEnterSettled = false;
+                    int postEnterSettleMs = (int)Math.Round(Math.Clamp(
+                        double.IsFinite(_options.PostEnterSettleMs) ? _options.PostEnterSettleMs : SkydiveEnvConfig.DefaultPostEnterSettleMs,
+                        0.0,
+                        SkydiveEnvConfig.MaxPostEnterSettleMs));
+                    if (!requiresFreshObservation &&
+                        !reviewBoundary &&
+                        !rejectedText &&
+                        postEnterSettleMs > 0)
+                    {
+                        bool launcherVisibleNow = false;
+                        if (!submittedLauncherCommitInBatch)
+                        {
+                            var (liveSearchActive, liveSearchSnap) = _desktop.CaptureSearchLauncherSnapshot();
+                            launcherVisibleNow = liveSearchActive &&
+                                SessionCaptureCoordinator.ClassifySearchOverlay(liveSearchSnap) is SearchOverlayState.QueryReady or SearchOverlayState.ResultReady;
+                        }
+                        if (AdaptiveWaitController.ShouldApplyPostEnterSettle(
+                            succeededCommands,
+                            isLauncherContext: submittedLauncherCommitInBatch || launcherVisibleNow,
+                            heldInputs: _desktop.HeldInputs))
+                        {
+                            string commitKeyLabel = AdaptiveWaitController.ExtractCommitKeyLabel(succeededCommands[^1].Action);
+                            var postEnterSw = Stopwatch.StartNew();
+                            CommandInputScope prevDemand = currentTurn.InputDemand;
+                            currentTurn.InputDemand = CommandInputScope.MouseButton | CommandInputScope.Keyboard;
+                            bool interrupted;
+                            try
+                            {
+                                bool preInterrupted =
+                                    turnCt.IsCancellationRequested ||
+                                    stepCt.IsCancellationRequested ||
+                                    !IsCurrentTurn(currentTurn.Epoch, turnCt) ||
+                                    IsTurnHardRevoked(currentTurn) ||
+                                    currentTurn.Permit.IsRevoked ||
+                                    currentTurn.PhysicalInput?.Conflict(CommandInputScope.MouseButton | CommandInputScope.Keyboard) is not null ||
+                                    _desktop.HasExternalInput;
+                                bool completed = !preInterrupted &&
+                                    await _waitController.SleepCheckingEpochAsync(postEnterSettleMs, currentTurn.Epoch, stepCt).ConfigureAwait(false);
+                                interrupted =
+                                    preInterrupted ||
+                                    !completed ||
+                                    turnCt.IsCancellationRequested ||
+                                    stepCt.IsCancellationRequested ||
+                                    !IsCurrentTurn(currentTurn.Epoch, turnCt) ||
+                                    IsTurnHardRevoked(currentTurn) ||
+                                    currentTurn.Permit.IsRevoked ||
+                                    currentTurn.PhysicalInput?.Conflict(CommandInputScope.MouseButton | CommandInputScope.Keyboard) is not null ||
+                                    _desktop.HasExternalInput;
+                            }
+                            finally
+                            {
+                                currentTurn.InputDemand = prevDemand;
+                                postEnterSw.Stop();
+                            }
+
+                            _telemetry.RecordEvent("capture.post_enter_settle", currentTurn.TurnId, new Dictionary<string, object?>
+                            {
+                                ["requested_ms"] = postEnterSettleMs,
+                                ["actual_ms"] = (int)Math.Round(postEnterSw.Elapsed.TotalMilliseconds),
+                                ["interrupted"] = interrupted,
+                                ["key"] = commitKeyLabel
+                            });
+
+                            if (interrupted &&
+                                (turnCt.IsCancellationRequested || !IsCurrentTurn(currentTurn.Epoch, turnCt) || IsTurnHardRevoked(currentTurn)))
+                            {
+                                return BuildInterruptedReport(currentTurn, stepsExecuted, totalToolCalls, turnStopwatch.ElapsedMilliseconds);
+                            }
+                            postEnterSettled = true;
+                        }
+                    }
+
+                    bool isRapidKeyboardBatch = !postEnterSettled && AdaptiveWaitController.IsRapidKeyboardContinuation(
                         executedCommands, _wire, _desktop.HeldInputs);
                     MotionStabilizationOutcome? motion = null;
                     if (isRapidKeyboardBatch && !requiresFreshObservation)
@@ -7366,7 +7465,7 @@ public sealed partial class AgentSession : IDisposable
                         changed = true;
                         settled = true;
                     }
-                    else if (reviewBoundary || rejectedText || motion is not null)
+                    else if (postEnterSettled || reviewBoundary || rejectedText || motion is not null)
                     {
                         settledFrame = await _desktop
                             .CaptureScreenAsync(highDetail: false, roiOnFullImage: null, turnCt)

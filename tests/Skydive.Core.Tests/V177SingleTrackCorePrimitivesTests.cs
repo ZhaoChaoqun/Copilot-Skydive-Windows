@@ -44,17 +44,6 @@ internal static class V177SingleTrackCorePrimitivesTests
             "v1.77: VoiceBrakeClassifier treats object-taking '取消订单流程' as None");
         check(VoiceBrakeClassifier.ClassifyBrakeIntent("不要太快").Kind == VoiceBrakeIntentKind.None,
             "v1.77: VoiceBrakeClassifier treats pacing '不要太快' as None");
-        check(VoiceBrakeClassifier.ClassifyBrakeIntent("wait").Kind == VoiceBrakeIntentKind.None &&
-              VoiceBrakeClassifier.ClassifyBrakeIntent("hold on").Kind == VoiceBrakeIntentKind.None &&
-              VoiceBrakeClassifier.ClassifyBrakeIntent("等一下").Kind == VoiceBrakeIntentKind.None,
-            "v1.77 R1: VoiceBrakeClassifier excludes explicit hold phrases (wait / hold on / 等一下) from emergency brakes");
-
-        // Pure ActionReviewVoiceMatcher parity
-        check(ActionReviewVoiceMatcher.ShouldCancelOnPartial("停") &&
-              ActionReviewVoiceMatcher.ShouldCancelOnPartial("cancel") &&
-              !ActionReviewVoiceMatcher.ShouldCancelOnPartial("等一下") &&
-              !ActionReviewVoiceMatcher.ShouldCancelOnPartial("确认发送"),
-            "v1.77: ActionReviewVoiceMatcher.ShouldCancelOnPartial cancels only pure brakes, never holds or approvals");
 
         ActionReviewVoiceMatch sendApprove = ActionReviewVoiceMatcher.EvaluateFinalTranscript("确认发送");
         ActionReviewVoiceMatch deleteApprove = ActionReviewVoiceMatcher.EvaluateFinalTranscript("confirm delete");
@@ -392,42 +381,36 @@ internal static class V177SingleTrackCorePrimitivesTests
 
     private static async Task TestCloudDecisionSidecarUnifiedRouterBridgeAsync(Action<bool, string> check)
     {
-        // 1. Static DeterministicFallbackRoute (works even when CloudDecisionSidecar == null).
-        VoiceRouterVerdict confirmPartialCancel = CloudDecisionSidecar.DeterministicFallbackRoute(
-            new VoiceRouterInput(VoiceRouterState.ConfirmPending, "发消息", false, "停"));
+        // 1. Static DeterministicFallbackRoute (PR #196: pure 3-class wait / chat / run; partials wait, Finals run, zero braking).
+        VoiceRouterVerdict confirmPartialWait = CloudDecisionSidecar.DeterministicFallbackRoute(
+            new VoiceRouterInput("停"), VoiceRouterState.ConfirmPending, speechConfirmed: false);
         VoiceRouterVerdict confirmPartialApproveBlocked = CloudDecisionSidecar.DeterministicFallbackRoute(
-            new VoiceRouterInput(VoiceRouterState.ConfirmPending, "发消息", false, "确认发送"));
+            new VoiceRouterInput("确认发送"), VoiceRouterState.ConfirmPending, speechConfirmed: false);
         VoiceRouterVerdict confirmFinalApprove = CloudDecisionSidecar.DeterministicFallbackRoute(
-            new VoiceRouterInput(VoiceRouterState.ConfirmPending, "发消息", true, "确认发送"));
+            new VoiceRouterInput("确认发送"), VoiceRouterState.ConfirmPending, speechConfirmed: true);
         VoiceRouterVerdict confirmFinalOverlap = CloudDecisionSidecar.DeterministicFallbackRoute(
-            new VoiceRouterInput(VoiceRouterState.ConfirmPending, "发消息", true, "确认发送", LiveSpeakerHint.Overlap));
+            new VoiceRouterInput("确认发送", LiveSpeakerHint.Overlap), VoiceRouterState.ConfirmPending, speechConfirmed: true);
+        VoiceRouterVerdict otherSpeakerChat = CloudDecisionSidecar.DeterministicFallbackRoute(
+            new VoiceRouterInput("打开计算器", LiveSpeakerHint.Other), VoiceRouterState.Idle, speechConfirmed: true);
         VoiceRouterVerdict runningOrdinaryFinal = CloudDecisionSidecar.DeterministicFallbackRoute(
-            new VoiceRouterInput(VoiceRouterState.Running, "画一朵花", true, "再打开计算器"));
-        VoiceRouterVerdict runningCompoundRedirect = CloudDecisionSidecar.DeterministicFallbackRoute(
-            new VoiceRouterInput(VoiceRouterState.Running, "发消息", true, "别发，改成明天下午再发"));
-        VoiceRouterVerdict idleCompoundRun = CloudDecisionSidecar.DeterministicFallbackRoute(
-            new VoiceRouterInput(VoiceRouterState.Idle, "", true, "别发，改成明天下午再发"));
-        VoiceRouterVerdict idleHoldWait = CloudDecisionSidecar.DeterministicFallbackRoute(
-            new VoiceRouterInput(VoiceRouterState.Idle, "", true, "稍等一下"));
-        VoiceRouterVerdict idleEnWaitHold = CloudDecisionSidecar.DeterministicFallbackRoute(
-            new VoiceRouterInput(VoiceRouterState.Idle, "", true, "wait"));
-        VoiceRouterVerdict runningEnWaitHold = CloudDecisionSidecar.DeterministicFallbackRoute(
-            new VoiceRouterInput(VoiceRouterState.Running, "画一朵花", true, "wait"));
-        VoiceRouterVerdict runningHoldOn = CloudDecisionSidecar.DeterministicFallbackRoute(
-            new VoiceRouterInput(VoiceRouterState.Running, "画一朵花", true, "hold on"));
+            new VoiceRouterInput("再打开计算器"), VoiceRouterState.Running, speechConfirmed: true);
+        VoiceRouterVerdict runningCorrectionFinal = CloudDecisionSidecar.DeterministicFallbackRoute(
+            new VoiceRouterInput("别发，改成明天下午再发"), VoiceRouterState.Running, speechConfirmed: true);
+        VoiceRouterVerdict idlePartialWait = CloudDecisionSidecar.DeterministicFallbackRoute(
+            new VoiceRouterInput("打开计算器"), VoiceRouterState.Idle, speechConfirmed: false);
+        VoiceRouterVerdict idleFinalRun = CloudDecisionSidecar.DeterministicFallbackRoute(
+            new VoiceRouterInput("稍等一下"), VoiceRouterState.Idle, speechConfirmed: true);
 
-        check(confirmPartialCancel.Decision == SemanticVoiceRouteDecision.Stop &&
+        check(confirmPartialWait.Decision == SemanticVoiceRouteDecision.Wait &&
               confirmPartialApproveBlocked.Decision == SemanticVoiceRouteDecision.Wait &&
               confirmFinalApprove.Decision == SemanticVoiceRouteDecision.Run &&
               confirmFinalOverlap.Decision == SemanticVoiceRouteDecision.Wait &&
+              otherSpeakerChat.Decision == SemanticVoiceRouteDecision.Chat &&
               runningOrdinaryFinal.Decision == SemanticVoiceRouteDecision.Run &&
-              runningCompoundRedirect.Decision == SemanticVoiceRouteDecision.Redirect &&
-              idleCompoundRun.Decision == SemanticVoiceRouteDecision.Run &&
-              idleHoldWait.Decision == SemanticVoiceRouteDecision.Wait &&
-              idleEnWaitHold.Decision == SemanticVoiceRouteDecision.Wait && idleEnWaitHold.ShortCircuitedReason == "fallback:explicit_hold" &&
-              runningEnWaitHold.Decision == SemanticVoiceRouteDecision.Wait && runningEnWaitHold.ShortCircuitedReason == "fallback:explicit_hold" &&
-              runningHoldOn.Decision == SemanticVoiceRouteDecision.Wait && runningHoldOn.ShortCircuitedReason == "fallback:explicit_hold",
-            "v1.77: DeterministicFallbackRoute enforces ConfirmPending, non-preemptive Running.Run, compound Redirect/Run, Overlap, and ZH/EN Hold (wait/hold on)");
+              runningCorrectionFinal.Decision == SemanticVoiceRouteDecision.Run &&
+              idlePartialWait.Decision == SemanticVoiceRouteDecision.Wait &&
+              idleFinalRun.Decision == SemanticVoiceRouteDecision.Run,
+            "v1.86 PR#196: DeterministicFallbackRoute enforces 3-class contract (partials Wait, Finals Run, Other Chat, Overlap Wait, zero voice braking)");
 
         // 2. Shadow mode NEVER calls cloud HTTP (strictly DeterministicFallbackRoute).
         int shadowHttpCalls = 0;
@@ -456,13 +439,13 @@ internal static class V177SingleTrackCorePrimitivesTests
         if (shadowSidecar is not null)
         {
             VoiceRouterVerdict shadowVerdict = await shadowSidecar.RouteAsync(
-                new VoiceRouterInput(VoiceRouterState.Idle, "", false, "打开计算器")).ConfigureAwait(false);
+                new VoiceRouterInput("打开计算器"), VoiceRouterState.Idle, speechConfirmed: false).ConfigureAwait(false);
             check(shadowHttpCalls == 0 && shadowVerdict.Decision == SemanticVoiceRouteDecision.Wait && shadowVerdict.IsFallback,
                 $"v1.77: shadow mode RouteAsync makes 0 HTTP calls and stays on DeterministicFallbackRoute (calls={shadowHttpCalls})");
         }
 
         // 3. Active Cloud RouteViaCloudSystemOneAsync: partial cadence, Final cadence bypass,
-        //    Idle-only anti-drop vs Running low-start Ambient, and physical single-flight across logical timeout!
+        //    Idle cloud_final_run vs Running low-start Chat, and physical single-flight across logical timeout!
         double cloudNow = 5000.0;
         int cloudCalls = 0;
         double nextStart = 0.20;
@@ -500,43 +483,43 @@ internal static class V177SingleTrackCorePrimitivesTests
         check(activeCloud is not null && activeCloud.IsActive, "v1.77: active cloud sidecar created");
         if (activeCloud is not null)
         {
-            // Running low-start Final -> Ambient (NO anti-drop in Running!)
-            VoiceRouterVerdict runningAmbient = await activeCloud.RouteAsync(
-                new VoiceRouterInput(VoiceRouterState.Running, "画一朵花", SpeechConfirmed: true, Text: "这网速今天好慢")).ConfigureAwait(false);
-            check(runningAmbient.Decision == SemanticVoiceRouteDecision.Ambient &&
-                  runningAmbient.ShortCircuitedReason == "cloud_running_low_start_ambient",
-                $"v1.77: active cloud maps low-start Running Final to Ambient (got {runningAmbient.Decision}/{runningAmbient.ShortCircuitedReason})");
+            // Running low-start Final -> Chat (NO anti-drop in Running!)
+            VoiceRouterVerdict runningChat = await activeCloud.RouteAsync(
+                new VoiceRouterInput("这网速今天好慢"), VoiceRouterState.Running, speechConfirmed: true).ConfigureAwait(false);
+            check(runningChat.Decision == SemanticVoiceRouteDecision.Chat &&
+                  runningChat.ShortCircuitedReason == "cloud_running_low_start_chat",
+                $"v1.86 PR#196: active cloud maps low-start Running Final to Chat (got {runningChat.Decision}/{runningChat.ShortCircuitedReason})");
 
             // Partial within 400ms cadence -> Wait("cloud_cadence_throttle") with NO extra HTTP call.
             cloudNow += 100.0;
             int callsBeforeThrottled = cloudCalls;
             VoiceRouterVerdict throttledPartial = await activeCloud.RouteAsync(
-                new VoiceRouterInput(VoiceRouterState.Idle, "", SpeechConfirmed: false, Text: "打开计算器")).ConfigureAwait(false);
+                new VoiceRouterInput("打开计算器"), VoiceRouterState.Idle, speechConfirmed: false).ConfigureAwait(false);
             check(throttledPartial.Decision == SemanticVoiceRouteDecision.Wait &&
                   throttledPartial.ShortCircuitedReason == "cloud_cadence_throttle" &&
                   cloudCalls == callsBeforeThrottled,
                 "v1.77: active cloud throttles streaming partial inside cadence window");
 
-            // Final bypasses cadence & Idle low-start Final promotes via final_anti_drop_convergence!
+            // Final bypasses cadence & Idle low-start Final routes Run via cloud_final_run!
             VoiceRouterVerdict idleFinalBypass = await activeCloud.RouteAsync(
-                new VoiceRouterInput(VoiceRouterState.Idle, "", SpeechConfirmed: true, Text: "打开计算器")).ConfigureAwait(false);
+                new VoiceRouterInput("打开计算器"), VoiceRouterState.Idle, speechConfirmed: true).ConfigureAwait(false);
             check(idleFinalBypass.Decision == SemanticVoiceRouteDecision.Run &&
-                  idleFinalBypass.ShortCircuitedReason == "final_anti_drop_convergence" &&
+                  idleFinalBypass.ShortCircuitedReason == "cloud_final_run" &&
                   cloudCalls == callsBeforeThrottled + 1,
-                "v1.77: active cloud Final bypasses cadence and applies Idle-only final_anti_drop_convergence");
+                "v1.86 PR#196: active cloud Final bypasses cadence and routes Idle Final via cloud_final_run");
 
             // Logical timeout keeps physical flight reserved until shielded HTTP completes!
             cloudNow += 1000.0;
             blockNextCall = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             callEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             VoiceRouterVerdict timedOut = await activeCloud.RouteAsync(
-                new VoiceRouterInput(VoiceRouterState.Running, "画一朵花", SpeechConfirmed: true, Text: "换个蓝色")).ConfigureAwait(false);
+                new VoiceRouterInput("换个蓝色"), VoiceRouterState.Running, speechConfirmed: true).ConfigureAwait(false);
             await callEntered.Task.WaitAsync(TimeSpan.FromSeconds(2)).ConfigureAwait(false);
 
             // While physical flight is STILL blocked, a concurrent Final gets fallback:cloud_in_flight (0 extra POSTs)!
             int callsWhileBlocked = cloudCalls;
             VoiceRouterVerdict inFlightReject = await activeCloud.RouteAsync(
-                new VoiceRouterInput(VoiceRouterState.Idle, "", SpeechConfirmed: true, Text: "打开画图")).ConfigureAwait(false);
+                new VoiceRouterInput("打开画图"), VoiceRouterState.Idle, speechConfirmed: true).ConfigureAwait(false);
             check(timedOut.ShortCircuitedReason == "fallback:cloud_timeout" &&
                   inFlightReject.ShortCircuitedReason == "fallback:cloud_in_flight" &&
                   cloudCalls == callsWhileBlocked,
@@ -550,7 +533,7 @@ internal static class V177SingleTrackCorePrimitivesTests
             await Task.Delay(50).ConfigureAwait(false);
             cloudNow += 1000.0;
             VoiceRouterVerdict recovered = await activeCloud.RouteAsync(
-                new VoiceRouterInput(VoiceRouterState.Idle, "", SpeechConfirmed: false, Text: "打开画图")).ConfigureAwait(false);
+                new VoiceRouterInput("打开画图"), VoiceRouterState.Idle, speechConfirmed: false).ConfigureAwait(false);
             check(recovered.Decision == SemanticVoiceRouteDecision.Run && !recovered.IsFallback,
                 "v1.77: physical single-flight releases cleanly after shielded HTTP drains");
 
@@ -581,7 +564,9 @@ internal static class V177SingleTrackCorePrimitivesTests
                 handler: prePostHandler,
                 nowMs: () => cloudNow);
             VoiceRouterVerdict prePostVerdict = await prePostSidecar!.RouteAsync(
-                new VoiceRouterInput(VoiceRouterState.Idle, "", SpeechConfirmed: true, Text: "打开画图"),
+                new VoiceRouterInput("打开画图"),
+                VoiceRouterState.Idle,
+                speechConfirmed: true,
                 frontmostApp: "",
                 ct: prePostCancelCts.Token).ConfigureAwait(false);
             check(prePostHttpCalls == 0 &&
@@ -598,7 +583,7 @@ internal static class V177SingleTrackCorePrimitivesTests
             blockNextCall = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             callEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             Task<VoiceRouterVerdict> routeHolder = activeCloud.RouteAsync(
-                new VoiceRouterInput(VoiceRouterState.Idle, "", SpeechConfirmed: true, Text: "打开记事本"));
+                new VoiceRouterInput("打开记事本"), VoiceRouterState.Idle, speechConfirmed: true);
             await callEntered.Task.WaitAsync(TimeSpan.FromSeconds(2)).ConfigureAwait(false);
 
             activeCloud.Start("u-pump", preempted: false);

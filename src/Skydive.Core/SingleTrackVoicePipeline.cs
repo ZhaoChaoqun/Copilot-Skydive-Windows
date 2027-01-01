@@ -1,3 +1,5 @@
+using System.Text;
+
 namespace Skydive.Core;
 
 /// <summary>
@@ -613,6 +615,7 @@ public sealed class SingleTrackPlan
     private readonly HashSet<string> _pendingUnconfirmedUtteranceIds = new(StringComparer.Ordinal);
     private bool _hasAnonymousUnconfirmedUtterance;
     private bool _hasFrozenDispatchedSnapshot;
+    private bool _initialSpeechConfirmed = true;
 
     public bool IsActive { get; private set; }
     public ulong TurnEpoch { get; private set; }
@@ -635,8 +638,9 @@ public sealed class SingleTrackPlan
     }
 
     /// <summary>
-    /// <c>true</c> ONLY when every contributing segment has been confirmed by an authoritative Final
-    /// AND no pending textless utterance ID remains unconfirmed.
+    /// <c>true</c> ONLY when every contributing segment has been confirmed by an authoritative Final,
+    /// no pending textless utterance ID remains unconfirmed, and dropping the sole unconfirmed segment
+    /// on an unconfirmed turn NEVER vacuously flips this to <c>true</c> (macOS PR #196).
     /// </summary>
     public bool SpeechConfirmed
     {
@@ -644,6 +648,8 @@ public sealed class SingleTrackPlan
         {
             if (_hasAnonymousUnconfirmedUtterance || _pendingUnconfirmedUtteranceIds.Count > 0)
                 return false;
+            if (_segments.Count == 0)
+                return _initialSpeechConfirmed;
             for (int i = 0; i < _segments.Count; i++)
             {
                 if (!_segments[i].SpeechConfirmed)
@@ -756,6 +762,16 @@ public sealed class SingleTrackPlan
         FollowUpClosed = false;
         LatestVoiceGeneration = voiceGeneration is > 0 ? voiceGeneration : null;
         LastDispatchedGoal = rendered;
+        bool allSegmentsConfirmed = true;
+        for (int i = 0; i < _segments.Count; i++)
+        {
+            if (!_segments[i].SpeechConfirmed)
+            {
+                allSegmentsConfirmed = false;
+                break;
+            }
+        }
+        _initialSpeechConfirmed = _segments.Count == 0 ? speechConfirmed : allSegmentsConfirmed;
         if (IsActive && !speechConfirmed)
             TrackUnconfirmedUtterances(cleanUids, validIncoming);
         _lastDispatchedUtteranceIds.Clear();
@@ -1017,6 +1033,33 @@ public sealed class SingleTrackPlan
             _pendingUnconfirmedUtteranceIds.Remove(utteranceId);
     }
 
+    /// <summary>
+    /// Removes an unconfirmed partial segment belonging exclusively to <paramref name="utteranceId"/>
+    /// when that utterance's authoritative Final is ignored (e.g. <c>voice.barge_in_ignored</c>),
+    /// preserving all other utterances and confirmed segments intact (macOS PR #196).
+    /// </summary>
+    public bool RemoveUnconfirmedSegment(string? utteranceId)
+    {
+        if (string.IsNullOrEmpty(utteranceId))
+            return false;
+        // Strictly protect confirmed segments (never strip tracked UIDs belonging to an already-confirmed utterance!).
+        for (int i = 0; i < _segments.Count; i++)
+        {
+            if (string.Equals(_segments[i].UtteranceId, utteranceId, StringComparison.Ordinal) && _segments[i].SpeechConfirmed)
+                return false;
+        }
+        int removed = _segments.RemoveAll(s =>
+            string.Equals(s.UtteranceId, utteranceId, StringComparison.Ordinal) && !s.SpeechConfirmed);
+        bool removedTracked = _trackedAnonymousUtteranceIds.RemoveAll(u => string.Equals(u, utteranceId, StringComparison.Ordinal)) > 0;
+        bool removedPending = _pendingUnconfirmedUtteranceIds.Remove(utteranceId);
+        if (removed > 0 || removedTracked || removedPending)
+        {
+            Revision++;
+            return true;
+        }
+        return false;
+    }
+
     public string? ConsumeDirtyForDrain()
     {
         if (PeekDirtyForDrain() is not { } snap)
@@ -1110,6 +1153,57 @@ public sealed class SingleTrackPlan
     public static string NormalizeForDedup(string? text) =>
         (text ?? string.Empty).Trim();
 
+    /// <summary>
+    /// Returns <c>true</c> when two unconfirmed partials differ ONLY by single ASCII spaces directly
+    /// adjacent to CJK scalars (e.g. <c>"打开 Teams"</c> vs <c>"打开Teams"</c>), while strictly preserving
+    /// letter case, punctuation, non-CJK whitespace, and multi-space runs (macOS PR #196).
+    /// </summary>
+    public static bool IsTrivialCjkWhitespaceEquivalent(string? lhs, string? rhs) =>
+        string.Equals(NormalizeCjkBoundaryWhitespace(lhs), NormalizeCjkBoundaryWhitespace(rhs), StringComparison.Ordinal);
+
+    public static string NormalizeCjkBoundaryWhitespace(string? text)
+    {
+        string trimmed = (text ?? string.Empty).Trim();
+        if (trimmed.Length == 0)
+            return string.Empty;
+
+        var runes = new List<Rune>(trimmed.Length);
+        foreach (Rune r in trimmed.EnumerateRunes())
+            runes.Add(r);
+
+        var sb = new StringBuilder(trimmed.Length);
+        for (int i = 0; i < runes.Count; i++)
+        {
+            Rune r = runes[i];
+            if (r.Value == ' ')
+            {
+                bool prevIsSpace = i > 0 && runes[i - 1].Value == ' ';
+                bool nextIsSpace = i + 1 < runes.Count && runes[i + 1].Value == ' ';
+                if (!prevIsSpace && !nextIsSpace)
+                {
+                    bool prevIsCjk = i > 0 && IsCjkScalar(runes[i - 1].Value);
+                    bool nextIsCjk = i + 1 < runes.Count && IsCjkScalar(runes[i + 1].Value);
+                    if (prevIsCjk || nextIsCjk)
+                        continue;
+                }
+            }
+            sb.Append(r.ToString());
+        }
+        return sb.ToString();
+    }
+
+    private static bool IsCjkScalar(int value) => value switch
+    {
+        >= 0x3000 and <= 0x303F => true, // CJK Symbols & Punctuation
+        >= 0x3040 and <= 0x30FF => true, // Hiragana & Katakana
+        >= 0x3400 and <= 0x4DBF => true, // CJK Unified Ideographs Extension A
+        >= 0x4E00 and <= 0x9FFF => true, // CJK Unified Ideographs
+        >= 0xAC00 and <= 0xD7AF => true, // Hangul Syllables
+        >= 0xF900 and <= 0xFAFF => true, // CJK Compatibility Ideographs
+        >= 0xFF00 and <= 0xFFEF => true, // Halfwidth and Fullwidth Forms
+        _ => false
+    };
+
     private void UpsertSegment(GoalSegment incoming)
     {
         if (incoming.Text.Length == 0)
@@ -1120,6 +1214,14 @@ public sealed class SingleTrackPlan
             int existingIdx = _segments.FindIndex(s => string.Equals(s.UtteranceId, uid, StringComparison.Ordinal));
             if (existingIdx >= 0)
             {
+                // Restrict CJK-Latin whitespace-only suppression strictly to unconfirmed partial -> partial
+                // updates; authoritative Finals (SpeechConfirmed == true) ALWAYS preserve literal text.
+                if (!incoming.SpeechConfirmed &&
+                    !_segments[existingIdx].SpeechConfirmed &&
+                    IsTrivialCjkWhitespaceEquivalent(_segments[existingIdx].Text, incoming.Text))
+                {
+                    return;
+                }
                 _segments[existingIdx] = incoming;
                 return;
             }
@@ -1129,12 +1231,21 @@ public sealed class SingleTrackPlan
             if (_segments.Count == 1 &&
                 _segments[0].IsCompositeNamed &&
                 ContainsOrdinal(_trackedAnonymousUtteranceIds, uid) &&
-                renderedCurrent.Length > 0 &&
-                (string.Equals(normIncoming, renderedCurrent, StringComparison.Ordinal) ||
-                 normIncoming.StartsWith(renderedCurrent, StringComparison.Ordinal)))
+                renderedCurrent.Length > 0)
             {
-                _segments[0] = incoming;
-                return;
+                if (!incoming.SpeechConfirmed &&
+                    !_segments[0].SpeechConfirmed &&
+                    IsTrivialCjkWhitespaceEquivalent(renderedCurrent, normIncoming))
+                {
+                    _segments[0] = new GoalSegment(uid, _segments[0].Text, speechConfirmed: false);
+                    return;
+                }
+                if (string.Equals(normIncoming, renderedCurrent, StringComparison.Ordinal) ||
+                    normIncoming.StartsWith(renderedCurrent, StringComparison.Ordinal))
+                {
+                    _segments[0] = incoming;
+                    return;
+                }
             }
 
             _segments.Add(incoming);
@@ -1201,6 +1312,7 @@ public sealed class SingleTrackPlan
         _pendingUnconfirmedUtteranceIds.Clear();
         _hasAnonymousUnconfirmedUtterance = false;
         _hasFrozenDispatchedSnapshot = false;
+        _initialSpeechConfirmed = true;
         Revision++;
     }
 

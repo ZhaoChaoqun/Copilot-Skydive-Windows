@@ -28,11 +28,11 @@ internal sealed record ActionReview(
     {
         ActionReviewStatus.AwaitingUser when Mode == ActionReviewMode.HardApproval => "awaiting explicit user approval",
         ActionReviewStatus.AwaitingUser => "pacing countdown in progress",
-        ActionReviewStatus.Elapsed => "pacing elapsed; observe again before acting",
-        ActionReviewStatus.Expired => "approval expired (NOT executed; await fresh user instruction or confirm cancel)",
-        ActionReviewStatus.Approved => "user approved; no action executed by review",
-        ActionReviewStatus.Cancelled => "cancelled",
-        _ => "invalidated"
+        ActionReviewStatus.Elapsed => "status=elapsed (review window finished; inspect fresh screenshot before acting)",
+        ActionReviewStatus.Expired => "status=expired (NOT executed; do NOT auto-retry; await fresh user instruction or confirm cancel)",
+        ActionReviewStatus.Approved => "status=approved (user approved; no action executed by review)",
+        ActionReviewStatus.Cancelled => "status=cancelled_by_user (NOT executed; do NOT auto-retry)",
+        _ => "status=invalidated (NOT executed; target or turn changed)"
     };
 }
 

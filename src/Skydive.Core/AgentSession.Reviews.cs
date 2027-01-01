@@ -4,6 +4,8 @@ namespace Skydive.Core;
 
 public sealed partial class AgentSession
 {
+    private readonly Dictionary<string, Guid> _speechStartReviewIdByUid = new(StringComparer.Ordinal);
+
     private sealed class PendingActionReview(ActionReviewPrompt prompt, WireCommand command)
     {
         public ActionReviewPrompt Prompt { get; } = prompt;
@@ -11,6 +13,7 @@ public sealed partial class AgentSession
         public TaskCompletionSource<ActionReviewStatus> Choice { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public bool Visible { get; set; }
         public bool Invalidated { get; set; }
+        public bool ResolvedFromVoiceFinal { get; set; }
         public string? VoiceUid { get; set; }
         public long VoiceGeneration { get; set; }
 
@@ -19,9 +22,23 @@ public sealed partial class AgentSession
             if (id == Prompt.Id)
                 Choice.TrySetResult(approve ? ActionReviewStatus.Approved : ActionReviewStatus.Cancelled);
         }
+
+        public bool ResolveFromVoice(Guid id, ActionReviewStatus status)
+        {
+            if (id != Prompt.Id)
+                return false;
+            if (Choice.TrySetResult(status))
+            {
+                ResolvedFromVoiceFinal = true;
+                if (status == ActionReviewStatus.Invalidated)
+                    Invalidated = true;
+                return true;
+            }
+            return false;
+        }
     }
 
-    private readonly record struct ReviewDecision(ActionReviewStatus? Status, ulong Revision = 0);
+    private readonly record struct ReviewDecision(ActionReviewStatus? Status, ulong Revision = 0, bool FromVoiceFinal = false);
 
     internal ActionReviewPrompt? VisibleReviewForTesting
     {
@@ -198,12 +215,21 @@ public sealed partial class AgentSession
                     status = ActionReviewStatus.Invalidated;
                 }
 
+                bool fromVoiceFinal = pending.ResolvedFromVoiceFinal &&
+                    status is ActionReviewStatus.Cancelled or ActionReviewStatus.Invalidated &&
+                    !observedInvalidation &&
+                    !stepCt.IsCancellationRequested &&
+                    OwnsPlanLocked() &&
+                    !_desktop.HasExternalInput &&
+                    DesktopControlEnabled &&
+                    ScreenAccessEnabled &&
+                    turn.PhysicalInput?.Conflict(CommandInputScope.MouseButton | CommandInputScope.Keyboard) is null;
                 if (status is ActionReviewStatus.Approved or ActionReviewStatus.Cancelled)
                 {
                     if (!permit.TryResolveReview(id, turn.Epoch, status == ActionReviewStatus.Approved, focus))
                         status = ActionReviewStatus.Invalidated;
                 }
-                return new(status, permit.Revision);
+                return new(status, permit.Revision, fromVoiceFinal);
             }
         }
         finally
@@ -231,8 +257,31 @@ public sealed partial class AgentSession
             pending.VoiceUid = uid;
             pending.VoiceGeneration = Volatile.Read(ref _voiceSessionGeneration);
             lock (_speculativeGate)
+            {
                 _voiceUtteranceLedger.Insert(uid, VoiceUtteranceFlags.ReviewBound);
+                if (_speechStartReviewIdByUid.Count >= 64)
+                    _speechStartReviewIdByUid.Clear();
+                _speechStartReviewIdByUid[uid] = pending.Prompt.Id;
+            }
         }
+    }
+
+    private Guid? ConsumeSpeechStartReviewBinding(string? uid)
+    {
+        if (string.IsNullOrEmpty(uid))
+            return null;
+        lock (_speculativeGate)
+        {
+            if (_speechStartReviewIdByUid.Remove(uid, out Guid id))
+                return id;
+        }
+        return null;
+    }
+
+    private void ClearSpeechStartReviewBindings()
+    {
+        lock (_speculativeGate)
+            _speechStartReviewIdByUid.Clear();
     }
 
     private bool TryHandleReviewFinal(string text, string? uid, SpeechUtteranceMetrics? metrics, long epoch, long voiceGeneration)

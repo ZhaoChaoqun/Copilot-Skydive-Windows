@@ -205,7 +205,6 @@ public sealed class VoiceSupersededInputException : Exception
 public enum VoiceRouteDecisionKind
 {
     Ignore,
-    Brake,
     Merge,
     Steer
 }
@@ -215,14 +214,13 @@ internal enum SteeringFragment { Complete, Incomplete, Redirect }
 public readonly record struct VoiceRouteDecision(VoiceRouteDecisionKind Kind, string? IgnoreReason = null)
 {
     public static VoiceRouteDecision Ignore(string reason) => new(VoiceRouteDecisionKind.Ignore, reason);
-    public static VoiceRouteDecision Brake => new(VoiceRouteDecisionKind.Brake);
     public static VoiceRouteDecision Merge => new(VoiceRouteDecisionKind.Merge);
     public static VoiceRouteDecision Steer => new(VoiceRouteDecisionKind.Steer);
 }
 
 /// <summary>
-/// Local acoustic admission and explicit control router for active desktop turns (PR #120).
-/// The next normal model round — never a second classifier — resolves the meaning of an accepted follow-up.
+/// Acoustic admission gate for active desktop turns (aligned with macOS PR #196:
+/// zero 0 ms voice-side local braking; all admitted speech flows via <c>Run</c> to the main LLM).
 /// </summary>
 public sealed class VoiceRouter
 {
@@ -243,24 +241,10 @@ public sealed class VoiceRouter
     public VoiceRouteDecision Route(string? text, SpeechUtteranceMetrics? metrics, bool unacted)
     {
         List<string> segments = ActiveTurnBargeInGuard.NormalizeSegments(text);
-        bool brake = ActiveTurnBargeInGuard.IsStandaloneBrake(segments);
-        ActiveTurnBargeInDecision guard = Policy.Evaluate(segments, metrics?.PeakRms, isBrake: brake);
+        ActiveTurnBargeInDecision guard = Policy.Evaluate(segments, metrics?.PeakRms, isBrake: false);
         if (!guard.ShouldAllow)
             return VoiceRouteDecision.Ignore(guard.Reason);
-        if (brake)
-            return VoiceRouteDecision.Brake;
         return unacted ? VoiceRouteDecision.Merge : VoiceRouteDecision.Steer;
-    }
-
-    /// <summary>
-    /// A partial hypothesis may ONLY revoke active work on a standalone brake passing the base RMS floor;
-    /// a matching revised Final can still supply a replacement goal.
-    /// </summary>
-    public bool ShouldBrakePartial(string? text, SpeechUtteranceMetrics? metrics)
-    {
-        if (!Policy.AllowsBasePeak(metrics?.PeakRms))
-            return false;
-        return ActiveTurnBargeInGuard.IsStandaloneBrake(ActiveTurnBargeInGuard.NormalizeSegments(text));
     }
 
     internal static SteeringFragment ClassifySteering(string text)

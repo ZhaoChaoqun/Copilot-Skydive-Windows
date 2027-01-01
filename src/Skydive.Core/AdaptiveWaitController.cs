@@ -464,6 +464,84 @@ public sealed class AdaptiveWaitController
     }
 
     /// <summary>
+    /// Returns <c>true</c> when <paramref name="keyToken"/> is a commit key (<c>enter</c>/<c>return</c>/
+    /// <c>kp_enter</c>/<c>keypad_enter</c>, or <c>ctrl+enter</c>/<c>cmd+enter</c>) that submits chat/form UI,
+    /// strictly excluding soft-newline chords (<c>shift+enter</c>, <c>alt+enter</c>) (macOS PR #196).
+    /// </summary>
+    public static bool IsPostEnterSettleCommitKey(string? keyToken)
+    {
+        string raw = (keyToken ?? string.Empty).Trim().ToLowerInvariant();
+        if (raw.Length == 0)
+            return false;
+        return raw is "enter" or "return" or "kp_enter" or "keypad_enter" or "numpadenter"
+            or "ctrl+enter" or "ctrl+return" or "control+enter" or "control+return"
+            or "cmd+enter" or "cmd+return" or "command+enter" or "command+return";
+    }
+
+    public static bool IsPostEnterSettleCommitKey(WireAction action, IReadOnlyCollection<string>? heldInputs = null)
+    {
+        bool shiftOrAltHeld = false;
+        if (heldInputs is { Count: > 0 })
+        {
+            foreach (string h in heldInputs)
+            {
+                string tok = (h ?? string.Empty).Trim().ToLowerInvariant();
+                if (tok is "shift" or "lshift" or "rshift" or "alt" or "lalt" or "ralt" or "option" or "opt" or "roption" or "menu")
+                {
+                    shiftOrAltHeld = true;
+                    break;
+                }
+            }
+        }
+        if (shiftOrAltHeld)
+            return false;
+
+        return action switch
+        {
+            PressKeysAction press => IsEnterBaseToken(press.Key),
+            HotkeyAction hotkey => IsPostEnterSettleCommitKey(hotkey.Chord),
+            _ => false
+        };
+    }
+
+    public static string ExtractCommitKeyLabel(WireAction action) => action switch
+    {
+        PressKeysAction press => (press.Key ?? string.Empty).Trim().ToLowerInvariant(),
+        HotkeyAction hotkey => (hotkey.Chord ?? string.Empty).Trim().ToLowerInvariant(),
+        _ => string.Empty
+    };
+
+    /// <summary>
+    /// Returns <c>true</c> when the successfully executed command batch ended with a commit key
+    /// (<c>press enter</c>/<c>return</c>/<c>ctrl+enter</c>) NOT followed by <c>done</c>/<c>stop</c> or
+    /// an explicit <c>sleep</c>, and NOT submitting a Windows Search/Start launcher query (macOS PR #196).
+    /// </summary>
+    public static bool ShouldApplyPostEnterSettle(
+        IReadOnlyList<WireCommand> executedCommands,
+        bool isLauncherContext = false,
+        IReadOnlyCollection<string>? heldInputs = null)
+    {
+        ArgumentNullException.ThrowIfNull(executedCommands);
+        if (isLauncherContext || executedCommands.Count == 0)
+            return false;
+
+        WireCommand last = executedCommands[^1];
+        if (last.Action is DoneAction or SleepAction)
+            return false;
+
+        for (int i = 0; i < executedCommands.Count; i++)
+        {
+            if (SessionCaptureCoordinator.IsSearchLauncherHotkey(executedCommands[i].Action))
+                return false;
+        }
+
+        return IsPostEnterSettleCommitKey(last.Action, heldInputs);
+    }
+
+    private static bool IsEnterBaseToken(string? raw) =>
+        (raw ?? string.Empty).Trim().ToLowerInvariant() is "enter" or "return" or "kp_enter" or "keypad_enter" or "numpadenter";
+
+    /// <summary>
     /// Pure eligibility gate deciding whether a continuation boundary should briefly hold for active in-progress
     /// follow-up voice speech before settling and dispatching the next cloud round (macOS PR #170):
     /// returns <c>true</c> ONLY after a foreground app switch, Windows Search launch, or short opening-round

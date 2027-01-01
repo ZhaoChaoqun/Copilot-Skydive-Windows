@@ -206,7 +206,7 @@ public static class VoiceCommitRisk
     {
         vk = normalizedToken switch
         {
-            "enter" or "return" or "ret" or "numpadenter" or "kp_enter" => VkReturn,
+            "enter" or "return" or "ret" or "numpadenter" or "kp_enter" or "keypad_enter" => VkReturn,
             "backspace" or "back" or "bs" => VkBack,
             "delete" or "del" or "forwarddelete" => VkDelete,
             "d" => VkD,

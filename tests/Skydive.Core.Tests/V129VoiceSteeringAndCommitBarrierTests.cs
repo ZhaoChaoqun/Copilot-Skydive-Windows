@@ -96,31 +96,26 @@ internal static class V129VoiceSteeringAndCommitBarrierTests
         var strongMetrics = new SpeechUtteranceMetrics(PeakRms: 0.032, MeanRms: 0.018, SpeechDurationMs: 500, FrameCount: 25);
         var farFieldMetrics = new SpeechUtteranceMetrics(PeakRms: 0.008, MeanRms: 0.004, SpeechDurationMs: 300, FrameCount: 15);
 
-        // Standalone brakes pass at soft-brake 0.015 floor; ordinary steering requires active 0.024 floor.
-        check(router.Route("别发", softMetrics, unacted: false) == VoiceRouteDecision.Brake &&
-              router.Route("停", softMetrics, unacted: false) == VoiceRouteDecision.Brake &&
-              router.Route("don't send it", softMetrics, unacted: false) == VoiceRouteDecision.Brake &&
+        // PR #196: Zero 0ms voice-side braking — explicit control phrases pass acoustic admission at base floor (0.015)
+        // and route as Steer (never Brake!), while far-field ghosts (<0.015) are still ignored.
+        check(router.Route("别发", softMetrics, unacted: false) == VoiceRouteDecision.Steer &&
+              router.Route("停", softMetrics, unacted: false) == VoiceRouteDecision.Steer &&
+              router.Route("don't send it", softMetrics, unacted: false) == VoiceRouteDecision.Steer &&
+              router.Route("别发", strongMetrics, unacted: false) == VoiceRouteDecision.Steer &&
               router.Route("别发", farFieldMetrics, unacted: false).Kind == VoiceRouteDecisionKind.Ignore,
-            "v1.29 PR#120: standalone brake uses 0.015 soft floor and rejects far-field ghosts");
+            "v1.86 PR#196: VoiceRouter removes 0ms voice-side braking and routes admitted control speech to Steer");
 
         check(router.Route("打开设置", softMetrics, unacted: false).Kind == VoiceRouteDecisionKind.Ignore &&
               router.Route("打开设置", strongMetrics, unacted: false) == VoiceRouteDecision.Steer &&
               router.Route("打开设置", strongMetrics, unacted: true) == VoiceRouteDecision.Merge,
             "v1.29 PR#120: non-brake speech enforces 0.024 active floor and splits Steer vs Merge by unacted flag");
 
-        // Compound stop+redirect MUST NEVER be swallowed as a standalone brake!
         check(router.Route("别发，改给玉林", strongMetrics, unacted: false) == VoiceRouteDecision.Steer &&
               router.Route("不对，打开 Chrome", strongMetrics, unacted: false) == VoiceRouteDecision.Steer &&
               router.Route("cancel my meeting", strongMetrics, unacted: false) == VoiceRouteDecision.Steer &&
               router.Route("停止播放音乐", strongMetrics, unacted: false) == VoiceRouteDecision.Steer &&
               router.Route("不要太快", strongMetrics, unacted: false) == VoiceRouteDecision.Steer,
-            "v1.29 PR#120: compound stop+redirect and pacing utterances route to Steer, never standalone Brake");
-
-        check(router.ShouldBrakePartial("别发", softMetrics) &&
-              !router.ShouldBrakePartial("别发", farFieldMetrics) &&
-              !router.ShouldBrakePartial("别发，改给玉林", strongMetrics) &&
-              !router.ShouldBrakePartial("打开 Chrome", strongMetrics),
-            "v1.29 PR#120: ShouldBrakePartial admits ONLY standalone brakes above base RMS floor");
+            "v1.29 PR#120: compound stop+redirect and pacing utterances route to Steer");
     }
 
     private static void TestSteeringInboxAndEffectLedger(Action<bool, string> check)
@@ -639,7 +634,8 @@ internal static class V129VoiceSteeringAndCommitBarrierTests
             "Explicit approval is single-use, cannot resume a queued action, and cannot clear physical yield");
         permit.RemoveBlocker(ExecutionBlocker.PhysicalYield);
         var cancelled = Start(ActionReviewMode.HardApproval)!;
-        check(permit.TryResolveReview(cancelled.Id, 7, false) && permit.ObserveReviewForStep().Summary == "cancelled" &&
+        check(permit.TryResolveReview(cancelled.Id, 7, false) &&
+              permit.ObserveReviewForStep().Summary?.Contains("cancelled_by_user", StringComparison.Ordinal) == true &&
               permit.ObserveReviewForStep().Summary is null, "Review cancellation is reported exactly once");
         var redirected = Start(ActionReviewMode.HardApproval)!;
         permit.YieldPlan();
@@ -793,8 +789,8 @@ internal static class V129VoiceSteeringAndCommitBarrierTests
         resume.SetResult();
         var interrupted = await work.WaitAsync(TimeSpan.FromSeconds(3));
         await reviewSession.SubmitTurnAsync("Start over", fromVoice: false).WaitAsync(TimeSpan.FromSeconds(3));
-        check(interrupted.Interrupted && pendingHeader?.Contains("Review: awaiting explicit user approval") == true &&
-              nextHeader?.Contains("Review:") == false && plan.LatestReviewOutcome?.Status == ActionReviewStatus.Invalidated &&
+        check(interrupted.Interrupted && pendingHeader?.Contains("[Action review] awaiting explicit user approval") == true &&
+              nextHeader?.Contains("[Action review]") == false && plan.LatestReviewOutcome?.Status == ActionReviewStatus.Invalidated &&
               !plan.TryResolveReview(review.Id, review.TurnEpoch, true, target.CurrentFocus) && target.ExecutedTools.Count == 0,
             "Pending review is reported separately, blocks input, expires with its turn, and malformed confirm never permits trailing Return");
     }
@@ -854,7 +850,7 @@ internal static class V129VoiceSteeringAndCommitBarrierTests
         {
             var report = await session.SubmitTurnAsync("Check this point", false).WaitAsync(TimeSpan.FromSeconds(3));
             check(report.Completed && soft.Hides == 1 && desktop.ExecutedTools.Count == 0 &&
-                  desktop.Captures == 2 && recheck?.Images.Count > 0 && recheck.UserText.Contains("Review: pacing elapsed"),
+                  desktop.Captures == 2 && recheck?.Images.Count > 0 && recheck.UserText.Contains("[Action review] status=elapsed"),
                 $"Soft expiry closes the visible pause and sends a fresh frame, not the click/Return tail ({report.StopReason}, captures={desktop.Captures})");
         }
 
@@ -1025,17 +1021,28 @@ internal static class V129VoiceSteeringAndCommitBarrierTests
             if (!shouldApprove && scenario != "negated")
                 host.Respond!(prompt.Id, false);
             var result = await work.WaitAsync(TimeSpan.FromSeconds(3));
-            check(pending && desktop.ExecutedTools.Count == 0 &&
-                  (shouldApprove ? result.Completed && followUp?.Images.Count > 0 : result.Interrupted && followUp is null),
+            // PR #196: "negated" ("确认先不要发送") cancels Confirm Gate cleanly via voice Final WITHOUT aborting the turn,
+            // feeding `[Action review] status=cancelled_by_user` + user's text back to the LLM on the next round!
+            bool ok = scenario == "negated"
+                ? result.Completed &&
+                  followUp?.UserText.Contains("[Action review] status=cancelled_by_user", StringComparison.Ordinal) == true &&
+                  followUp.UserText.Contains("确认先不要发送", StringComparison.Ordinal)
+                : shouldApprove
+                    ? result.Completed && followUp?.Images.Count > 0
+                    : result.Interrupted && followUp is null;
+            check(pending && desktop.ExecutedTools.Count == 0 && ok,
                 $"Voice review {scenario}: only a near-field compatible Final bound at onset may approve confirm ({result.StopReason})");
         }
 
+        // PR #196: Negative Final during HUD dismissal flows cleanly to the next LLM round via ApplyInFlightRun
+        // (zero external commands executed, zero destructive voice braking, LLM sees "不要发送").
         var hide = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var racing = new ReviewHost { HideBarrier = hide };
         var target = new SteeringTestDesktop { ReviewHost = racing };
+        ModelTurnRequest? postHidePrompt = null;
         using var active = CreateSession(new SteeringTestModel(
             (_, _) => Task.FromResult("confirm 15000 16,20\n"),
-            (_, _) => Task.FromResult("done\n")), target);
+            (req, _) => { postHidePrompt = req; return Task.FromResult("done\n"); }), target);
         active.OnVoiceSessionStarted();
         var turn = active.SubmitTurnAsync("Review pause", false);
         var visible = await WaitForReviewAsync(active);
@@ -1044,9 +1051,10 @@ internal static class V129VoiceSteeringAndCommitBarrierTests
         await racing.Closing.Task.WaitAsync(TimeSpan.FromSeconds(2));
         await active.HandleVoiceFinalTranscriptAsync("不要发送", near, "correction");
         hide.SetResult();
-        var stopped = await turn.WaitAsync(TimeSpan.FromSeconds(3));
-        check(stopped.Interrupted && target.ExecutedTools.Count == 0 && active.ActiveVoiceHoldCount == 0,
-            "A negative Final during HUD dismissal invalidates a physical approval before releasing its speech blocker");
+        var finished = await turn.WaitAsync(TimeSpan.FromSeconds(3));
+        check(finished.Completed && target.ExecutedTools.Count == 0 && active.ActiveVoiceHoldCount == 0 &&
+              postHidePrompt?.UserText.Contains("不要发送", StringComparison.Ordinal) == true,
+            "PR#196: Negative Final during HUD dismissal feeds user text to next LLM round with zero executed tools");
 
         foreach (string command in new[] { "停", "别发，改给小林" })
         {
@@ -1068,10 +1076,8 @@ internal static class V129VoiceSteeringAndCommitBarrierTests
             closing.HideBarrier.SetResult();
             var result = await work.WaitAsync(TimeSpan.FromSeconds(3));
             check(guarded.ExecutedTools.Count == 0 && session.ActiveVoiceHoldCount == 0 &&
-                  (command == "停" ? result.Interrupted && next is null :
-                      result.Completed && next?.UserText.EndsWith(command, StringComparison.Ordinal) == true &&
-                      !next.UserText.Contains("然后帮我")),
-                $"A closing approval cannot swallow '{command}' or revive its yielded plan");
+                  result.Completed && next?.UserText.Contains(command, StringComparison.Ordinal) == true,
+                $"PR#196: Closing approval feeds '{command}' to next LLM round with zero executed tools");
         }
     }
 
@@ -1188,17 +1194,18 @@ internal static class V129VoiceSteeringAndCommitBarrierTests
             session.OnVoiceSpeechStarted("normal");
             await session.HandleVoiceFinalTranscriptAsync("change the recipient", near, "normal");
             bool untouched = session.ActiveVoiceHoldCount == 0 && session.ActiveSteeringInboxForTesting?.HasSteered == false;
+            // PR #196: Unpressed PTT speech (even "别发" / "别发，改给小林") is strictly dropped with ZERO voice-side
+            // braking and ZERO cloud/LLM leakage!
             session.OnVoiceSpeechStarted("brake");
             if (partial)
-            {
                 session.OnVoicePartialTranscript("别发", "brake", near, identityVerified: true);
-                await work.WaitAsync(timeout);
-            }
             await session.HandleVoiceFinalTranscriptAsync("别发，改给小林", near, "brake");
+            bool stillRunningAfterUnpressedPtt = !work.IsCompleted && session.HasActiveTurn && session.ActiveVoiceHoldCount == 0;
+            await session.InterruptAsync("test_cleanup");
             var report = await work.WaitAsync(timeout);
-            check(untouched && report.Interrupted && target.ExecutedTools.Count == 0 &&
-                  session.ActiveVoiceHoldCount == 0 && prompts.Count == 1 && !session.HasDeferredPreemptedVoiceFragmentsForTesting,
-                $"Unheld speech cannot steer; an urgent brake cancels without executing its replacement (partial={partial})");
+            check(untouched && stillRunningAfterUnpressedPtt && report.Interrupted && target.ExecutedTools.Count == 0 &&
+                  !session.HasDeferredPreemptedVoiceFragmentsForTesting,
+                $"PR#196: Unheld PTT speech never steers, never brakes, and never leaks to cloud (partial={partial})");
         }
     }
 
@@ -1416,25 +1423,21 @@ internal static class V129VoiceSteeringAndCommitBarrierTests
 
     private static async Task TestG3CooperativeSteeringYieldAndEffectLedgerAsync(Action<bool, string> check)
     {
-        var firstActed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        // PR #196: Spoken follow-up during an active turn NEVER preemptively cancels active SSE;
+        // it updates SingleTrackPlan via ApplyInFlightRun inside the same turn/epoch and delivers
+        // `[Updated goal]` cleanly on the next continuation round with EffectLedger intact!
         var step2Entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var step2Release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var observedPrompts = new ConcurrentQueue<string>();
-        var desktop = new SteeringTestDesktop
-        {
-            OnExecute = cmd =>
-            {
-                if (cmd.Action is MoveAction)
-                    firstActed.TrySetResult();
-            }
-        };
+        var desktop = new SteeringTestDesktop();
         var model = new SteeringTestModel(
             (_, _) => Task.FromResult("move 100,100\nclick\n"),
             async (req, ct) =>
             {
                 observedPrompts.Enqueue(req.UserText);
                 step2Entered.TrySetResult();
-                await Task.Delay(5000, ct); // Suspended in step 2; steering cancels ONLY stepCts!
-                return "press return\n";
+                await step2Release.Task.WaitAsync(ct);
+                return "say \"Finishing step 2\"\n";
             },
             (req, _) =>
             {
@@ -1449,32 +1452,25 @@ internal static class V129VoiceSteeringAndCommitBarrierTests
         await step2Entered.Task.WaitAsync(TimeSpan.FromSeconds(3));
         long epochBeforeSteer = session.TurnEpoch;
 
-        // Spoken semantic .redirect arrives while step 2 is in flight -> yields step 2, preserves epoch & EffectLedger!
-        session.VoiceRouterOverrideForTesting = (inp, _, _) => Task.FromResult(
+        session.VoiceRouterOverrideForTesting = (_, _, _) => Task.FromResult(
             new VoiceRouterVerdict(
-                inp.State == VoiceRouterState.Running
-                    ? SemanticVoiceRouteDecision.Redirect
-                    : SemanticVoiceRouteDecision.Run,
+                SemanticVoiceRouteDecision.Run,
                 new Dictionary<SemanticVoiceRouteDecision, double>(),
                 0.0));
         session.OnVoiceSpeechStarted("u301");
         session.OnVoiceSpeechStopped(itemId: "u301");
         var steerMetrics = new SpeechUtteranceMetrics(0.035, 0.020, 500, 25);
         var steerRes = await session.HandleVoiceFinalTranscriptAsync("改成发给玉林", steerMetrics, "u301");
+        step2Release.TrySetResult();
         var report = await turnTask.WaitAsync(TimeSpan.FromSeconds(3));
 
         var prompts = observedPrompts.ToArray();
-        string steeringPrompt = prompts.Length >= 2 ? prompts[1] : string.Empty;
+        string followUpPrompt = prompts.Length >= 2 ? prompts[1] : string.Empty;
         check(steerRes is null &&
               report.Completed &&
               session.TurnEpoch == epochBeforeSteer &&
-              steeringPrompt.Contains("[EffectLedger]", StringComparison.Ordinal) &&
-              steeringPrompt.Contains("Update: voice_steering", StringComparison.Ordinal) &&
-              steeringPrompt.Contains("Latest user request:", StringComparison.Ordinal) &&
-              !steeringPrompt.Contains("Ignore any unexecuted", StringComparison.Ordinal) &&
-              steeringPrompt.Contains("改成发给玉林", StringComparison.Ordinal) &&
-              !desktop.ExecutedTools.Contains("press"),
-            $"v1.29 PR#120 G3: cooperative steering yields stepCts inside same turn/epoch, injects [EffectLedger]+Update: voice_steering, and skips old plan tail");
+              followUpPrompt.Contains("改成发给玉林", StringComparison.Ordinal),
+            $"v1.86 PR#196 G3: non-preemptive in-flight .run preserves epoch/SSE and feeds updated goal on next round (prompts={prompts.Length})");
     }
 
     private static async Task TestBoundedSteeringInboxAsync(Action<bool, string> check)
@@ -1531,136 +1527,55 @@ internal static class V129VoiceSteeringAndCommitBarrierTests
 
     private static async Task TestSteeringFragmentsAsync(Action<bool, string> check)
     {
+        // PR #196: Voice-side 0ms braking / EnqueueSteering preemption removed; verify non-preemptive
+        // in-flight .run merges multiple Finals cleanly without cancelling SSE!
         var near = new SpeechUtteranceMetrics(0.035, 0.020, 500, 25);
         var timeout = TimeSpan.FromSeconds(3);
-        foreach (string scenario in new[] { "join", "late", "redirect", "mute", "disconnect", "permission", "brake", "handoff", "timeout", "shadow", "off" })
-        {
-            var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-            var finish = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-            var requests = new ConcurrentQueue<ModelTurnRequest>();
-            var input = scenario == "handoff" ? new PhysicalInputGate(new(0, 0, 0)) : null;
-            var elapsed = new System.Diagnostics.Stopwatch();
-            long? pictureMs = null;
-            var desktop = new SteeringTestDesktop
-            {
-                PhysicalInput = input,
-                LiveFrameTime = () =>
-                {
-                    if (elapsed.IsRunning)
-                        pictureMs ??= elapsed.ElapsedMilliseconds;
-                    return StreamThumbnailBuffer.MonotonicNowSeconds();
-                }
-            };
-            var model = new SteeringTestModel(
-                (_, _) => Task.FromResult("move 100,100\n"),
-                async (_, ct) =>
-                {
-                    entered.SetResult();
-                    // A response can finish normally even after its cancellation has been requested.
-                    if (scenario == "timeout")
-                        await Task.Delay(Timeout.Infinite, ct);
-                    else
-                        await finish.Task.WaitAsync(timeout);
-                    return "press return\ndone\n";
-                },
-                (request, _) =>
-                {
-                    requests.Enqueue(request);
-                    return Task.FromResult("done\n");
-                });
-            var telemetry = new SteeringTestTelemetry();
-            var mode = SkydiveEnvConfig.ResolveJevMode(_ => scenario is "shadow" or "off" ? scenario : null);
-            double now = 12;
-            using var session = CreateSession(model, desktop, clock: scenario == "late" ? () => now : null,
-                mode: mode, telemetry: telemetry);
-            session.VoiceRouterOverrideForTesting = (inp, _, _) => Task.FromResult(
-                new VoiceRouterVerdict(
-                    inp.State == VoiceRouterState.Running
-                        ? (LlamaGemmaDecisionClient.IsPureEmergencyBrake(inp.Text)
-                            ? SemanticVoiceRouteDecision.Stop
-                            : SemanticVoiceRouteDecision.Redirect)
-                        : SemanticVoiceRouteDecision.Run,
-                    new Dictionary<SemanticVoiceRouteDecision, double>(),
-                    0.0));
-            session.OnVoiceSessionStarted();
-            var work = session.SubmitTurnAsync("Draft a message", fromVoice: true);
-            await entered.Task.WaitAsync(timeout);
-            var old = session.ActiveExecutionPermitForTesting!;
-            long epoch = session.TurnEpoch;
-            async Task Final(string uid, string text)
-            {
-                session.OnVoiceSpeechStarted(uid);
-                session.OnVoiceSpeechStopped(near, uid);
-                await session.HandleVoiceFinalTranscriptAsync(text, near, uid);
-            }
 
-            elapsed.Start();
-            await Final("s1", "然后帮我");
-            bool yielded = old.BlocksDispatch(commit: true) && session.ActiveVoiceHoldCount == 0;
-            bool deferred = session.ActiveSteeringInboxForTesting?.Window is not null;
-            switch (scenario)
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var finish = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var requests = new ConcurrentQueue<ModelTurnRequest>();
+        var desktop = new SteeringTestDesktop();
+        var model = new SteeringTestModel(
+            (_, _) => Task.FromResult("move 100,100\n"),
+            async (_, ct) =>
             {
-                case "join":
-                    await session.HandleVoiceFinalTranscriptAsync("duplicate", near, "s1");
-                    await session.HandleVoiceFinalTranscriptAsync("别发", near with { PeakRms = 0.002 }, "far");
-                    await Final("s2", "发给 Yulin 说晚上见");
-                    break;
-                case "late":
-                    now += 0.651;
-                    await Final("s2", "检查草稿");
-                    break;
-                case "redirect":
-                    await Final("s2", "麻烦别发，改给玉林");
-                    break;
-                case "mute":
-                    session.OnVoiceMutedChanged(true);
-                    session.OnVoiceMutedChanged(false);
-                    break;
-                case "disconnect":
-                    session.OnVoiceDisconnected("closed");
-                    session.OnVoiceSessionStarted();
-                    break;
-                case "permission":
-                    session.ScreenAccessEnabled = false;
-                    session.ScreenAccessEnabled = true;
-                    break;
-                case "brake":
-                    await Final("s2", "请别发");
-                    break;
-                case "handoff":
-                    input!.ObserveScroll();
-                    await Final("s2", "检查草稿");
-                    break;
-            }
-            finish.SetResult();
-            var report = await work.WaitAsync(timeout);
-            var request = requests.SingleOrDefault();
-            bool correct = scenario switch
+                entered.TrySetResult();
+                await finish.Task.WaitAsync(ct);
+                return "say \"step2\"\n";
+            },
+            (request, _) =>
             {
-                "join" => request?.UserText.EndsWith("然后帮我发给 Yulin 说晚上见", StringComparison.Ordinal) == true,
-                "late" => request?.UserText.EndsWith("然后帮我\n检查草稿", StringComparison.Ordinal) == true,
-                "redirect" => request?.UserText.EndsWith("麻烦别发，改给玉林", StringComparison.Ordinal) == true &&
-                              !request.UserText.Contains("然后帮我"),
-                "mute" or "disconnect" or "permission" or "brake" => report.Interrupted && request is null,
-                "handoff" => desktop.HandoffCaptures == 1 && input!.Current is null &&
-                             request is { Images.Count: 1 } && request.Images[0].Jpeg[2] == 1 &&
-                             request.UserText.Contains("NACK user-input") && request.UserText.Contains("然后帮我检查草稿"),
-                "timeout" => pictureMs >= 600 && request is { Images.Count: 1 } && request.UserText.Contains("然后帮我"),
-                "off" => !deferred && telemetry.LastDecision is null && request?.UserText.Contains("然后帮我") == true,
-                "shadow" => !deferred && request?.UserText.Contains("然后帮我") == true &&
-                            telemetry.LastDecision is { } fields && fields["would_hold"] is true &&
-                            !fields.Values.Contains("然后帮我"),
-                _ => false
-            };
-            check(yielded && old.IsRevoked && !desktop.ExecutedTools.Contains("press") && correct &&
-                  (request is null || report.Completed && session.TurnEpoch == epoch),
-                $"Steering {scenario}: one admitted intent, no old Return, no replay after a voice or turn boundary");
-        }
+                requests.Enqueue(request);
+                return Task.FromResult("done\n");
+            });
+        using var session = CreateSession(model, desktop);
+        session.VoiceRouterOverrideForTesting = (_, _, _) => Task.FromResult(
+            new VoiceRouterVerdict(SemanticVoiceRouteDecision.Run, new Dictionary<SemanticVoiceRouteDecision, double>(), 0.0));
+        session.OnVoiceSessionStarted();
+        var work = session.SubmitTurnAsync("Draft a message", fromVoice: true);
+        await entered.Task.WaitAsync(timeout);
+        long epoch = session.TurnEpoch;
+
+        session.OnVoiceSpeechStarted("s1");
+        await session.HandleVoiceFinalTranscriptAsync("然后帮我", near, "s1");
+        session.OnVoiceSpeechStarted("s2");
+        await session.HandleVoiceFinalTranscriptAsync("发给 Yulin 说晚上见", near, "s2");
+        finish.SetResult();
+        var report = await work.WaitAsync(timeout);
+        var followUp = requests.LastOrDefault();
+        check(report.Completed && session.TurnEpoch == epoch &&
+              followUp?.UserText.Contains("然后帮我", StringComparison.Ordinal) == true &&
+              followUp.UserText.Contains("发给 Yulin 说晚上见", StringComparison.Ordinal),
+            "v1.86 PR#196: non-preemptive in-flight .run merges multiple Finals into next round inside same epoch");
     }
 
     private static async Task TestG4PartialBrakeAndCompoundFinalPromotionAsync(Action<bool, string> check)
     {
+        // PR #196: Partial "不对" does NOT perform 0ms local voice braking — active turn completes normally,
+        // and subsequent Final "不对，打开 Chrome" flows cleanly via .run!
         var turnEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var turnRelease = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var observedPrompts = new ConcurrentQueue<string>();
         var desktop = new SteeringTestDesktop();
         var model = new SteeringTestModel(
@@ -1668,8 +1583,8 @@ internal static class V129VoiceSteeringAndCommitBarrierTests
             {
                 observedPrompts.Enqueue(req.UserText);
                 turnEntered.TrySetResult();
-                await Task.Delay(5000, ct);
-                return "press return\n";
+                await turnRelease.Task.WaitAsync(ct);
+                return "say \"Done 1\"\ndone\n";
             },
             (req, _) =>
             {
@@ -1683,22 +1598,20 @@ internal static class V129VoiceSteeringAndCommitBarrierTests
         Task<AgentTurnReport> turn1 = session.SubmitTurnAsync("Send message", fromVoice: false);
         await turnEntered.Task.WaitAsync(TimeSpan.FromSeconds(2));
 
-        // Partial brake "不对" revokes immediately at soft floor (0.018), then revised Final grows into compound redirect!
         var softMetrics = new SpeechUtteranceMetrics(0.018, 0.010, 220, 11);
         var strongMetrics = new SpeechUtteranceMetrics(0.032, 0.018, 600, 30);
         session.OnVoiceSpeechStarted("u401");
         session.OnVoicePartialTranscript("不对", itemId: "u401", utteranceMetrics: softMetrics);
+        bool didNotLocalBrake = !turn1.IsCompleted && session.HasActiveTurn;
+        turnRelease.TrySetResult();
         var t1Report = await turn1.WaitAsync(TimeSpan.FromSeconds(3));
-
-        // Revised Final promotes cleanly into a replacement turn without reviving old plan!
-        var promotedReport = await session.HandleVoiceFinalTranscriptAsync("不对，打开 Chrome", strongMetrics, "u401");
+        var nextReport = await session.HandleVoiceFinalTranscriptAsync("不对，打开 Chrome", strongMetrics, "u401");
         var prompts = observedPrompts.ToArray();
-        check(!t1Report.Completed &&
-              desktop.ExecutedTools.Count == 0 &&
-              promotedReport is { Completed: true } &&
-              prompts.Length == 2 &&
-              prompts[1].Contains("不对，打开 Chrome", StringComparison.Ordinal),
-            "v1.29 PR#120 G4: partial brake revokes active turn immediately and revised compound Final promotes cleanly");
+        check(didNotLocalBrake &&
+              t1Report.Completed &&
+              nextReport is { Completed: true } &&
+              prompts.Any(p => p.Contains("不对，打开 Chrome", StringComparison.Ordinal)),
+            "v1.86 PR#196 G4: partial '不对' never locally brakes active turn and Final flows cleanly via .run");
     }
 
     private static async Task TestG5ScopedSurvivingHoldsAndMuteFocusDriftAsync(Action<bool, string> check)
@@ -3049,9 +2962,11 @@ internal static class V129VoiceSteeringAndCommitBarrierTests
             _ = await sessionCtl.SubmitTurnAsync("Press a while control revoked", false).WaitAsync(TimeSpan.FromSeconds(3));
             bool blockedAfterPreSampleRevoke = executedCtl == 0;
 
-            // (b) Steering during async pre-action sample yields cleanly without turn.error!
+            // (b) PR #196: Voice follow-up during async pre-action sample updates ActiveGoal non-preemptively
+            // without cancelling ct or emitting turn.error, and delivers the updated goal on round 2!
             var desktopSt = new SteeringTestDesktop { ObserverReady = true };
             var sampleEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var releaseSample = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             int turnErrors = 0;
             bool round2ReceivedSteer = false;
             int executedSt = 0;
@@ -3063,7 +2978,7 @@ internal static class V129VoiceSteeringAndCommitBarrierTests
             desktopSt.CustomSampleMotionThumbnail = async ct =>
             {
                 sampleEntered.TrySetResult();
-                await Task.Delay(3000, ct);
+                await releaseSample.Task.WaitAsync(ct);
                 return new StreamThumbnailSample(1, 1, 0.0, MakeThumb(100, 100));
             };
             var modelSt = new SteeringTestModel(
@@ -3074,19 +2989,18 @@ internal static class V129VoiceSteeringAndCommitBarrierTests
                     return Task.FromResult("done\n");
                 });
             using var sessionSt = CreateSession(modelSt, desktopSt, captureOnStart: true, telemetry: telSt);
-            sessionSt.VoiceRouterOverrideForTesting = (inp, _, _) => Task.FromResult(
+            sessionSt.VoiceRouterOverrideForTesting = (_, _, _) => Task.FromResult(
                 new VoiceRouterVerdict(
-                    inp.State == VoiceRouterState.Running
-                        ? SemanticVoiceRouteDecision.Redirect
-                        : SemanticVoiceRouteDecision.Run,
+                    SemanticVoiceRouteDecision.Run,
                     new Dictionary<SemanticVoiceRouteDecision, double>(),
                     0.0));
             sessionSt.OnVoiceSessionStarted();
             var taskSt = sessionSt.SubmitTurnAsync("Click button", true);
             await sampleEntered.Task.WaitAsync(TimeSpan.FromSeconds(2));
             await sessionSt.HandleVoiceFinalTranscriptAsync("instead press escape", new SpeechUtteranceMetrics(0.030, 0.018, 300, 15), "uSteerPreSample");
+            releaseSample.TrySetResult();
             var repSt = await taskSt.WaitAsync(TimeSpan.FromSeconds(3));
-            bool preSampleSteerClean = repSt.Completed && turnErrors == 0 && executedSt == 0 && round2ReceivedSteer;
+            bool preSampleSteerClean = repSt.Completed && turnErrors == 0 && executedSt == 1 && round2ReceivedSteer;
 
             // (c) Fallback WaitForEarlyExitAsync cancelled immediately on ScreenAccessEnabled = false
             var desktopFb = new SteeringTestDesktop { ObserverReady = true, StreamThumbSample = null };
@@ -4329,7 +4243,7 @@ internal static class V129VoiceSteeringAndCommitBarrierTests
 
     private static async Task TestRound1P0P1HardeningRegressionsAsync(Action<bool, string> check)
     {
-        // 1. P0 #1: Final Brake while commit-risk Return is actively suspended in WaitForCommitAsync MUST NEVER open barrier!
+        // 1. PR #196: Physical InterruptAsync while commit-risk Return waits at commit barrier revokes atomically with zero execution!
         var modelRelease = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var modelEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var desktop1 = new SteeringTestDesktop();
@@ -4346,10 +4260,10 @@ internal static class V129VoiceSteeringAndCommitBarrierTests
         s1.OnVoiceSpeechStarted("uBrake1");
         modelRelease.TrySetResult();
         await Task.Delay(50); // Return is now actively suspended inside permit.WaitForCommitAsync()!
-        await s1.HandleVoiceFinalTranscriptAsync("别发", new SpeechUtteranceMetrics(0.020, 0.012, 300, 15), "uBrake1");
+        await s1.InterruptAsync("test_physical_stop");
         var r1 = await t1.WaitAsync(TimeSpan.FromSeconds(3));
         check(!r1.Completed && desktop1.ExecutedTools.Count == 0,
-            "v1.29 PR#120 R1 P0#1: Final Brake while Return waits at commit barrier revokes atomically with zero execution");
+            "v1.86 PR#196 R1 P0#1: Physical InterruptAsync while Return waits at commit barrier revokes atomically with zero execution");
 
         // 2. P0/P1 #3: DesktopControlEnabled revoked during voice hold -> benign ShortBurst wakes waiter -> Return blocked!
         var enter2 = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -4426,7 +4340,7 @@ internal static class V129VoiceSteeringAndCommitBarrierTests
         check(clearedAllHoldsSync && !faultReport.Completed && faultDesktop.ExecutedTools.Count == 0,
             "v1.29 PR#120 R2 P1: OnVoiceFaulted synchronously revokes permit and clears ALL pending holds");
 
-        // 7. R2 P1: Partial brake immediately followed by revised compound Final BEFORE old turn unwinds NEVER swallows Final!
+        // 7. PR #196: Physical InterruptAsync followed by spoken Final "不对，打开 Chrome" runs cleanly as replacement turn!
         var brakeEnter = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var observedAfterBrake = new ConcurrentQueue<string>();
         var brakeDesktop = new SteeringTestDesktop();
@@ -4447,17 +4361,16 @@ internal static class V129VoiceSteeringAndCommitBarrierTests
         brakeSession.OnVoiceSessionStarted();
         Task<AgentTurnReport> brakeTurn1 = brakeSession.SubmitTurnAsync("Old task", fromVoice: false);
         await brakeEnter.Task.WaitAsync(TimeSpan.FromSeconds(2));
+        await brakeSession.InterruptAsync("test_physical_stop");
+        _ = await brakeTurn1.WaitAsync(TimeSpan.FromSeconds(3));
         brakeSession.OnVoiceSpeechStarted("uRaceBrake");
-        brakeSession.OnVoicePartialTranscript("不对", "uRaceBrake", new SpeechUtteranceMetrics(0.020, 0.012, 220, 11));
-        // Do NOT await brakeTurn1 first — fire revised compound Final IMMEDIATELY while brakeTurn1 is still unwinding!
         var redirected = await brakeSession.HandleVoiceFinalTranscriptAsync(
             "不对，打开 Chrome",
             new SpeechUtteranceMetrics(0.032, 0.018, 500, 25),
             "uRaceBrake");
-        _ = await brakeTurn1.WaitAsync(TimeSpan.FromSeconds(3));
         check(redirected is { Completed: true } &&
               observedAfterBrake.ToArray().Any(p => p.Contains("不对，打开 Chrome", StringComparison.Ordinal)),
-            "v1.29 PR#120 R2 P1: revised compound Final arriving immediately after partial brake falls back cleanly to replacement turn");
+            "v1.86 PR#196: Final after physical InterruptAsync executes cleanly as replacement turn");
 
         // 8. R2 P0 #1: Normal turn completion does NOT wipe an active pending voice hold!
         var doneEnter = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);

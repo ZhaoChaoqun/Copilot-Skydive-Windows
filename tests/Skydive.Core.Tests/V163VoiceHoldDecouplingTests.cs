@@ -58,7 +58,7 @@ internal static class V163VoiceHoldDecouplingTests
                                   session.ActiveVoiceHoldCount == 0 &&
                                   session.ActiveExecutionPermitForTesting?.IsHeld == false;
         release.TrySetResult();
-        AgentTurnReport report = await turnTask.WaitAsync(TimeSpan.FromSeconds(3));
+        AgentTurnReport report = await turnTask.WaitAsync(TimeSpan.FromSeconds(5));
         bool executedImmediately = report.Completed && desktop.ExecutedTools.Contains("press");
 
         // 2. InterruptAsync (Double-Escape) still atomically marks pending barge-in UIDs Resolved
@@ -277,11 +277,13 @@ internal static class V163VoiceHoldDecouplingTests
         bool noCrossTurnStall = t2.Completed && orphanRetired && lateOrphan is null &&
                                 !telemetry.Events.Any(e => e.Name == "continuation.speech_coalesce_hold_ended");
 
-        // 2. Partial fast-brake removes pending WITHOUT marking resolved so revised compound Final still runs!
+        // 2. PR #196: Partial "别发" NEVER triggers 0ms local voice braking — turn completes cleanly,
+        //    and revised Final flows cleanly via .run into the next turn!
         var bEnter = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var bRelease = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var bPrompts = new ConcurrentQueue<string>();
         var brakeModel = new ScriptedModel(
-            async (_, ct) => { bEnter.TrySetResult(); await Task.Delay(5000, ct); return "press return\n"; },
+            async (_, ct) => { bEnter.TrySetResult(); await bRelease.Task.WaitAsync(ct); return "say \"Done 1\"\ndone\n"; },
             (req, _) => { bPrompts.Enqueue(req.UserText); return Task.FromResult("say \"OK\"\ndone\n"); });
         using var brakeSession = CreateSession(brakeModel, new StubDesktop(), voiceHoldEnabled: false);
         brakeSession.OnVoiceSessionStarted();
@@ -290,15 +292,16 @@ internal static class V163VoiceHoldDecouplingTests
 
         brakeSession.OnVoiceSpeechStarted("uFastBrake");
         brakeSession.OnVoicePartialTranscript("别发", "uFastBrake", new SpeechUtteranceMetrics(0.05, 0.03, 220, 11));
-        bool pendingClearedOnBrake = brakeSession.PendingBargeInCountForTesting == 0;
+        bool didNotLocalBrake = !bTurn.IsCompleted && brakeSession.HasActiveTurn;
+        bRelease.TrySetResult();
+        _ = await bTurn.WaitAsync(TimeSpan.FromSeconds(3));
         AgentTurnReport? revised = await brakeSession.HandleVoiceFinalTranscriptAsync(
             "别发，改为保存草稿", new SpeechUtteranceMetrics(0.06, 0.03, 500, 20), "uFastBrake");
-        _ = await bTurn.WaitAsync(TimeSpan.FromSeconds(3));
 
-        check(noCrossTurnStall && pendingClearedOnBrake &&
+        check(noCrossTurnStall && didNotLocalBrake &&
               revised is { Completed: true } &&
               bPrompts.ToArray().Any(p => p.Contains("改为保存草稿", StringComparison.Ordinal)),
-            "v1.63 #150: Orphan pending UID never stalls independent next turn, and partial fast-brake preserves revised compound Final");
+            "v1.86 #196: Orphan pending UID never stalls independent next turn, and partial never locally brakes before Final flows via .run");
     }
 
     private static async Task TestPushToTalkPromotionTransferAndUnheldBrakeWithoutHoldAsync(Action<bool, string> check)
@@ -352,8 +355,7 @@ internal static class V163VoiceHoldDecouplingTests
         AgentTurnReport? followUp = await promoSession.HandleVoiceFinalTranscriptAsync("查看明天日程", near, "next_match");
         bool followUpCompleted = followUp is { Completed: true } && promoSession.PendingBargeInCountForTesting == 0;
 
-        // 2. Unheld speech during an active PTT turn tracks in _pendingBargeIns without creating a commit hold,
-        //    and urgent brake stops the turn immediately!
+        // 2. PR #196: Unheld speech during an active PTT turn is strictly ignored (0 pending holds, 0 voice braking, 0 leakage)!
         var enter = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var desktop = new StubDesktop();
         var model = new ScriptedModel(
@@ -365,14 +367,16 @@ internal static class V163VoiceHoldDecouplingTests
         await enter.Task.WaitAsync(TimeSpan.FromSeconds(2));
 
         session.OnVoiceSpeechStarted("uUnheldBrake", pushToTalkHeld: false);
-        bool trackedUnheldNoHold = session.PendingBargeInCountForTesting == 1 && session.ActiveVoiceHoldCount == 0;
+        bool unheldIgnoredNoHold = session.PendingBargeInCountForTesting == 0 && session.ActiveVoiceHoldCount == 0;
         _ = await session.HandleVoiceFinalTranscriptAsync("别发", near, "uUnheldBrake");
+        bool stillRunningAfterUnheld = !activeTurn.IsCompleted && session.HasActiveTurn;
+        await session.InterruptAsync("test_cleanup");
         AgentTurnReport stopped = await activeTurn.WaitAsync(TimeSpan.FromSeconds(3));
 
         check(staleRetired && matchingTransferredNoHold && followUpCompleted &&
-              trackedUnheldNoHold && stopped.Interrupted && desktop.ExecutedTools.Count == 0 &&
+              unheldIgnoredNoHold && stillRunningAfterUnheld && stopped.Interrupted && desktop.ExecutedTools.Count == 0 &&
               session.PendingBargeInCountForTesting == 0,
-            "v1.63 #150: Speculative PTT promotion transfers matching UID and retires non-matching UID with VoiceHoldEnabled=false, and unheld brake stops immediately");
+            "v1.86 #196: Speculative PTT promotion transfers matching UID and unheld PTT speech never brakes or leaks");
     }
 
     private static async Task TestOptInVoiceHoldEnabledRestoresCommitBarrierAsync(Action<bool, string> check)

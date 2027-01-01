@@ -487,7 +487,7 @@ public sealed class SkydiveWireProtocol : IWireProtocol
         if (!string.IsNullOrWhiteSpace(userClearedAnnotationsNotice))
             sb.AppendLine($"Desktop annotations notice: {userClearedAnnotationsNotice.Trim()}");
         if (!string.IsNullOrWhiteSpace(reviewSummary))
-            sb.AppendLine($"Review: {reviewSummary.Trim()}");
+            sb.AppendLine($"[Action review] {reviewSummary.Trim()}");
         if (!string.IsNullOrWhiteSpace(activeTaskSummary))
             sb.AppendLine($"Active task: {activeTaskSummary.Trim()}");
         if (memoryUpdateNotices is { Count: > 0 })

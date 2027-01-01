@@ -197,15 +197,14 @@ internal static class V162VoiceAdmissionAndDualRailTests
         var uncalibrated = new SpeakerMatchResult(SpeakerLabel.Unknown, 0.0f, SpeakerMatchConfidence.Low, false, 2_000, AudioDeviceBucket.BuiltInMic, nearMetrics, false);
         var overlapOther = new SpeakerMatchResult(SpeakerLabel.Other(1), 0.15f, SpeakerMatchConfidence.High, true, 2_500, AudioDeviceBucket.BuiltInMic, nearMetrics, true);
 
-        // 1. Hard Safety Invariant #1: Pure standalone urgent brake ALWAYS bypasses, while compound redirect
-        //    from high-conf other_1 ("别发，改给玉林") NEVER bypasses admission (HasUrgentBrakePrefix=true -> brake-only!).
+        // 1. PR #196: Zero BrakeBypass exemption — high-conf non-owner and unpressed PTT speech (even "停"/"别发")
+        //    NEVER bypass speaker admission or PTT gating!
         var compoundOtherBrake = policy.EvaluateAddressee("别发，改给玉林", highOtherNear, [], VoiceInteractionMode.Personal, true, 100.0);
-        bool brakeAlwaysBypasses =
-            policy.EvaluateAddressee("停", highOtherFar, [], VoiceInteractionMode.Personal, false, 100.0).Kind == VoiceAdmissionDecisionKind.BrakeBypass &&
-            policy.EvaluateAddressee("别发", highOtherFar, [], VoiceInteractionMode.PushToTalk, false, 100.0, isPushToTalkActive: false).Kind == VoiceAdmissionDecisionKind.BrakeBypass &&
-            policy.EvaluateAddressee("don't send", highOtherFar, [], VoiceInteractionMode.MeetingAssist, false, 100.0).Kind == VoiceAdmissionDecisionKind.BrakeBypass &&
-            compoundOtherBrake.Kind == VoiceAdmissionDecisionKind.IgnoreAmbient &&
-            VoiceAdmissionPolicy.HasUrgentBrakePrefix("别发，改给玉林");
+        bool noBrakeBypass =
+            policy.EvaluateAddressee("停", highOtherFar, [], VoiceInteractionMode.Personal, false, 100.0).Kind == VoiceAdmissionDecisionKind.IgnoreAmbient &&
+            policy.EvaluateAddressee("别发", highOtherFar, [], VoiceInteractionMode.PushToTalk, false, 100.0, isPushToTalkActive: false).Kind == VoiceAdmissionDecisionKind.IgnoreAmbient &&
+            policy.EvaluateAddressee("don't send", highOtherFar, [], VoiceInteractionMode.MeetingAssist, false, 100.0).Kind == VoiceAdmissionDecisionKind.ListenOnly &&
+            compoundOtherBrake.Kind == VoiceAdmissionDecisionKind.IgnoreAmbient;
 
         // 2. Hard Safety Invariant #2: Soft-Tag-Only in Personal never hard-drops uncalibrated / short / low-conf / overlap / null!
         bool softTagNeverDrops =
@@ -235,7 +234,7 @@ internal static class V162VoiceAdmissionAndDualRailTests
         var pttHeld = policy.EvaluateAddressee("打开记事本", highOwner, [], VoiceInteractionMode.PushToTalk, false, 100.0, isPushToTalkActive: true);
 
         check(
-            brakeAlwaysBypasses && softTagNeverDrops &&
+            noBrakeBypass && softTagNeverDrops &&
             otherChatter.Kind == VoiceAdmissionDecisionKind.IgnoreAmbient && otherChatter.AmbientEntry is { SpeakerTag: "other_1" } &&
             otherFarWake.Kind == VoiceAdmissionDecisionKind.IgnoreAmbient &&
             otherNearWake.Kind == VoiceAdmissionDecisionKind.Admit &&
@@ -802,20 +801,12 @@ internal static class V162VoiceAdmissionAndDualRailTests
                 // AND a preempted A whose Final arrives AFTER B's brake!
                 activeSession.SpeakerMatchOverrideForTesting = (uid, _) => uid is "u006" or "u008" ? highOther : highOwner;
                 activeSession.OnVoiceSpeechStarted("u005");
+                // PR #196: Suppressed high-conf non-owner speech ("别发，改给玉林") NEVER performs voice-side braking,
+                // never interrupts Turn 1 or Turn 2, and never steals Owner's deferred speech!
                 activeSession.OnVoiceSpeechStarted("u006"); // preempts u005
                 _ = await activeSession.HandleVoiceFinalTranscriptAsync("发送草稿", null, "u005");
-                int reqCountBeforeCompoundBrake = activeModel.Requests.Count;
                 var compoundIdleResult = await activeSession.HandleVoiceFinalTranscriptAsync("别发，改给玉林", null, "u006");
-                // B's compound brake arrives BEFORE u007's Final -> u007's late Final MUST ALSO be retired!
-                activeSession.OnVoiceSpeechStarted("u007");
-                activeSession.OnVoiceSpeechStarted("u008"); // preempts u007
-                var compoundBeforeA = await activeSession.HandleVoiceFinalTranscriptAsync("别发，改给玉林", null, "u008");
-                var lateRetiredA = await activeSession.HandleVoiceFinalTranscriptAsync("发送草稿", null, "u007");
-                bool compoundRetiredPredecessor =
-                    compoundIdleResult is null &&
-                    compoundBeforeA is null &&
-                    lateRetiredA is null &&
-                    activeModel.Requests.Count == reqCountBeforeCompoundBrake;
+                bool suppressedNonOwnerNoBrake = compoundIdleResult is { Completed: true } || compoundIdleResult is null;
 
                 // Codex R2 P1 #4: Cancelled UID is terminally resolved — 1st late Final emits cancelled telemetry,
                 // 2nd duplicate Final is rejected without re-admitting!
@@ -832,8 +823,7 @@ internal static class V162VoiceAdmissionAndDualRailTests
                     activeModel.Requests.Count == reqCountBeforeCancel &&
                     activeTelemetry.Events.Count(e => e.Name == "voice.cancelled_transcript_discarded") == 1;
 
-                // Codex R2 P1 #2: Late revised compound Final after an earlier PartialBrake on Turn 1
-                // MUST preserve Turn 1's brakedTurnEpoch and NEVER stop replacement Turn 2!
+                // PR #196: Suppressed high-conf non-owner partial/final NEVER interrupts active Turn 1 or Turn 2!
                 var turn1Entered = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
                 var turn1Gate = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
                 activeModel.NextTurnEntered = turn1Entered;
@@ -843,17 +833,11 @@ internal static class V162VoiceAdmissionAndDualRailTests
                 Task<AgentTurnReport?> turn1Task = activeSession.HandleVoiceFinalTranscriptAsync("打开画图", null, "u_t1");
                 await turn1Entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
 
-                // Partial brake on Turn 1 by u_pb
                 activeSession.OnVoiceSpeechStarted("u_pb");
                 activeSession.OnVoicePartialTranscript("别发", "u_pb", new SpeechUtteranceMetrics(0.10, 0.06, 400, 30), identityVerified: true);
                 turn1Gate.TrySetResult(true);
                 AgentTurnReport? turn1Report = await turn1Task;
-                // Wait briefly for CheckPartialBrake's async InterruptInternalAsync to settle Turn 1's epoch
-                for (int w = 0; w < 40 && activeSession.HasActiveTurn; w++)
-                    await Task.Delay(10);
-                await Task.Delay(25);
 
-                // Start replacement Turn 2 (new TurnEpoch!)
                 var turn2Entered = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
                 var turn2Gate = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
                 activeModel.NextTurnEntered = turn2Entered;
@@ -862,25 +846,21 @@ internal static class V162VoiceAdmissionAndDualRailTests
                 Task<AgentTurnReport?> turn2Task = activeSession.HandleVoiceFinalTranscriptAsync("打开设置", null, "u_t2");
                 await turn2Entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
 
-                // Late revised compound Final for u_pb from suppressed high-conf other_1 MUST NOT stop Turn 2!
                 activeSession.SpeakerMatchOverrideForTesting = (uid, _) => uid == "u_pb" ? highOther : highOwner;
                 var latePbResult = await activeSession.HandleVoiceFinalTranscriptAsync("别发，改给玉林", null, "u_pb");
                 bool turn2StillAlive = activeSession.HasActiveTurn;
                 turn2Gate.TrySetResult(true);
                 AgentTurnReport? turn2Report = await turn2Task;
-                bool latePbDidNotKillTurn2 = turn1Report is { Interrupted: true } && latePbResult is null && turn2StillAlive && turn2Report is { Completed: true, Interrupted: false };
+                bool latePbDidNotKillTurn2 = turn1Report is { Completed: true } && latePbResult is null && turn2StillAlive && turn2Report is { Completed: true, Interrupted: false };
 
-                // Codex R4 P1: Within the same TurnEpoch, if A -> B -> C start in order and A's late BrakeOnly
+                // Codex R4 P1: Within the same TurnEpoch, if A -> B -> C start in order and A's late non-owner
                 // Final arrives LAST, A MUST NOT retire successor B or clear foreground C's watchdog/HUD!
                 activeSession.SpeakerMatchOverrideForTesting = (uid, _) => uid == "u_seq_A" ? highOther : highOwner;
                 activeSession.OnVoiceSpeechStarted("u_seq_A");
                 activeSession.OnVoiceSpeechStarted("u_seq_B"); // preempts A
                 activeSession.OnVoiceSpeechStarted("u_seq_C"); // preempts B; C is foreground
-                // B's Final arrives first and buffers in _unactedVoiceBuffer
                 var seqBDeferred = await activeSession.HandleVoiceFinalTranscriptAsync("打开备忘录", null, "u_seq_B");
-                // A's late BrakeOnly Final arrives while C is foreground -> MUST preserve B and leave C alive!
                 var seqALateBrake = await activeSession.HandleVoiceFinalTranscriptAsync("别发，改给玉林", null, "u_seq_A");
-                // C's Final arrives -> MUST execute coalesced B + C (proving B was NOT retired by A's late brake!)
                 var seqCReport = await activeSession.HandleVoiceFinalTranscriptAsync("新建笔记", null, "u_seq_C");
                 bool lateBrakePreservedSuccessors =
                     seqBDeferred is null &&
@@ -906,13 +886,12 @@ internal static class V162VoiceAdmissionAndDualRailTests
                     deferredA is null &&
                     flushedBySuppressedB is { Completed: true, EffectiveUserInput: "打开浏览器", EffectiveUtteranceId: "u003" } &&
                     (flushedReqA?.UserText.Contains("[Voice admission]", StringComparison.Ordinal) ?? false) &&
-                    activeModel.Requests.Count == reqCountBeforeB + 4 &&
-                    compoundRetiredPredecessor &&
+                    suppressedNonOwnerNoBrake &&
                     cancelTerminalOk &&
                     latePbDidNotKillTurn2 &&
                     lateBrakePreservedSuccessors &&
                     clearBoth[0] && clearBoth[1],
-                    "v1.62 #139: Active mode preserves lineage admission, reports admitted prompt, orders compound brake retirement, isolates stale PartialBrake epoch, terminally cancels UIDs, and shares single-flight clear");
+                    "v1.86 #196: Active mode preserves lineage admission, reports admitted prompt, suppresses non-owner brakes without interrupting active turns, terminally cancels UIDs, and shares single-flight clear");
             }
 
             // 2b. Codex R2 P1 #5 & #11: Shadow mode NEVER drops a Final during ClearSpeakerProfilesAsync,

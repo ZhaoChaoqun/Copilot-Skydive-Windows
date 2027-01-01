@@ -18,17 +18,17 @@ internal static class V171LocalGemmaDecisionTests
 
     private static void TestLoopbackUrlValidationAndBackendParsing(Action<bool, string> check)
     {
-        Uri? uDefault = LlamaGemmaDecisionClient.ResolveLoopbackLocalUrl(null);
-        Uri? uLocalhost = LlamaGemmaDecisionClient.ResolveLoopbackLocalUrl("http://localhost:8090/");
-        Uri? uIpv6 = LlamaGemmaDecisionClient.ResolveLoopbackLocalUrl("http://[::1]:8088");
-        Uri? uHttps = LlamaGemmaDecisionClient.ResolveLoopbackLocalUrl("https://127.0.0.1:8088");
-        Uri? u127002 = LlamaGemmaDecisionClient.ResolveLoopbackLocalUrl("http://127.0.0.2:8088");
-        Uri? uDecimal = LlamaGemmaDecisionClient.ResolveLoopbackLocalUrl("http://2130706433:8088");
-        Uri? uDns = LlamaGemmaDecisionClient.ResolveLoopbackLocalUrl("http://my-pc.local:8088");
-        Uri? uPath = LlamaGemmaDecisionClient.ResolveLoopbackLocalUrl("http://127.0.0.1:8088/v1");
-        Uri? uUserInfo = LlamaGemmaDecisionClient.ResolveLoopbackLocalUrl("http://user:pass@127.0.0.1:8088");
-        Uri? uQuery = LlamaGemmaDecisionClient.ResolveLoopbackLocalUrl("http://127.0.0.1:8088/?x=1");
-        Uri? uPortZero = LlamaGemmaDecisionClient.ResolveLoopbackLocalUrl("http://127.0.0.1:0");
+        Uri? uDefault = LocalDecisionSidecar.ResolveLoopbackLocalUrl(null);
+        Uri? uLocalhost = LocalDecisionSidecar.ResolveLoopbackLocalUrl("http://localhost:8090/");
+        Uri? uIpv6 = LocalDecisionSidecar.ResolveLoopbackLocalUrl("http://[::1]:8088");
+        Uri? uHttps = LocalDecisionSidecar.ResolveLoopbackLocalUrl("https://127.0.0.1:8088");
+        Uri? u127002 = LocalDecisionSidecar.ResolveLoopbackLocalUrl("http://127.0.0.2:8088");
+        Uri? uDecimal = LocalDecisionSidecar.ResolveLoopbackLocalUrl("http://2130706433:8088");
+        Uri? uDns = LocalDecisionSidecar.ResolveLoopbackLocalUrl("http://my-pc.local:8088");
+        Uri? uPath = LocalDecisionSidecar.ResolveLoopbackLocalUrl("http://127.0.0.1:8088/v1");
+        Uri? uUserInfo = LocalDecisionSidecar.ResolveLoopbackLocalUrl("http://user:pass@127.0.0.1:8088");
+        Uri? uQuery = LocalDecisionSidecar.ResolveLoopbackLocalUrl("http://127.0.0.1:8088/?x=1");
+        Uri? uPortZero = LocalDecisionSidecar.ResolveLoopbackLocalUrl("http://127.0.0.1:0");
 
         check(uDefault?.AbsoluteUri == "http://127.0.0.1:8088/" &&
               uLocalhost?.AbsoluteUri == "http://127.0.0.1:8090/" &&
@@ -155,7 +155,7 @@ internal static class V171LocalGemmaDecisionTests
             }
         };
 
-        using (var client = new LlamaGemmaDecisionClient(new Uri("http://127.0.0.1:8088/"), srv.CreateHandler()))
+        using (var client = new LocalDecisionSidecar(new Uri("http://127.0.0.1:8088/"), srv.CreateHandler()))
         {
             Task warmTask = client.WarmUpAsync();
             await warmupEntered.Task.WaitAsync(TimeSpan.FromSeconds(2));
@@ -260,7 +260,7 @@ internal static class V171LocalGemmaDecisionTests
         }
 
         // 2. HTTP 3xx redirect is strictly rejected as non_loopback_local_url!
-        using (var redirClient = new LlamaGemmaDecisionClient(
+        using (var redirClient = new LocalDecisionSidecar(
             new Uri("http://127.0.0.1:8088/"),
             new LambdaHandler(_ =>
             {
@@ -276,7 +276,7 @@ internal static class V171LocalGemmaDecisionTests
 
         // 3. VerifyEarlyHandoffCompatibilityAsync primitive (compatible >= 0.80, incompatible < 0.80, id_slot=-1, n_probs=16)!
         var srvHandoff = new FakeLlamaServer { HandoffYesProb = 0.92 };
-        using (var handoffClient = new LlamaGemmaDecisionClient(new Uri("http://127.0.0.1:8088/"), srvHandoff.CreateHandler()))
+        using (var handoffClient = new LocalDecisionSidecar(new Uri("http://127.0.0.1:8088/"), srvHandoff.CreateHandler()))
         {
             var vCompat = await handoffClient.VerifyEarlyHandoffCompatibilityAsync("我们打开 Teams", "打开 Teams 给玉林发消息");
             srvHandoff.HandoffYesProb = 0.12;
@@ -420,7 +420,7 @@ internal static class V171LocalGemmaDecisionTests
                 }
             }
         };
-        using (var recoverClient = new LlamaGemmaDecisionClient(new Uri("http://127.0.0.1:8088/"), srvRecover.CreateHandler()))
+        using (var recoverClient = new LocalDecisionSidecar(new Uri("http://127.0.0.1:8088/"), srvRecover.CreateHandler()))
         {
             using var waiterCts = new CancellationTokenSource();
             Task<string?> firstSetup = recoverClient.EnsureSetupAsync(waiterCts.Token);
@@ -469,7 +469,7 @@ internal static class V171LocalGemmaDecisionTests
 
         // R2 #2: llama-server restarted with a different model ("model" field changed) rejects stale-template score and re-runs setup on next call!
         var srvSwap = new FakeLlamaServer { Slot0YesProb = 0.999, Slot1YesProb = 1e-9, ModelName = "gemma-4-E2B-v1.gguf" };
-        using (var swapClient = new LlamaGemmaDecisionClient(new Uri("http://127.0.0.1:8088/"), srvSwap.CreateHandler()))
+        using (var swapClient = new LocalDecisionSidecar(new Uri("http://127.0.0.1:8088/"), srvSwap.CreateHandler()))
         {
             var r1 = await swapClient.ClassifyAsync("打开浏览器", "Explorer", "idle");
             srvSwap.ModelName = "gemma-4-E4B-v2.gguf"; // server swapped model silently between turns!
@@ -481,7 +481,7 @@ internal static class V171LocalGemmaDecisionTests
 
         // R3: allowSetup=false abstains synchronously without calling /health when setup is not cached!
         var srvNoSetup = new FakeLlamaServer();
-        using (var noSetupClient = new LlamaGemmaDecisionClient(new Uri("http://127.0.0.1:8088/"), srvNoSetup.CreateHandler()))
+        using (var noSetupClient = new LocalDecisionSidecar(new Uri("http://127.0.0.1:8088/"), srvNoSetup.CreateHandler()))
         {
             var res = await noSetupClient.ClassifyAsync("打开设置", "Explorer", "idle", allowSetup: false);
             check(!res.HasScores && res.AbstainReason == "local_server_unreachable" && srvNoSetup.HealthCalls == 0 && srvNoSetup.CompletionCalls == 0,

@@ -340,12 +340,14 @@ public sealed class LateReceiptEpochRouter
 /// <c>voice.barge_in_ignored</c>, and <c>action_review.voice_ignored_far_field</c>
 /// (aligned 1:1 with macOS PR #190 Round-1 &amp; Round-2 privacy gates).
 /// Invariant: raw <c>text_preview</c> is NEVER persisted when <c>!keepText</c>, when
-/// <see cref="LiveSpeakerHint.Other"/>, or when <see cref="SemanticVoiceRouteDecision.Ambient"/>.
+/// <see cref="LiveSpeakerHint.Other"/>, or when <see cref="SemanticVoiceRouteDecision.Chat"/>.
 /// </summary>
 public static class VoiceTelemetryPrivacy
 {
     public static Dictionary<string, object?> BuildRouterDecisionFields(
         VoiceRouterInput input,
+        VoiceRouterState state,
+        bool speechConfirmed,
         VoiceRouterVerdict verdict,
         bool keepText,
         string? utteranceId = null,
@@ -357,22 +359,29 @@ public static class VoiceTelemetryPrivacy
         string text = input.Text ?? string.Empty;
         var fields = new Dictionary<string, object?>(StringComparer.Ordinal)
         {
-            ["state"] = input.State.ToWireValue(),
+            ["state"] = state.ToWireValue(),
             ["decision"] = verdict.Decision.ToSemanticTokenLabel(),
-            ["speech_confirmed"] = input.SpeechConfirmed,
+            ["speech_confirmed"] = speechConfirmed,
             ["live_speaker"] = input.LiveSpeaker.ToWireValue(),
             ["latency_ms"] = Math.Round(Math.Max(0.0, verdict.LatencyMs), 1),
             ["short_circuited_reason"] = verdict.ShortCircuitedReason,
             ["is_fallback"] = verdict.IsFallback,
             ["text_chars"] = text.Length
         };
+        if (verdict.Probabilities is { Count: > 0 } probabilities)
+        {
+            var probs = new Dictionary<string, double>(probabilities.Count, StringComparer.Ordinal);
+            foreach (var (k, v) in probabilities)
+                probs[k.ToSemanticTokenLabel()] = Math.Round(v, 4);
+            fields["probabilities"] = probs;
+        }
         if (!string.IsNullOrEmpty(utteranceId))
             fields["utterance_id"] = utteranceId;
         if (turnEpoch.HasValue)
             fields["turn_epoch"] = turnEpoch.Value;
 
         if (keepText &&
-            verdict.Decision != SemanticVoiceRouteDecision.Ambient &&
+            verdict.Decision != SemanticVoiceRouteDecision.Chat &&
             input.LiveSpeaker != LiveSpeakerHint.Other)
         {
             fields["text_preview"] = TruncatePreview(text, 120);
@@ -548,6 +557,23 @@ public interface ISingleTrackVoiceHost
         CancellationToken ct) =>
         OnConfirmPendingFinalAsync(finalText, utteranceId, reviewId, deterministicMatch, ct);
 
+    Task<Task<AgentTurnReport?>?> OnConfirmPendingVoiceRunAsync(
+        string finalText,
+        IReadOnlyList<string> utteranceIds,
+        IReadOnlyList<SingleTrackPlan.GoalSegment> segments,
+        long preAwaitEpoch,
+        Guid reviewId,
+        ActionReviewVoiceMatch deterministicMatch,
+        VoiceRouteTriggerContext? trigger,
+        CancellationToken ct) =>
+        OnConfirmPendingFinalWithTriggerAsync(
+            finalText,
+            utteranceIds.Count == 1 ? utteranceIds[0] : trigger?.TriggerUid,
+            reviewId,
+            deterministicMatch,
+            trigger,
+            ct).ContinueWith<Task<AgentTurnReport?>?>(static _ => null, TaskScheduler.Default);
+
     Task OnAmbientConsumedAsync(string text, LiveSpeakerHint speaker, bool speechConfirmed, VoiceRouteTriggerContext? trigger, CancellationToken ct) =>
         Task.CompletedTask;
 
@@ -584,7 +610,7 @@ public sealed class SingleTrackVoiceCoordinator : IDisposable
 
     private readonly object _gate = new();
     private readonly ISingleTrackVoiceHost _host;
-    private readonly Func<VoiceRouterInput, string, CancellationToken, Task<VoiceRouterVerdict>> _router;
+    private readonly Func<VoiceRouterInput, VoiceRouterState, bool, string, CancellationToken, Task<VoiceRouterVerdict>> _router;
     private readonly ITelemetrySink _telemetry;
     private readonly Func<double> _clock;
     private readonly TranscriptFeed _feed = new();
@@ -606,7 +632,7 @@ public sealed class SingleTrackVoiceCoordinator : IDisposable
 
     public SingleTrackVoiceCoordinator(
         ISingleTrackVoiceHost host,
-        Func<VoiceRouterInput, string, CancellationToken, Task<VoiceRouterVerdict>> router,
+        Func<VoiceRouterInput, VoiceRouterState, bool, string, CancellationToken, Task<VoiceRouterVerdict>> router,
         ITelemetrySink? telemetry = null,
         Func<double>? clock = null,
         RouterRecentAmbientBuffer? ambientBuffer = null)
@@ -616,6 +642,22 @@ public sealed class SingleTrackVoiceCoordinator : IDisposable
         _telemetry = telemetry ?? NullTelemetrySink.Instance;
         _clock = clock ?? DefaultMonotonicSeconds;
         _ambientBuffer = ambientBuffer ?? new RouterRecentAmbientBuffer(clock: _clock);
+    }
+
+    public SingleTrackVoiceCoordinator(
+        ISingleTrackVoiceHost host,
+        Func<VoiceRouterInput, string, CancellationToken, Task<VoiceRouterVerdict>> router,
+        ITelemetrySink? telemetry = null,
+        Func<double>? clock = null,
+        RouterRecentAmbientBuffer? ambientBuffer = null)
+        : this(
+            host,
+            (input, _, _, app, ct) => router(input, app, ct),
+            telemetry,
+            clock,
+            ambientBuffer)
+    {
+        ArgumentNullException.ThrowIfNull(router);
     }
 
     public RouterRecentAmbientBuffer AmbientBuffer => _ambientBuffer;
@@ -794,6 +836,86 @@ public sealed class SingleTrackVoiceCoordinator : IDisposable
                 try { await _host.OnCancelUnconfirmedTurnAsync(cancelEpoch, _disposeCts.Token).ConfigureAwait(false); }
                 catch { }
             });
+        }
+    }
+
+    /// <summary>
+    /// Clears an ignored barge-in utterance's unconfirmed partial from BOTH <see cref="TranscriptFeed"/>
+    /// and <see cref="SingleTrackPlan"/> atomically under <c>_gate</c> (macOS PR #196: preserves all
+    /// other utterances and confirmed segments).
+    /// </summary>
+    public bool DiscardIgnoredBargeInUtterance(string? utteranceId)
+    {
+        if (string.IsNullOrWhiteSpace(utteranceId))
+            return false;
+        string clean = utteranceId.Trim();
+        List<FinalRouteWaiter>? waitersToCancel = null;
+        bool removed;
+        lock (_gate)
+        {
+            if (_disposed)
+                return false;
+            _feed.ClearPartial(clean);
+            removed = _plan.RemoveUnconfirmedSegment(clean);
+            if (string.Equals(_latestTriggerContext?.TriggerUid, clean, StringComparison.Ordinal))
+                _latestTriggerContext = null;
+            for (int i = _pendingFinalWaiters.Count - 1; i >= 0; i--)
+            {
+                if (string.Equals(_pendingFinalWaiters[i].UtteranceId, clean, StringComparison.Ordinal))
+                {
+                    (waitersToCancel ??= []).Add(_pendingFinalWaiters[i]);
+                    _pendingFinalWaiters.RemoveAt(i);
+                }
+            }
+        }
+        if (waitersToCancel is not null)
+            ResolveWaiters(waitersToCancel, null);
+        return removed;
+    }
+
+    /// <summary>
+    /// Atomically applies a verified in-flight voice update (such as a Confirm Gate voice-Final rejection
+    /// or spoken correction) onto the active <see cref="SingleTrackPlan"/> for <paramref name="expectedTurnEpoch"/>
+    /// (called under <c>_turnControlGate -&gt; _voiceCoordinator._gate</c>).
+    /// </summary>
+    public bool TryApplyInFlightRunForEpoch(
+        long expectedTurnEpoch,
+        string text,
+        bool speechConfirmed,
+        IReadOnlyList<string> utteranceIds,
+        IReadOnlyList<SingleTrackPlan.GoalSegment>? segments,
+        long? voiceGeneration,
+        out string updatedGoal,
+        out bool planConfirmed,
+        out bool planDirty)
+    {
+        updatedGoal = string.Empty;
+        planConfirmed = false;
+        planDirty = false;
+        if (expectedTurnEpoch < 0 || string.IsNullOrWhiteSpace(text))
+            return false;
+
+        ulong expectedEpochU = (ulong)expectedTurnEpoch;
+        lock (_gate)
+        {
+            if (_disposed)
+                return false;
+            if (_plan.IsActive && _plan.TurnEpoch != expectedEpochU)
+                return false;
+            if (!_plan.IsActive && expectedTurnEpoch <= _lastClosedOrCompletedEpoch)
+                return false;
+            if (_plan.IsFollowUpClosedForEpoch(expectedEpochU))
+                return false;
+
+            if (!_plan.IsActive)
+                _plan.Begin(text, expectedEpochU, speechConfirmed, utteranceIds, segments, voiceGeneration);
+            else
+                _ = _plan.ApplyInFlightRun(text, speechConfirmed, utteranceIds, segments, voiceGeneration);
+
+            updatedGoal = _plan.ActiveGoal;
+            planConfirmed = _plan.SpeechConfirmed;
+            planDirty = _plan.IsDirty;
+            return updatedGoal.Length > 0;
         }
     }
 
@@ -1230,61 +1352,61 @@ public sealed class SingleTrackVoiceCoordinator : IDisposable
                     break;
                 }
 
-                var routerInput = new VoiceRouterInput(
-                    preHost.State,
-                    activeGoal,
-                    speechConfirmed,
-                    text,
-                    preSpeaker);
+                var routerInput = new VoiceRouterInput(text, preSpeaker);
 
-                // 2. 0ms synchronous deterministic short-circuits (brake_only, active-mode bystander Other,
-                //    ConfirmPending, and Off/Shadow router_disabled fallback) before ANY async router RPC!
+                // 2. 0ms synchronous deterministic short-circuits (CAM++ Active Other->Chat / Overlap->Wait,
+                //    ConfirmPending deterministic gate, and Off/Shadow router_disabled fallback) before ANY async RPC!
+                //    PR #196: Zero voice-side 0ms local braking (no Stop/Redirect classes).
                 VoiceRouterVerdict verdict;
                 bool usedSyncFastPath = true;
-                if (LlamaGemmaDecisionClient.IsPureEmergencyBrake(text))
+                if (preHost.SpeakerAdmissionActive && preSpeaker == LiveSpeakerHint.Other)
                 {
                     verdict = new VoiceRouterVerdict(
-                        SemanticVoiceRouteDecision.Stop,
+                        SemanticVoiceRouteDecision.Chat,
                         new Dictionary<SemanticVoiceRouteDecision, double>
                         {
                             [SemanticVoiceRouteDecision.Wait] = 0.0,
-                            [SemanticVoiceRouteDecision.Ambient] = 0.0,
-                            [SemanticVoiceRouteDecision.Run] = 0.0,
-                            [SemanticVoiceRouteDecision.Redirect] = 0.0,
-                            [SemanticVoiceRouteDecision.Stop] = 1.0
-                        },
-                        0.0,
-                        ShortCircuitedReason: "brake_only");
-                }
-                else if (preHost.SpeakerAdmissionActive && preSpeaker == LiveSpeakerHint.Other)
-                {
-                    verdict = new VoiceRouterVerdict(
-                        SemanticVoiceRouteDecision.Ambient,
-                        new Dictionary<SemanticVoiceRouteDecision, double>
-                        {
-                            [SemanticVoiceRouteDecision.Wait] = 0.0,
-                            [SemanticVoiceRouteDecision.Ambient] = 1.0,
-                            [SemanticVoiceRouteDecision.Run] = 0.0,
-                            [SemanticVoiceRouteDecision.Redirect] = 0.0,
-                            [SemanticVoiceRouteDecision.Stop] = 0.0
+                            [SemanticVoiceRouteDecision.Chat] = 1.0,
+                            [SemanticVoiceRouteDecision.Run] = 0.0
                         },
                         0.0,
                         ShortCircuitedReason: "speaker_other");
                 }
+                else if (preHost.SpeakerAdmissionActive && preSpeaker == LiveSpeakerHint.Overlap)
+                {
+                    verdict = new VoiceRouterVerdict(
+                        SemanticVoiceRouteDecision.Wait,
+                        new Dictionary<SemanticVoiceRouteDecision, double>
+                        {
+                            [SemanticVoiceRouteDecision.Wait] = 1.0,
+                            [SemanticVoiceRouteDecision.Chat] = 0.0,
+                            [SemanticVoiceRouteDecision.Run] = 0.0
+                        },
+                        0.0,
+                        ShortCircuitedReason: "speaker_overlap");
+                }
                 else if (preHost.State == VoiceRouterState.ConfirmPending)
                 {
-                    verdict = CloudDecisionSidecar.DeterministicFallbackRoute(routerInput, reason: "confirm_pending_deterministic");
+                    verdict = CloudDecisionSidecar.DeterministicFallbackRoute(
+                        routerInput,
+                        preHost.State,
+                        speechConfirmed,
+                        reason: "confirm_pending_deterministic");
                 }
                 else if (!preHost.SemanticRouterActive)
                 {
-                    verdict = CloudDecisionSidecar.DeterministicFallbackRoute(routerInput, reason: "router_disabled");
+                    verdict = CloudDecisionSidecar.DeterministicFallbackRoute(
+                        routerInput,
+                        preHost.State,
+                        speechConfirmed,
+                        reason: "router_disabled");
                 }
                 else
                 {
                     usedSyncFastPath = false;
                     try
                     {
-                        verdict = await _router(routerInput, preHost.FrontmostApp, ct).ConfigureAwait(false);
+                        verdict = await _router(routerInput, preHost.State, speechConfirmed, preHost.FrontmostApp, ct).ConfigureAwait(false);
                     }
                     catch (OperationCanceledException)
                     {
@@ -1292,7 +1414,11 @@ public sealed class SingleTrackVoiceCoordinator : IDisposable
                     }
                     catch
                     {
-                        verdict = CloudDecisionSidecar.DeterministicFallbackRoute(routerInput, reason: "router_exception");
+                        verdict = CloudDecisionSidecar.DeterministicFallbackRoute(
+                            routerInput,
+                            preHost.State,
+                            speechConfirmed,
+                            reason: "router_exception");
                     }
                 }
 
@@ -1340,57 +1466,44 @@ public sealed class SingleTrackVoiceCoordinator : IDisposable
                     }
                 }
 
-                // P0 post-await execution safety: if Active speaker admission reclassified ANY participating UID
-                // to Other during async routing, downgrade non-Stop verdict to Ambient so bystander speech NEVER executes!
-                if (postHost.SpeakerAdmissionActive &&
-                    postSpeaker == LiveSpeakerHint.Other &&
-                    verdict.Decision != SemanticVoiceRouteDecision.Stop)
+                // Post-await execution safety: if Active speaker admission reclassified ANY participating UID
+                // to Other or Overlap during async routing, downgrade verdict so bystander/overlap speech NEVER executes!
+                if (postHost.SpeakerAdmissionActive && postSpeaker == LiveSpeakerHint.Other)
                 {
                     verdict = new VoiceRouterVerdict(
-                        SemanticVoiceRouteDecision.Ambient,
+                        SemanticVoiceRouteDecision.Chat,
                         new Dictionary<SemanticVoiceRouteDecision, double>
                         {
                             [SemanticVoiceRouteDecision.Wait] = 0.0,
-                            [SemanticVoiceRouteDecision.Ambient] = 1.0,
-                            [SemanticVoiceRouteDecision.Run] = 0.0,
-                            [SemanticVoiceRouteDecision.Redirect] = 0.0,
-                            [SemanticVoiceRouteDecision.Stop] = 0.0
+                            [SemanticVoiceRouteDecision.Chat] = 1.0,
+                            [SemanticVoiceRouteDecision.Run] = 0.0
                         },
                         verdict.LatencyMs,
                         ShortCircuitedReason: "speaker_other_post_await");
                 }
-
-                // 4. Unconditional epoch & review staleness guards across ALL verdicts!
-                if (postHost.TurnEpoch != preHost.TurnEpoch)
+                else if (postHost.SpeakerAdmissionActive && postSpeaker == LiveSpeakerHint.Overlap)
                 {
-                    if (verdict.Decision == SemanticVoiceRouteDecision.Stop)
-                    {
-                        bool hasRemainingAfterRetire = false;
-                        List<FinalRouteWaiter> staleStopWaiters;
-                        lock (_gate)
+                    verdict = new VoiceRouterVerdict(
+                        SemanticVoiceRouteDecision.Wait,
+                        new Dictionary<SemanticVoiceRouteDecision, double>
                         {
-                            if (_disposed || _drainGeneration != startGeneration)
-                                return;
-                            _feed.ConsumeMatchingKeys(snapshotSegmentKeys, new HashSet<string>(uids, StringComparer.Ordinal));
-                            staleStopWaiters = DetachWaitersUpToLocked(revision);
-                            hasRemainingAfterRetire = !_feed.IsEmpty;
-                        }
-                        ResolveWaiters(staleStopWaiters, null);
-                        if (hasRemainingAfterRetire)
-                            continue;
-                        break;
-                    }
-                    continue;
+                            [SemanticVoiceRouteDecision.Wait] = 1.0,
+                            [SemanticVoiceRouteDecision.Chat] = 0.0,
+                            [SemanticVoiceRouteDecision.Run] = 0.0
+                        },
+                        verdict.LatencyMs,
+                        ShortCircuitedReason: "speaker_overlap_post_await");
                 }
+
+                // 4. Unconditional epoch, state, & review staleness guards across ALL 3 verdicts!
+                if (postHost.TurnEpoch != preHost.TurnEpoch || postHost.State != preHost.State)
+                    continue;
 
                 if (preHost.State == VoiceRouterState.ConfirmPending &&
-                    (postHost.State != VoiceRouterState.ConfirmPending || postHost.ActiveReviewId != preHost.ActiveReviewId))
+                    postHost.ActiveReviewId != preHost.ActiveReviewId)
                 {
                     continue;
                 }
-
-                if (verdict.Decision != SemanticVoiceRouteDecision.Stop && postHost.State != preHost.State)
-                    continue;
 
                 // 5. Single atomic _gate critical section verifying _feed.Revision, frozen PreflightTurnEpoch,
                 //    AcceptingFollowUp closing window, AND committing state!
@@ -1404,7 +1517,6 @@ public sealed class SingleTrackVoiceCoordinator : IDisposable
                 TranscriptFeed.ConsumedSnapshot consumed = default;
                 List<FinalRouteWaiter> settledWaiters = [];
                 bool runConfirmPending = false;
-                bool redirectConfirmPending = false;
                 bool runFromIdle = false;
                 bool transactionalIdleRun = false;
                 bool inFlightGoalChanged = false;
@@ -1413,17 +1525,14 @@ public sealed class SingleTrackVoiceCoordinator : IDisposable
                 bool inFlightGoalConfirmed = false;
                 IReadOnlyList<string> inFlightGoalUids = [];
                 IReadOnlyList<string> consumedInFlightUids = [];
-                bool cancelPartialRedirect = false;
-                bool dispatchConfirmedRedirect = false;
-                bool dispatchStop = false;
-                bool dispatchAmbient = false;
+                bool dispatchChat = false;
 
                 lock (_gate)
                 {
                     if (_disposed || _drainGeneration != startGeneration)
                         return;
 
-                    // P1 #2: Reject stale Final whose frozen PreflightTurnEpoch no longer matches postHost.TurnEpoch
+                    // Reject stale Final whose frozen PreflightTurnEpoch no longer matches postHost.TurnEpoch
                     // BEFORE consuming or mutating Turn B's _plan (preserving exact same-UID unconfirmed partial confirmation!).
                     bool isSameUidUnconfirmedConfirm =
                         _plan.IsActive &&
@@ -1431,8 +1540,7 @@ public sealed class SingleTrackVoiceCoordinator : IDisposable
                         _plan.TurnEpoch == (ulong)Math.Max(0, postHost.TurnEpoch) &&
                         !string.IsNullOrEmpty(activeUid) &&
                         _plan.UtteranceIds.Contains(activeUid, StringComparer.Ordinal);
-                    if (verdict.Decision != SemanticVoiceRouteDecision.Stop &&
-                        triggerCtx?.PreflightTurnEpoch is { } frozenEp &&
+                    if (triggerCtx?.PreflightTurnEpoch is { } frozenEp &&
                         postHost.TurnEpoch != frozenEp &&
                         !isSameUidUnconfirmedConfirm)
                     {
@@ -1442,7 +1550,7 @@ public sealed class SingleTrackVoiceCoordinator : IDisposable
                         settledWaiters = DetachWaitersUpToLocked(revision);
                         staleFrozenEpoch = true;
                     }
-                    else if (verdict.Decision != SemanticVoiceRouteDecision.Stop && _feed.Revision != revision)
+                    else if (_feed.Revision != revision)
                     {
                         staleRevision = true;
                     }
@@ -1459,7 +1567,7 @@ public sealed class SingleTrackVoiceCoordinator : IDisposable
                                 shouldReturn = !_drainNeedsRepass && _feed.Revision == revision;
                                 break;
 
-                            case SemanticVoiceRouteDecision.Ambient:
+                            case SemanticVoiceRouteDecision.Chat:
                                 consumed = _feed.ConsumeAll();
                                 _latestTriggerContext = null;
                                 settledWaiters = DetachWaitersUpToLocked(revision);
@@ -1468,69 +1576,7 @@ public sealed class SingleTrackVoiceCoordinator : IDisposable
                                     string? ambientUid = consumed.UtteranceIds.Count > 0 ? consumed.UtteranceIds[^1] : null;
                                     _ambientBuffer.Append(consumed.Text, postSpeaker, _clock(), ambientUid);
                                 }
-                                dispatchAmbient = true;
-                                break;
-
-                            case SemanticVoiceRouteDecision.Stop:
-                                _feed.ConsumeMatchingKeys(snapshotSegmentKeys, new HashSet<string>(uids, StringComparer.Ordinal));
-                                if (_feed.IsEmpty)
-                                    _latestTriggerContext = null;
-                                _plan.ClearGoal();
-                                settledWaiters = DetachWaitersUpToLocked(revision);
-                                reDrainAfterAction = !_feed.IsEmpty;
-                                dispatchStop = true;
-                                break;
-
-                            case SemanticVoiceRouteDecision.Redirect:
-                                if (postHost.State == VoiceRouterState.ConfirmPending)
-                                {
-                                    if (!speechConfirmed)
-                                    {
-                                        _feed.MarkEvaluated(revision);
-                                        settledWaiters = DetachWaitersUpToLocked(revision);
-                                        shouldReturn = !_drainNeedsRepass && _feed.Revision == revision;
-                                    }
-                                    else
-                                    {
-                                        consumed = _feed.ConsumeAll();
-                                        _latestTriggerContext = null;
-                                        settledWaiters = DetachWaitersUpToLocked(revision);
-                                        redirectConfirmPending = true;
-                                    }
-                                }
-                                else if (!speechConfirmed)
-                                {
-                                    _ = _feed.ConsumeAll();
-                                    _latestTriggerContext = null;
-                                    _plan.ClearGoal();
-                                    settledWaiters = DetachWaitersUpToLocked(revision);
-                                    cancelPartialRedirect = true;
-                                }
-                                else
-                                {
-                                    if (postHost.State == VoiceRouterState.Running)
-                                    {
-                                        consumed = _feed.ConsumeAll();
-                                        _latestTriggerContext = null;
-                                        settledWaiters = DetachWaitersUpToLocked(revision);
-                                        // Do NOT overwrite _plan.Begin before host verifies ownership & adopts steering/turn!
-                                        dispatchConfirmedRedirect = true;
-                                    }
-                                    else if (_host.UsesTransactionalIdleAdoption)
-                                    {
-                                        consumed = _feed.PeekAllSnapshot();
-                                        runFromIdle = true;
-                                        transactionalIdleRun = true;
-                                    }
-                                    else
-                                    {
-                                        consumed = _feed.ConsumeAll();
-                                        _latestTriggerContext = null;
-                                        settledWaiters = DetachWaitersUpToLocked(revision);
-                                        _plan.Begin(consumed.Text, (ulong)Math.Max(0, postHost.TurnEpoch + 1), consumed.SpeechConfirmed, consumed.UtteranceIds, consumed.Segments);
-                                        runFromIdle = true;
-                                    }
-                                }
+                                dispatchChat = true;
                                 break;
 
                             case SemanticVoiceRouteDecision.Run:
@@ -1552,9 +1598,6 @@ public sealed class SingleTrackVoiceCoordinator : IDisposable
                                 }
                                 else if (postHost.State == VoiceRouterState.Running)
                                 {
-                                    // R3 P1 #2: Guard BOTH in-progress terminal close (_plan.FollowUpClosed) AND already-completed
-                                    // turns where NotifyActiveTurnCompleted already cleared _plan.IsActive (tracked monotonically
-                                    // via _lastClosedOrCompletedEpoch) — NEVER recreate a dead plan or swallow B!
                                     ulong liveEpochU = (ulong)Math.Max(0, postHost.TurnEpoch);
                                     bool planCompletedOrAdvanced =
                                         (_plan.IsActive && _plan.TurnEpoch != liveEpochU) ||
@@ -1601,8 +1644,6 @@ public sealed class SingleTrackVoiceCoordinator : IDisposable
                                     }
                                     else if (_host.UsesTransactionalIdleAdoption)
                                     {
-                                        // R2 P1 #6: Transactional Idle.Run — NEVER consume _feed or pre-bind _plan
-                                        // until StartRunFromIdleAsync actually adopts the turn!
                                         consumed = _feed.PeekAllSnapshot();
                                         runFromIdle = true;
                                         transactionalIdleRun = true;
@@ -1649,7 +1690,7 @@ public sealed class SingleTrackVoiceCoordinator : IDisposable
                     "voice.router_decision",
                     0,
                     VoiceTelemetryPrivacy.BuildRouterDecisionFields(
-                        telemetryInput, verdict, allowTelemetryPreview, activeUid, postHost.TurnEpoch));
+                        telemetryInput, postHost.State, speechConfirmed, verdict, allowTelemetryPreview, activeUid, postHost.TurnEpoch));
 
                 if (shouldReturn)
                 {
@@ -1661,50 +1702,41 @@ public sealed class SingleTrackVoiceCoordinator : IDisposable
 
                 // 6. Execute host effects strictly OUTSIDE _gate, settling Final waiters immediately on adoption!
                 Task<AgentTurnReport?>? adoptedTurnTask = null;
-                if (dispatchAmbient)
+                if (dispatchChat)
                 {
                     await _host.OnAmbientConsumedAsync(consumed.Text, postSpeaker, consumed.SpeechConfirmed, triggerCtx, ct).ConfigureAwait(false);
                 }
-                else if (dispatchStop)
-                {
-                    await _host.OnStopWithTriggerAsync(preHost.State, preHost.TurnEpoch, preHost.ActiveReviewId, uids, speechConfirmed, triggerCtx, ct).ConfigureAwait(false);
-                }
-                else if (cancelPartialRedirect)
-                {
-                    await _host.OnCancelPartialRedirectAsync(preHost.TurnEpoch, ct).ConfigureAwait(false);
-                }
-                else if (redirectConfirmPending && postHost.ActiveReviewId is { } redirectRevId)
-                {
-                    adoptedTurnTask = await _host.OnConfirmPendingRedirectAsync(
-                        consumed.Text, consumed.UtteranceIds, consumed.Segments, preHost.TurnEpoch, redirectRevId, triggerCtx, ct).ConfigureAwait(false);
-                }
-                else if (dispatchConfirmedRedirect)
-                {
-                    adoptedTurnTask = await _host.StartRedirectConfirmedAsync(
-                        consumed.Text, consumed.UtteranceIds, consumed.Segments, preHost.TurnEpoch, verdict.IsFallback, triggerCtx, ct).ConfigureAwait(false);
-                }
                 else if (runConfirmPending)
                 {
-                    ActionReviewVoiceMatch reviewMatch = ActionReviewVoiceMatcher.EvaluateFinalTranscript(consumed.Text);
-                    if (reviewMatch.Kind == ActionReviewVoiceOutcomeKind.None && postHost.ActiveReviewId is { } corrRevId)
+                    if (postHost.ActiveReviewId is { } activeRevId && consumed.SpeechConfirmed)
                     {
-                        adoptedTurnTask = await _host.OnConfirmPendingRedirectAsync(
-                            consumed.Text, consumed.UtteranceIds, consumed.Segments, preHost.TurnEpoch, corrRevId, triggerCtx, ct).ConfigureAwait(false);
-                    }
-                    else if (postHost.ActiveReviewId is { } activeRevId && consumed.SpeechConfirmed)
-                    {
+                        ActionReviewVoiceMatch reviewMatch = ActionReviewVoiceMatcher.EvaluateFinalTranscript(consumed.Text);
                         string? singleUid = consumed.UtteranceIds.Count == 1 ? consumed.UtteranceIds[0] : null;
                         bool onsetMatches = !string.IsNullOrEmpty(singleUid) &&
                                             string.Equals(singleUid, postHost.ReviewOnsetUtteranceId, StringComparison.Ordinal) &&
-                                            (triggerCtx?.OnsetReviewId is null || triggerCtx.OnsetReviewId == activeRevId);
-                        if (reviewMatch.Kind == ActionReviewVoiceOutcomeKind.Cancel || onsetMatches)
+                                            triggerCtx?.OnsetReviewId == activeRevId;
+                        if (onsetMatches)
                         {
-                            await _host.OnConfirmPendingFinalWithTriggerAsync(
-                                consumed.Text, singleUid ?? activeUid, activeRevId, reviewMatch, triggerCtx, ct).ConfigureAwait(false);
+                            adoptedTurnTask = await _host.OnConfirmPendingVoiceRunAsync(
+                                consumed.Text,
+                                consumed.UtteranceIds,
+                                consumed.Segments,
+                                preHost.TurnEpoch,
+                                activeRevId,
+                                reviewMatch,
+                                triggerCtx,
+                                ct).ConfigureAwait(false);
                         }
                         else
                         {
-                            // P1 #5: Unaccepted confirm-pending Final MUST still release its voice hold!
+                            if (reviewMatch.Kind == ActionReviewVoiceOutcomeKind.Cancel)
+                            {
+                                _telemetry.RecordEvent("action_review.voice_cancel_rejected_onset_mismatch", 0, new Dictionary<string, object?>
+                                {
+                                    ["review_id"] = activeRevId.ToString(),
+                                    ["onset_review_id"] = triggerCtx?.OnsetReviewId?.ToString() ?? "none"
+                                });
+                            }
                             _host.OnStaleTriggerDiscarded(consumed.UtteranceIds, triggerCtx);
                         }
                     }
@@ -1725,8 +1757,6 @@ public sealed class SingleTrackVoiceCoordinator : IDisposable
                             {
                                 if (adoptedTurnTask is not null || consumed.SpeechConfirmed)
                                 {
-                                    // Consume ONLY the exact adopted segments (key + text + SpeechConfirmed) so a concurrent
-                                    // same-UID Final confirmation/revision or younger utterance stays 100% intact for re-drain!
                                     _feed.ConsumeAdoptedSnapshot(revision, snapshotSegmentKeys, consumed.Segments);
                                     if (_feed.IsEmpty)
                                         _latestTriggerContext = null;
@@ -1735,9 +1765,6 @@ public sealed class SingleTrackVoiceCoordinator : IDisposable
                                 }
                                 else
                                 {
-                                    // Unconfirmed partial rejected late (e.g. IsTextComposing flipped true after postHost):
-                                    // _plan was never pre-bound, _feed keeps earlier Wait segments intact, and if mute
-                                    // occurred in the gap, RetireAllWorkAndReset already bumped _drainGeneration and cleared _feed!
                                     _feed.MarkEvaluated(revision);
                                     settledWaiters = DetachWaitersUpToLocked(revision);
                                 }
@@ -1752,18 +1779,8 @@ public sealed class SingleTrackVoiceCoordinator : IDisposable
 
                 ResolveWaiters(settledWaiters, adoptedTurnTask);
 
-                if (dispatchStop && reDrainAfterAction)
+                if (reDrainAfterAction)
                     continue;
-                if (cancelPartialRedirect)
-                {
-                    lock (_gate)
-                    {
-                        if (_disposed || _drainGeneration != startGeneration)
-                            return;
-                        if (!_drainNeedsRepass && _feed.Revision == revision)
-                            return;
-                    }
-                }
 
                 lock (_gate)
                 {

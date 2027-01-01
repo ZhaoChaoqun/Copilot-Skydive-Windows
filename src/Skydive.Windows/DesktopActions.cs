@@ -2520,6 +2520,7 @@ public sealed class DesktopActions
         return k switch
         {
             "return" or "enter" => Set("return", 0x0D, false, out spec),
+            "kp_enter" or "keypad_enter" or "numpadenter" => Set("kp_enter", 0x0D, true, out spec),
             "tab" => Set("tab", 0x09, false, out spec),
             "escape" or "esc" => Set("escape", 0x1B, false, out spec),
             "backspace" or "back" => Set("backspace", 0x08, false, out spec),

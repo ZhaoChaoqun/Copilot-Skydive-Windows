@@ -368,6 +368,7 @@ public sealed partial class AgentSession
         IReadOnlyList<string> prevUids = _voiceCoordinator.RetireAllWorkAndReset(clearCompletedAnchor: true, clearAmbient: false);
         MarkUtterancesResolved(prevUids);
         ClearPrefetchedFrame();
+        ClearSpeechStartReviewBindings();
         lock (_voiceStateGate)
         {
             AdvanceVoiceGeneration();
@@ -678,23 +679,15 @@ public sealed partial class AgentSession
         }
         if (onset is null)
             return true;
-        if (onset.Held && (IsVoiceCommandAdmitted(uid) ||
-            (final && MatchPartialBrake(uid, uid, consume: false))))
+        if (onset.Held && IsVoiceCommandAdmitted(uid))
             return false;
 
-        bool brake = CreateVoiceRouter().Policy.AllowsBasePeak(metrics?.PeakRms) &&
-            (ActiveTurnBargeInGuard.IsStandaloneBrake(text) || VoiceRouter.ClassifySteering(text) == SteeringFragment.Redirect);
-        if (!final && !brake)
-            return true;
-        long? brakingEpoch = brake ? RevokePermitAndDetachBrakingHold(uid,
-                () => Volatile.Read(ref _voiceSessionGeneration) == generation && !IsVoiceMutedNow &&
-                      (entryStillValid is null || entryStillValid()) && OwnsOnsetLocked(onset) &&
-                      _activeTurn is not null) : null;
-        MarkUtteranceResolved(uid);
-        if (brakingEpoch is { } epoch)
-            _ = InterruptInternalAsync("voice_ptt_brake", discardSpeechHolds: false, expectedTurnEpoch: epoch);
-        else
+        // PR #196: Unpressed PTT speech is strictly dropped (zero voice-side 0ms braking, zero cloud/LLM leakage).
+        if (final)
+        {
+            MarkUtteranceResolved(uid);
             ReleaseVoiceHold(uid);
+        }
         return true;
     }
 
@@ -709,8 +702,6 @@ public sealed partial class AgentSession
         long? onsetBusyTurnEpoch = null;
 
         string? incomingCleanUid = string.IsNullOrWhiteSpace(utteranceId) ? null : utteranceId.Trim();
-        // PR #120: Clear one-shot anonymous partial brake immediately on a new onset while preserving
-        // UID/itemId-keyed pending partial-brake revisions across newer speech onsets.
         lock (_voiceStateGate)
         {
             if (!_voiceSessionActive || _voiceMuted || IsUtteranceResolved(incomingCleanUid))
@@ -727,9 +718,11 @@ public sealed partial class AgentSession
                     if (!_voiceUtteranceLedger.Insert(incomingCleanUid, VoiceUtteranceFlags.OnsetBound,
                             new PushToTalkOnset(pushToTalkHeld, TurnEpoch, null)))
                         return null;
-                    if (_activeTurn is not null)
+                    if (pushToTalkHeld && _activeTurn is not null)
                         pttBusyEpoch = TurnEpoch;
                 }
+                if (!pushToTalkHeld)
+                    return null;
                 if (pttBusyEpoch is { } pttEpoch)
                 {
                     HoldVoiceCommit(
@@ -738,10 +731,8 @@ public sealed partial class AgentSession
                         requireVoiceSessionActive: true,
                         expectedVoiceGeneration: onsetVoiceGen,
                         expectedTurnEpoch: pttEpoch,
-                        recordFollowUpSpeech: pushToTalkHeld);
+                        recordFollowUpSpeech: true);
                 }
-                if (!pushToTalkHeld)
-                    return null;
             }
             _hasAnonymousPartialBrake = false;
             watchdogToCancel = DetachSpeechStoppedWatchdogLocked();
@@ -1025,59 +1016,18 @@ public sealed partial class AgentSession
         }
         if (visibleReview is not null)
         {
-            if (CreateVoiceRouter().Policy.AllowsBasePeak(utteranceMetrics?.PeakRms) &&
-                ActionReviewVoiceMatcher.ShouldCancelOnPartial(trimmed))
-            {
-                LiveSpeakerHint partialSpeaker = ResolveLiveSpeakerHintForTelemetry(effectiveUid);
-                var partialInput = new VoiceRouterInput(
-                    VoiceRouterState.ConfirmPending,
-                    _voiceCoordinator.ActivePlanGoal,
-                    SpeechConfirmed: false,
-                    Text: trimmed,
-                    LiveSpeaker: partialSpeaker);
-                var cancelVerdict = new VoiceRouterVerdict(
-                    SemanticVoiceRouteDecision.Stop,
-                    new Dictionary<SemanticVoiceRouteDecision, double>
-                    {
-                        [SemanticVoiceRouteDecision.Wait] = 0.0,
-                        [SemanticVoiceRouteDecision.Ambient] = 0.0,
-                        [SemanticVoiceRouteDecision.Run] = 0.0,
-                        [SemanticVoiceRouteDecision.Redirect] = 0.0,
-                        [SemanticVoiceRouteDecision.Stop] = 1.0
-                    },
-                    0.0,
-                    ShortCircuitedReason: "confirm_partial_cancel");
-                _telemetry.RecordEvent(
-                    "voice.router_decision",
-                    Snapshot.TurnId,
-                    VoiceTelemetryPrivacy.BuildRouterDecisionFields(
-                        partialInput, cancelVerdict, _telemetry.KeepText, effectiveUid, currentEpoch));
-                lock (_turnControlGate)
-                {
-                    if (_activeTurn is { } turn && ReferenceEquals(turn.Review, visibleReview))
-                    {
-                        if (!visibleReview.Choice.TrySetResult(ActionReviewStatus.Cancelled))
-                            visibleReview.Invalidated = true;
-                    }
-                }
-                long? revoked = RevokePermitAndDetachBrakingHold(effectiveUid, expectedTurnEpoch: currentEpoch);
-                if (revoked is { } validEpoch)
-                    _ = InterruptInternalAsync("partial_voice_cancel", discardSpeechHolds: false, expectedTurnEpoch: validEpoch);
-            }
+            // PR #196: Confirm Gate NEVER approves or dismisses on unconfirmed partials (wait for authoritative Final).
             return;
         }
 
         if (HasActiveTurn)
         {
-            CheckPartialBrake(trimmed, utteranceMetrics, uid: normalizedItemId, itemId: normalizedItemId);
             if (alreadyStopped)
             {
-                if (!MatchPartialBrake(normalizedItemId, normalizedItemId, consume: false))
-                    _ = _voiceCoordinator.UpdatePostStopPartialRevision(trimmed, normalizedItemId!);
+                _ = _voiceCoordinator.UpdatePostStopPartialRevision(trimmed, normalizedItemId!);
                 return;
             }
-            if (!MatchPartialBrake(normalizedItemId, normalizedItemId, consume: false) &&
-                CreateVoiceRouter().Policy.AllowsBasePeak(utteranceMetrics?.PeakRms) &&
+            if (CreateVoiceRouter().Policy.AllowsBasePeak(utteranceMetrics?.PeakRms) &&
                 IsSemanticVoiceRouterActive)
             {
                 var partialTrigger = new VoiceRouteTriggerContext(
@@ -1165,14 +1115,7 @@ public sealed partial class AgentSession
         }
 
         if (HasActiveTurn)
-        {
-            bool activeAndUnmuted;
-            lock (_voiceStateGate)
-                activeAndUnmuted = _voiceSessionActive && !_voiceMuted;
-            if (activeAndUnmuted)
-                CheckPartialBrake(text, utteranceMetrics, uid: normalizedItemId, itemId: normalizedItemId);
             return;
-        }
 
         lock (_voiceStateGate)
         {
@@ -1788,17 +1731,6 @@ public sealed partial class AgentSession
         string trimmedForAdmission = text.Trim();
         if (trimmedForAdmission.Length > 0 && !alreadyResolvedOrCancelledForAdmission)
         {
-            // PR #190 P0: Synchronously hard-revoke ExecutionPermit on BrakeOnly / BrakeAndSteer Finals
-            // BEFORE awaiting 40 ms speaker admission so queued Enter/Send can NEVER fire during admission!
-            _ = TryPreflightSyncBrakeRevoke(
-                trimmedForAdmission,
-                utteranceMetrics,
-                normalizedItemId,
-                normalizedItemId,
-                EffectiveEntryStillValid,
-                expectedTurnEpoch: initialRouteEpoch,
-                isPartial: false);
-
             // P1 #8 + R6 P1 #1a: Atomically claim UID AND snapshot Mode + Epoch + Token inside ONE _voiceAdmissionGate lock!
             (bool claimed, SpeakerAdmissionRuntimeMode claimedMode, long claimedEpoch, CancellationToken claimedToken) =
                 TryClaimUtteranceAndCaptureAdmissionModeEpoch(normalizedItemId);
@@ -1814,40 +1746,17 @@ public sealed partial class AgentSession
                 ct: ct,
                 preCapturedAdmission: (claimedMode, claimedEpoch, claimedToken)).ConfigureAwait(false);
             if (!EffectiveEntryStillValid())
-            {
-                if (TryRevokePreflightSteeringBrake(normalizedItemId) is { } invalidRevoked)
-                    await InterruptInternalAsync("voice_brake", discardSpeechHolds: false, expectedTurnEpoch: invalidRevoked).ConfigureAwait(false);
                 return null;
-            }
 
             if (!admission.ShouldProceed && !admission.BypassAsTerminal)
             {
-                // Preserve the original brakedTurnEpoch if this Final matched an earlier PartialBrake or Final preflight
-                // revoke so a late revised Final can NEVER revoke a newer replacement turn or wipe its deferred chain!
-                bool matchedPartialBrake = MatchPartialBrake(
-                    normalizedItemId, normalizedItemId, consume: true, out long partialBrakedEpoch,
-                    maxEpoch: initialRouteEpoch, minEpoch: Math.Max(0, initialRouteEpoch - 1));
-                bool matchedPreflightBrake = TryConsumePreflightFinalBrake(normalizedItemId, out long admPreflightEpoch, requiredEpoch: preflightTurnEpoch);
-                long? steeringGateRevokedEpoch = TryRevokePreflightSteeringBrake(normalizedItemId);
-
                 bool matchesForeground = false;
                 bool ownsForegroundWatchdog = false;
                 bool activeVoiceNow = false;
                 bool mutedNow = false;
-                bool epochStillMatches = false;
                 ulong postDetachWatchdogGen = initialWatchdogGen;
-                long targetBrakeEpoch = matchedPartialBrake
-                    ? partialBrakedEpoch
-                    : matchedPreflightBrake
-                        ? admPreflightEpoch
-                        : steeringGateRevokedEpoch ?? initialRouteEpoch;
                 CancellationTokenSource? suppressedWatchdog = null;
-                List<string>? retiredForBrake = null;
 
-                bool effectiveBrakeOnly = admission.BrakeOnly || matchedPreflightBrake || steeringGateRevokedEpoch.HasValue;
-                // Evaluate foreground ownership, watchdog detachment, AND compound-brake predecessor retirement
-                // atomically in ONE single _voiceStateGate (-> _turnControlGate) critical section so no successor
-                // B/C can interleave between foreground ownership check and RetireThroughDecisionBrakeLocked!
                 lock (_voiceStateGate)
                 {
                     if (normalizedItemId is not null)
@@ -1873,84 +1782,8 @@ public sealed partial class AgentSession
                     }
                     activeVoiceNow = _voiceSessionActive;
                     mutedNow = _voiceMuted;
-
-                    if (effectiveBrakeOnly)
-                    {
-                        lock (_turnControlGate)
-                        {
-                            epochStillMatches = TurnEpoch == targetBrakeEpoch;
-                            bool inOrderChain = normalizedItemId is not null && _preemptedUtteranceOrder.Contains(normalizedItemId);
-                            if (epochStillMatches && (ownsForegroundWatchdog || inOrderChain))
-                            {
-                                retiredForBrake = [];
-                                List<string>? beforeBufferedUids = _unactedVoiceBuffer.IsEmpty
-                                    ? null
-                                    : _unactedVoiceBuffer.Entries
-                                        .Where(static e => !string.IsNullOrEmpty(e.UtteranceId))
-                                        .Select(static e => e.UtteranceId!)
-                                        .ToList();
-
-                                _ = RetireThroughDecisionBrakeLocked(ownsForegroundWatchdog ? null : normalizedItemId, retiredForBrake);
-                                _hasDeferredPreemptedVoiceFragments = !_unactedVoiceBuffer.IsEmpty;
-
-                                foreach (string predUid in retiredForBrake)
-                                    RecordStoppedOrSupersededUtteranceIdLocked(predUid);
-
-                                if (beforeBufferedUids is not null)
-                                {
-                                    foreach (string bufUid in beforeBufferedUids)
-                                    {
-                                        if (!_unactedVoiceBuffer.Entries.Any(e => string.Equals(e.UtteranceId, bufUid, StringComparison.Ordinal)))
-                                        {
-                                            MarkUtteranceResolved(bufUid);
-                                            RecordStoppedOrSupersededUtteranceIdLocked(bufUid);
-                                            retiredForBrake.Add(bufUid);
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
                 }
                 TryCancel(suppressedWatchdog);
-
-                // Compound urgent brake from a suppressed non-owner (e.g. "别发，改给玉林"):
-                // predecessor retirement already happened atomically above; now brake active turn or reset HUD
-                // strictly when this utterance still owns postDetachWatchdogGen and TurnEpoch == targetBrakeEpoch!
-                if (effectiveBrakeOnly)
-                {
-                    if (HasActiveTurn)
-                    {
-                        long? brakingEpoch = RevokePermitAndDetachBrakingHold(
-                            normalizedItemId,
-                            EffectiveEntryStillValid,
-                            expectedTurnEpoch: targetBrakeEpoch);
-                        if (brakingEpoch is { } validEpoch)
-                            await InterruptInternalAsync("voice_brake", discardSpeechHolds: false, expectedTurnEpoch: validEpoch).ConfigureAwait(false);
-                        else
-                            ReleaseVoiceHold(normalizedItemId);
-                    }
-                    else
-                    {
-                        ReleaseVoiceHold(normalizedItemId);
-                        if (epochStillMatches && ownsForegroundWatchdog &&
-                            Volatile.Read(ref _speechStoppedWatchdogGeneration) == postDetachWatchdogGen &&
-                            TurnEpoch == targetBrakeEpoch)
-                        {
-                            ClearPrefetchedFrame(preserveVisualWarmup: true);
-                            _transcriptFeedback.Clear();
-                            UpdateSnapshot(s => s with
-                            {
-                                State = activeVoiceNow ? AgentSessionState.Listening : AgentSessionState.Idle,
-                                StatusText = activeVoiceNow ? (mutedNow ? "已静音" : "正在聆听…") : "Ready",
-                                LiveTranscript = string.Empty,
-                                VoiceActive = activeVoiceNow
-                            });
-                        }
-                    }
-                    return null;
-                }
-
                 ReleaseVoiceHold(normalizedItemId);
                 if (normalizedItemId is not null)
                     _voiceCoordinator.RetireUtterance(normalizedItemId);
@@ -1978,151 +1811,6 @@ public sealed partial class AgentSession
                 }
                 return null;
             }
-        }
-
-        // 0b. P0 #2 + P1 #4: Consume any Final preflight brake recorded BEFORE Task.Run / admission await!
-        //     - If a newer replacement turn B already started (TurnEpoch != preflightBrakedEpoch), retire this stale
-        //       Final cleanly without steering, merging, or preempting turn B!
-        //     - If this Final is a pure BrakeOnly (even when turn A already finished unwinding to Idle!), finalize
-        //       locally via InterruptInternalAsync(expectedTurnEpoch: preflightBrakedEpoch) and NEVER submit to Idle!
-        if (TryConsumePreflightFinalBrake(normalizedItemId, out long preflightBrakedEpoch, requiredEpoch: preflightTurnEpoch))
-        {
-            if (TurnEpoch != preflightBrakedEpoch && HasActiveTurn)
-            {
-                ClearPendingVoiceAdmissionForUid(normalizedItemId);
-                if (normalizedItemId is not null)
-                    MarkUtteranceResolved(normalizedItemId);
-                ReleaseVoiceHold(normalizedItemId);
-                return null;
-            }
-
-            if (VoiceBrakeClassifier.ClassifyBrakeIntent(trimmedForAdmission).Kind == VoiceBrakeIntentKind.BrakeOnly)
-            {
-                ClearPendingVoiceAdmissionForUid(normalizedItemId);
-                if (normalizedItemId is not null)
-                    MarkUtteranceResolved(normalizedItemId);
-                ReleaseVoiceHold(normalizedItemId);
-                if (TurnEpoch == preflightBrakedEpoch)
-                    await InterruptInternalAsync("voice_brake", discardSpeechHolds: false, expectedTurnEpoch: preflightBrakedEpoch).ConfigureAwait(false);
-                return null;
-            }
-
-            // Admitted compound BrakeAndSteer Final whose active turn was synchronously preflight-revoked:
-            // re-anchor initialRouteEpoch strictly to preflightBrakedEpoch and let Step 4 / Idle submit ONCE!
-            initialRouteEpoch = preflightBrakedEpoch;
-        }
-
-        // 0. PR #120 + PR #129 R6 P1 #2 + PR #190 P0 #2/#4: Partial-brake revised-Final promotion (must run BEFORE
-        // cancelled/superseded filtering!). Bind the exact brakedTurnEpoch bounded by [initialRouteEpoch - 1, initialRouteEpoch]
-        // so a stale anonymous Final for turn A can NEVER steal turn B's anonymous partial brake!
-        if (MatchPartialBrake(
-                normalizedItemId, normalizedItemId, consume: true, out long brakedTurnEpoch,
-                maxEpoch: initialRouteEpoch, minEpoch: Math.Max(0, initialRouteEpoch - 1)))
-        {
-            if (normalizedItemId is not null)
-            {
-                MarkUtteranceResolved(normalizedItemId);
-                lock (_voiceStateGate)
-                    RecordStoppedOrSupersededUtteranceIdLocked(normalizedItemId);
-                ReleaseVoiceHold(normalizedItemId);
-            }
-
-            string revisedTrimmed = text.Trim();
-            bool mutedNow;
-            bool newerSpeechActive;
-            lock (_voiceStateGate)
-            {
-                mutedNow = _voiceMuted;
-                newerSpeechActive = (_voiceUtteranceActive || _awaitingVoiceUtteranceFinal) &&
-                                    normalizedItemId is not null &&
-                                    !string.IsNullOrEmpty(_activeVoiceTelemetryUtteranceId) &&
-                                    !string.Equals(normalizedItemId, _activeVoiceTelemetryUtteranceId, StringComparison.Ordinal);
-            }
-
-            if (revisedTrimmed.Length > 0 && !mutedNow)
-            {
-                var router = CreateVoiceRouter();
-                if (HasActiveTurn)
-                {
-                    bool RevisedEntryStillValid() =>
-                        EffectiveEntryStillValid() && CanRevisedBrakeFinalProceedLocked(brakedTurnEpoch);
-
-                    bool unacted;
-                    lock (_turnControlGate)
-                        unacted = IsActiveTurnUnactedVoiceLocked(_activeTurn);
-                    VoiceRouteDecision route = router.Route(revisedTrimmed, utteranceMetrics, unacted);
-                    if (route.Kind == VoiceRouteDecisionKind.Steer)
-                    {
-                        string revisedUid = normalizedItemId ?? _telemetry.AllocateUtteranceId();
-                        (string? revisedHeader, Func<string?>? revisedAmbient) = PrepareVoiceAdmissionForTurn(normalizedItemId, consume: false);
-                        if (EnqueueSteering(revisedTrimmed, revisedUid, RevisedEntryStillValid,
-                                expectedTurnEpoch: brakedTurnEpoch,
-                                voiceAdmissionHeader: revisedHeader,
-                                ephemeralAmbientProvider: revisedAmbient))
-                        {
-                            ClearPendingVoiceAdmissionForUid(normalizedItemId);
-                            return null;
-                        }
-                        return await SubmitTurnCoreAsync(
-                            revisedTrimmed,
-                            fromVoice: true,
-                            ct,
-                            forceFreshCapture: false,
-                            voiceUtteranceId: normalizedItemId,
-                            allowCompoundRedirect: true,
-                            entryStillValid: RevisedEntryStillValid).ConfigureAwait(false);
-                    }
-                    else if (route.Kind == VoiceRouteDecisionKind.Merge)
-                    {
-                        return await SubmitTurnCoreAsync(
-                            revisedTrimmed,
-                            fromVoice: true,
-                            ct,
-                            forceFreshCapture: false,
-                            voiceUtteranceId: normalizedItemId,
-                            allowCompoundRedirect: true,
-                            entryStillValid: RevisedEntryStillValid).ConfigureAwait(false);
-                    }
-                    else if (route.Kind == VoiceRouteDecisionKind.Brake)
-                    {
-                        await InterruptInternalAsync("voice_brake", discardSpeechHolds: false, expectedTurnEpoch: brakedTurnEpoch).ConfigureAwait(false);
-                        return null;
-                    }
-                }
-                else
-                {
-                    bool RevisedEntryStillValid() =>
-                        EffectiveEntryStillValid() && CanRevisedBrakeFinalProceedLocked(brakedTurnEpoch);
-
-                    VoiceRouteDecision route = router.Route(revisedTrimmed, utteranceMetrics, unacted: false);
-                    if (route.Kind is VoiceRouteDecisionKind.Steer or VoiceRouteDecisionKind.Merge)
-                    {
-                        if (newerSpeechActive)
-                        {
-                            lock (_turnControlGate)
-                            {
-                                if (!RevisedEntryStillValid())
-                                    return null;
-                                DateTimeOffset now = _voiceClock();
-                                _unactedVoiceBuffer.Record(revisedTrimmed, now, now, normalizedItemId, allowCompoundRedirect: true);
-                                _hasDeferredPreemptedVoiceFragments = !_unactedVoiceBuffer.IsEmpty;
-                            }
-                        }
-                        else
-                        {
-                            return await SubmitTurnCoreAsync(
-                                revisedTrimmed,
-                                fromVoice: true,
-                                ct,
-                                forceFreshCapture: false,
-                                voiceUtteranceId: normalizedItemId,
-                                allowCompoundRedirect: true,
-                                entryStillValid: RevisedEntryStillValid).ConfigureAwait(false);
-                        }
-                    }
-                }
-            }
-            return null;
         }
 
         // 1. Check item_id-scoped or anonymous cancelled-utterance drop FIRST so the first late Final of a
@@ -2425,8 +2113,8 @@ public sealed partial class AgentSession
         }
 
         // 4. Active-turn far-field acoustic guard (Issue #18 + bystander privacy telemetry) BEFORE feeding SingleTrackVoiceCoordinator:
-        //    only runs when an active turn is running WITHOUT a visible Confirm Gate review and NOT a pure emergency brake!
-        Guid? resolvedReviewOnsetId = null;
+        //    only runs when an active turn is running WITHOUT a visible Confirm Gate review!
+        Guid? resolvedReviewOnsetId = ConsumeSpeechStartReviewBinding(normalizedItemId ?? immutableTelemetryUid);
         bool hasVisibleReview = false;
         bool activeUnacted = false;
         lock (_turnControlGate)
@@ -2434,11 +2122,14 @@ public sealed partial class AgentSession
             if (_activeTurn?.Review is { Visible: true, Invalidated: false } visibleRev)
             {
                 hasVisibleReview = true;
-                bool bound;
-                lock (_speculativeGate)
-                    bound = normalizedItemId is not null && _voiceUtteranceLedger.Contains(normalizedItemId, VoiceUtteranceFlags.ReviewBound);
-                if (bound && string.Equals(visibleRev.VoiceUid, normalizedItemId, StringComparison.Ordinal))
-                    resolvedReviewOnsetId = visibleRev.Prompt.Id;
+                if (resolvedReviewOnsetId is null)
+                {
+                    bool bound;
+                    lock (_speculativeGate)
+                        bound = normalizedItemId is not null && _voiceUtteranceLedger.Contains(normalizedItemId, VoiceUtteranceFlags.ReviewBound);
+                    if (bound && string.Equals(visibleRev.VoiceUid, normalizedItemId, StringComparison.Ordinal))
+                        resolvedReviewOnsetId = visibleRev.Prompt.Id;
+                }
             }
             else if (_activeTurn is not null)
             {
@@ -2451,9 +2142,10 @@ public sealed partial class AgentSession
             VoiceRouteDecision acousticCheck = CreateVoiceRouter().Route(finalPrompt, utteranceMetrics, activeUnacted);
             if (acousticCheck.Kind == VoiceRouteDecisionKind.Ignore)
             {
-                ClearPendingVoiceAdmissionForUid(normalizedItemId ?? immutableTelemetryUid);
+                string? ignoredUid = normalizedItemId ?? immutableTelemetryUid;
+                ClearPendingVoiceAdmissionForUid(ignoredUid);
                 ClearPrefetchedFrame();
-                LiveSpeakerHint ignoredSpeaker = ResolveLiveSpeakerHintForTelemetry(normalizedItemId ?? immutableTelemetryUid);
+                LiveSpeakerHint ignoredSpeaker = ResolveLiveSpeakerHintForTelemetry(ignoredUid);
                 var ignoreFields = VoiceTelemetryPrivacy.BuildBargeInIgnoredFields(
                     finalPrompt,
                     acousticCheck.IgnoreReason ?? "ignored",
@@ -2461,11 +2153,10 @@ public sealed partial class AgentSession
                     ignoredSpeaker,
                     _telemetry.KeepText);
                 _telemetry.RecordEvent("voice.barge_in_ignored", Snapshot.TurnId, ignoreFields);
-                if (TryRevokePreflightSteeringBrake(normalizedItemId ?? immutableTelemetryUid, callerClaimedAdmission: claimedAdmissionByThisCall[0]) is { } ignoredRevoked)
-                    await InterruptInternalAsync("voice_brake", discardSpeechHolds: false, expectedTurnEpoch: ignoredRevoked).ConfigureAwait(false);
-                ReleaseVoiceHold(normalizedItemId ?? immutableTelemetryUid);
-                if (TryConsumePreflightFinalBrake(normalizedItemId ?? immutableTelemetryUid, out long ignorePreflightEpoch, requiredEpoch: preflightTurnEpoch))
-                    await InterruptInternalAsync("voice_brake", discardSpeechHolds: false, expectedTurnEpoch: ignorePreflightEpoch).ConfigureAwait(false);
+                // PR #196: Atomically clear ONLY this ignored utterance's unconfirmed partial from BOTH
+                // TranscriptFeed and SingleTrackPlan (preserving all other utterances and confirmed segments!).
+                _ = _voiceCoordinator.DiscardIgnoredBargeInUtterance(ignoredUid);
+                ReleaseVoiceHold(ignoredUid);
                 return null;
             }
         }

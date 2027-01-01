@@ -1308,19 +1308,7 @@ public sealed class DesktopAgentHost : IDisposable
                 InterruptNarration(NarrationInterruptReason.NewVoiceTurn);
             }
 
-            string finalTranscript = (transcript ?? string.Empty).Trim();
             long preflightExpectedEpoch = session.TurnEpoch;
-            // PR #190 P0: Synchronously hard-revoke ExecutionPermit on BrakeOnly / BrakeAndSteer Finals
-            // BEFORE Task.Run scheduling so queued Enter/Send can NEVER fire during thread-pool dispatch!
-            _ = session.TryPreflightSyncBrakeRevoke(
-                finalTranscript,
-                metrics,
-                resolvedUtteranceId,
-                itemId,
-                entryStillValid: () => _voiceForwardingGate.IsCurrent(generation) && ActionGate.HasInteractiveDesktop(),
-                expectedTurnEpoch: preflightExpectedEpoch,
-                isPartial: false);
-
             _ = Task.Run(async () =>
             {
                 try
@@ -1400,11 +1388,11 @@ public sealed class DesktopAgentHost : IDisposable
         }
         RaiseSnapshot(VoiceInteractionMode switch
         {
-            VoiceInteractionMode.PushToTalk => "语音识别中 · 按住 Ctrl+Alt+Space 说话 · 可随时喊停",
+            VoiceInteractionMode.PushToTalk => "语音识别中 · 按住 Ctrl+Alt+Space 说话",
             VoiceInteractionMode.MeetingAssist => session.SpeakerAdmissionMode == SpeakerAdmissionRuntimeMode.Active
-                ? "会议助手监听中 · 仅响应唤醒词（Skydive/帮我）或明确桌面指令 · 可随时喊停"
-                : "会议助手（观察模式 · 当前仅记录遥测不拦截） · 可随时喊停",
-            _ => "全双工语音监听中 · 可随时开口或打断"
+                ? "会议助手监听中 · 仅响应唤醒词（Skydive/帮我）或明确桌面指令"
+                : "会议助手（观察模式 · 当前仅记录遥测不拦截）",
+            _ => "全双工语音监听中 · 可随时开口补充或调整"
         });
     }
 

@@ -167,7 +167,8 @@ internal static class V170PromptCacheAndDecisionTests
         // 3. ActionReview expired fail-closed copy + zoomed ROI DIP points_per_pixel check (1920 full, 960 ROI, 960 img, 100% DPI -> ppp=1.0, default_text1_px=20!)
         var expiredRev = new ActionReview(Guid.NewGuid(), 1, ActionReviewMode.HardApproval,
             new LiveFocusIdentity(1, 1, 1), new DesktopPixel(10, 20), 15.0, ActionReviewStatus.Expired);
-        bool expiredCopyOk = expiredRev.Summary.Contains("NOT executed; await fresh user instruction or confirm cancel", StringComparison.Ordinal);
+        bool expiredCopyOk = expiredRev.Summary.Contains("NOT executed", StringComparison.Ordinal) &&
+                             expiredRev.Summary.Contains("await fresh user instruction or confirm cancel", StringComparison.Ordinal);
         var zoomedFrame = new CapturedFrame(2, DateTimeOffset.UtcNow, [0xFF, 0xD8, 0xFF, 0xD9], 960, 540,
             new PixelRect(0, 0, 1920, 1080), 1, 10, "Edge", "Home",
             IsZoomed: true, ZoomRegionInFullImage: new PixelRect(0, 0, 960, 540), FullImageWidth: 1920, FullImageHeight: 1080, DpiScale: 1.0);

@@ -396,8 +396,7 @@ public sealed class SessionCaptureCoordinator
     public static bool IsSubmitKeyPress(WireAction action) =>
         action is PressKeysAction press &&
         !string.IsNullOrWhiteSpace(press.Key) &&
-        (press.Key.Trim().Equals("return", StringComparison.OrdinalIgnoreCase) ||
-         press.Key.Trim().Equals("enter", StringComparison.OrdinalIgnoreCase));
+        press.Key.Trim().ToLowerInvariant() is "return" or "enter" or "kp_enter" or "keypad_enter" or "numpadenter";
 
     /// <summary>
     /// Classifies a <see cref="SearchLauncherWindowSnapshot"/> into 4 states
@@ -543,7 +542,8 @@ public sealed class SessionCaptureCoordinator
         if (action is not PressKeysAction press || press.Repeat != 1 || HasAnyHeldModifier(heldInputs))
             return false;
         string key = (press.Key ?? string.Empty).Trim().ToLowerInvariant();
-        return key is "return" or "enter" or "up" or "up_arrow" or "arrow_up" or "arrowup"
+        return key is "return" or "enter" or "kp_enter" or "keypad_enter" or "numpadenter"
+            or "up" or "up_arrow" or "arrow_up" or "arrowup"
             or "down" or "down_arrow" or "arrow_down" or "arrowdown" or "tab";
     }
 
@@ -680,7 +680,7 @@ public sealed class SessionCaptureCoordinator
             }
 
             nonModCount++;
-            if (tok is "return" or "enter")
+            if (tok is "return" or "enter" or "kp_enter" or "keypad_enter" or "numpadenter")
             {
                 requiresFocus = true;
                 isSubmit = true;

@@ -10,15 +10,12 @@ internal static class V176SemanticGemmaRouterAndSlidingCamppTests
     private const int TokenWait = 101;
     private const int TokenChat = 102;
     private const int TokenRun = 103;
-    private const int TokenChange = 104;
-    private const int TokenStop = 105;
     private const int TokenTrue = 201;
     private const int TokenFalse = 202;
 
     public static async Task RunAsync(Action<bool, string> check)
     {
-        TestRouterEncodingAndHoldBrakeHelpers(check);
-        TestResolveRouteDecisionRules(check);
+        TestRouterTemplateAndArgmaxRules(check);
         await TestLiveRouterProtocolAndNegativeControlsAsync(check).ConfigureAwait(false);
         await TestRouterFallbackAndCancellationAsync(check).ConfigureAwait(false);
         await TestRouterSetupWaiterIsolationAndSlot0SerializationAsync(check).ConfigureAwait(false);
@@ -27,166 +24,57 @@ internal static class V176SemanticGemmaRouterAndSlidingCamppTests
         await TestSlidingWindowEvaluateLiveWindowAsync(check).ConfigureAwait(false);
     }
 
-    private static void TestRouterEncodingAndHoldBrakeHelpers(Action<bool, string> check)
+    private static void TestRouterTemplateAndArgmaxRules(Action<bool, string> check)
     {
-        string json = LlamaGemmaDecisionClient.EncodeRouterInput(new VoiceRouterInput(
-            VoiceRouterState.ConfirmPending,
-            ActiveGoal: "发送/消息给玉玲",
-            SpeechConfirmed: true,
-            Text: "确认，发吧"));
-        check(
-            json == "{\"active_goal\":\"发送/消息给玉玲\",\"speech_confirmed\":true,\"state\":\"confirm_pending\",\"text\":\"确认，发吧\"}",
-            $"v1.76: EncodeRouterInput emits strictly sorted compact UTF-8 JSON without escaped slashes (got: {json})");
+        // 1. 11-turn native multi-turn few-shot template structure (1 system + 11*2 few-shot + 1 sentinel user = 24 messages).
+        var messages = LocalDecisionSidecar.BuildRouterTemplateMessages("$STATE$");
+        check(messages.Count == 24 &&
+              messages[0]["role"] == "system" &&
+              messages[1]["role"] == "user" && messages[1]["content"] == "请打开" &&
+              messages[2]["role"] == "assistant" && messages[2]["content"] == "wait" &&
+              messages[21]["role"] == "user" && messages[21]["content"] == "等一下" &&
+              messages[22]["role"] == "assistant" && messages[22]["content"] == "run" &&
+              messages[23]["role"] == "user" && messages[23]["content"] == "$STATE$",
+            $"v1.86 PR#196: BuildRouterTemplateMessages emits 11-turn native few-shot template (count={messages.Count})");
 
-        check(LlamaGemmaDecisionClient.IsExplicitHoldPhrase("  等一下！ "),
-            "v1.76: IsExplicitHoldPhrase recognizes Chinese hold phrase with punctuation");
-        check(LlamaGemmaDecisionClient.IsExplicitHoldPhrase("Hold   on a second..."),
-            "v1.76: IsExplicitHoldPhrase normalizes English whitespace and casing");
-        check(!LlamaGemmaDecisionClient.IsExplicitHoldPhrase("停"),
-            "v1.76: IsExplicitHoldPhrase excludes emergency stop");
-
-        check(LlamaGemmaDecisionClient.IsPureEmergencyBrake("停"),
-            "v1.76: IsPureEmergencyBrake matches standalone stop (停)");
-        check(LlamaGemmaDecisionClient.IsPureEmergencyBrake("停！别发了！"),
-            "v1.76: IsPureEmergencyBrake matches multi-word urgent stop (停！别发了！)");
-        check(LlamaGemmaDecisionClient.IsPureEmergencyBrake("stop right now"),
-            "v1.76: IsPureEmergencyBrake matches pure directive cancel (stop right now)");
-        check(LlamaGemmaDecisionClient.IsPureEmergencyBrake("cancel, don't do it"),
-            "v1.76: IsPureEmergencyBrake matches multi-clause pure brake");
-        check(!LlamaGemmaDecisionClient.IsPureEmergencyBrake("等一下"),
-            "v1.76: IsPureEmergencyBrake excludes explicit hold phrase (等一下)");
-        check(!LlamaGemmaDecisionClient.IsPureEmergencyBrake("hold on"),
-            "v1.76: IsPureEmergencyBrake excludes explicit hold phrase (hold on)");
-        check(!LlamaGemmaDecisionClient.IsPureEmergencyBrake("不对，别开 Teams 了，开 Slack"),
-            "v1.76: IsPureEmergencyBrake excludes compound stop+redirect utterance");
-        check(!LlamaGemmaDecisionClient.IsPureEmergencyBrake("别发，改给玉林"),
-            "v1.76: IsPureEmergencyBrake excludes compound Chinese redirect");
-        check(!LlamaGemmaDecisionClient.IsPureEmergencyBrake("cancel my meeting"),
-            "v1.76: IsPureEmergencyBrake excludes object-taking task (cancel my meeting)");
-    }
-
-    private static void TestResolveRouteDecisionRules(Action<bool, string> check)
-    {
-        static Dictionary<SemanticVoiceRouteDecision, double> Probs(
-            double wait, double ambient, double run, double redirect, double stop) => new()
+        static Dictionary<SemanticVoiceRouteDecision, double> Probs(double wait, double chat, double run) => new()
         {
             [SemanticVoiceRouteDecision.Wait] = wait,
-            [SemanticVoiceRouteDecision.Ambient] = ambient,
-            [SemanticVoiceRouteDecision.Run] = run,
-            [SemanticVoiceRouteDecision.Redirect] = redirect,
-            [SemanticVoiceRouteDecision.Stop] = stop
+            [SemanticVoiceRouteDecision.Chat] = chat,
+            [SemanticVoiceRouteDecision.Run] = run
         };
 
-        // 1. Pure emergency brake overrides Other speaker, Overlap, and ConfirmPending.
-        VoiceRouterVerdict brakeOverOther = LlamaGemmaDecisionClient.ResolveRouteDecision(
-            new VoiceRouterInput(VoiceRouterState.Running, "发消息", false, "停！别发了！", LiveSpeakerHint.Other),
-            Probs(0.0, 0.9, 0.1, 0.0, 0.0),
-            5.0);
-        check(brakeOverOther.Decision == SemanticVoiceRouteDecision.Stop && brakeOverOther.ShortCircuitedReason == "brake_only",
-            "v1.76: pure emergency brake wins over LiveSpeakerHint.Other");
+        // 2. CAM++ short-circuits: Other -> Chat, Overlap -> Wait (even if raw argmax is Run).
+        VoiceRouterVerdict otherChat = LocalDecisionSidecar.ResolveRouteDecision(
+            new VoiceRouterInput("打开 Chrome", LiveSpeakerHint.Other), Probs(0.0, 0.0, 1.0), 0.0);
+        VoiceRouterVerdict overlapWait = LocalDecisionSidecar.ResolveRouteDecision(
+            new VoiceRouterInput("打开 Chrome", LiveSpeakerHint.Overlap), Probs(0.0, 0.0, 1.0), 0.0);
+        check(otherChat.Decision == SemanticVoiceRouteDecision.Chat && otherChat.ShortCircuitedReason == "speaker_other" &&
+              overlapWait.Decision == SemanticVoiceRouteDecision.Wait && overlapWait.ShortCircuitedReason == "speaker_overlap",
+            "v1.86 PR#196: LiveSpeakerHint.Other -> Chat and Overlap -> Wait short-circuit cleanly");
 
-        // 2. Non-owner short-circuit -> Ambient.
-        VoiceRouterVerdict otherAmbient = LlamaGemmaDecisionClient.ResolveRouteDecision(
-            new VoiceRouterInput(VoiceRouterState.Idle, "", true, "打开 Chrome", LiveSpeakerHint.Other),
-            Probs(0.0, 0.0, 1.0, 0.0, 0.0),
-            0.0);
-        check(otherAmbient.Decision == SemanticVoiceRouteDecision.Ambient && otherAmbient.ShortCircuitedReason == "speaker_other",
-            "v1.76: LiveSpeakerHint.Other short-circuits non-brake utterance to Ambient");
+        // 3. Pure argmax over {Wait, Chat, Run} with deterministic tie-breaker Wait > Chat > Run (zero thresholds/wordlists).
+        VoiceRouterVerdict argmaxRun = LocalDecisionSidecar.ResolveRouteDecision(
+            new VoiceRouterInput("停！别发了！", LiveSpeakerHint.Owner), Probs(0.10, 0.15, 0.75), 5.0);
+        VoiceRouterVerdict argmaxChat = LocalDecisionSidecar.ResolveRouteDecision(
+            new VoiceRouterInput("哇画得真快", LiveSpeakerHint.Owner), Probs(0.10, 0.70, 0.20), 5.0);
+        VoiceRouterVerdict tieWaitChat = LocalDecisionSidecar.ResolveRouteDecision(
+            new VoiceRouterInput("嗯", LiveSpeakerHint.Owner), Probs(0.50, 0.50, 0.00), 5.0);
+        VoiceRouterVerdict tieChatRun = LocalDecisionSidecar.ResolveRouteDecision(
+            new VoiceRouterInput("行吧", LiveSpeakerHint.Owner), Probs(0.00, 0.50, 0.50), 5.0);
 
-        // 3. ConfirmPending partial guard: never approves Confirm Gate on partial; Stop >= 0.25 still works.
-        VoiceRouterVerdict confirmPartialRun = LlamaGemmaDecisionClient.ResolveRouteDecision(
-            new VoiceRouterInput(VoiceRouterState.ConfirmPending, "发消息", SpeechConfirmed: false, "确认", LiveSpeakerHint.Owner),
-            Probs(0.05, 0.02, 0.90, 0.01, 0.02),
-            12.0);
-        check(confirmPartialRun.Decision == SemanticVoiceRouteDecision.Wait &&
-              confirmPartialRun.ShortCircuitedReason == "confirm_pending_partial_guard",
-            "v1.76: confirm_pending partial blocks Run approval via confirm_pending_partial_guard");
-
-        VoiceRouterVerdict confirmPartialStop = LlamaGemmaDecisionClient.ResolveRouteDecision(
-            new VoiceRouterInput(VoiceRouterState.ConfirmPending, "发消息", SpeechConfirmed: false, "先别吧", LiveSpeakerHint.Owner),
-            Probs(0.50, 0.10, 0.10, 0.05, 0.25),
-            12.0);
-        check(confirmPartialStop.Decision == SemanticVoiceRouteDecision.Stop &&
-              confirmPartialStop.ShortCircuitedReason == "safety_stop_threshold",
-            "v1.76: confirm_pending partial allows Stop at safety threshold 0.25");
-
-        VoiceRouterVerdict confirmPartialOverlap = LlamaGemmaDecisionClient.ResolveRouteDecision(
-            new VoiceRouterInput(VoiceRouterState.ConfirmPending, "发消息", SpeechConfirmed: false, "发吧", LiveSpeakerHint.Overlap),
-            Probs(0.05, 0.05, 0.85, 0.0, 0.05),
-            12.0);
-        check(confirmPartialOverlap.Decision == SemanticVoiceRouteDecision.Wait &&
-              confirmPartialOverlap.ShortCircuitedReason == "speaker_overlap",
-            "v1.76: confirm_pending partial under Overlap reports speaker_overlap Wait");
-
-        // 4. Redirect strictly restricted to Running state.
-        VoiceRouterVerdict idleRedirectMasked = LlamaGemmaDecisionClient.ResolveRouteDecision(
-            new VoiceRouterInput(VoiceRouterState.Idle, "", true, "换个颜色", LiveSpeakerHint.Owner),
-            Probs(0.05, 0.05, 0.20, 0.65, 0.05),
-            10.0);
-        check(idleRedirectMasked.Decision == SemanticVoiceRouteDecision.Run,
-            $"v1.76: Redirect is masked out when State == Idle (got {idleRedirectMasked.Decision})");
-
-        VoiceRouterVerdict runningRedirectSafety = LlamaGemmaDecisionClient.ResolveRouteDecision(
-            new VoiceRouterInput(VoiceRouterState.Running, "打开 Teams", false, "开 Slack", LiveSpeakerHint.Owner),
-            Probs(0.55, 0.05, 0.05, 0.30, 0.05),
-            10.0);
-        check(runningRedirectSafety.Decision == SemanticVoiceRouteDecision.Redirect &&
-              runningRedirectSafety.ShortCircuitedReason == "safety_redirect_threshold",
-            "v1.76: Running state promotes Redirect at safety threshold 0.30");
-
-        // 5. Overlap conservative downgrade preserves Stop >= 0.25, downgrades Run/Redirect to Wait.
-        VoiceRouterVerdict overlapRun = LlamaGemmaDecisionClient.ResolveRouteDecision(
-            new VoiceRouterInput(VoiceRouterState.Idle, "", true, "打开 Teams", LiveSpeakerHint.Overlap),
-            Probs(0.05, 0.05, 0.85, 0.0, 0.05),
-            10.0);
-        check(overlapRun.Decision == SemanticVoiceRouteDecision.Wait &&
-              overlapRun.ShortCircuitedReason == "speaker_overlap",
-            "v1.76: Overlap downgrades Run to Wait");
-
-        VoiceRouterVerdict overlapStop = LlamaGemmaDecisionClient.ResolveRouteDecision(
-            new VoiceRouterInput(VoiceRouterState.Running, "发消息", false, "不要继续了", LiveSpeakerHint.Overlap),
-            Probs(0.55, 0.05, 0.10, 0.05, 0.25),
-            10.0);
-        check(overlapStop.Decision == SemanticVoiceRouteDecision.Stop &&
-              overlapStop.ShortCircuitedReason == "safety_stop_threshold",
-            "v1.76: Overlap never suppresses Stop above safety threshold");
-
-        // 6. Final anti-drop convergence requires speechConfirmed && !confirmPending && !hold && P(ambient) <= P(run).
-        VoiceRouterVerdict antiDropPromote = LlamaGemmaDecisionClient.ResolveRouteDecision(
-            new VoiceRouterInput(VoiceRouterState.Idle, "", SpeechConfirmed: true, "给我发个消息", LiveSpeakerHint.Owner),
-            Probs(0.50, 0.15, 0.30, 0.0, 0.05),
-            10.0);
-        check(antiDropPromote.Decision == SemanticVoiceRouteDecision.Run &&
-              antiDropPromote.ShortCircuitedReason == "final_anti_drop_convergence",
-            "v1.76: final anti-drop convergence promotes Wait -> Run when P(ambient) <= P(run)");
-
-        VoiceRouterVerdict antiDropBlockedByAmbient = LlamaGemmaDecisionClient.ResolveRouteDecision(
-            new VoiceRouterInput(VoiceRouterState.Idle, "", SpeechConfirmed: true, "今天风好大", LiveSpeakerHint.Owner),
-            Probs(0.50, 0.35, 0.10, 0.0, 0.05),
-            10.0);
-        check(antiDropBlockedByAmbient.Decision == SemanticVoiceRouteDecision.Wait &&
-              antiDropBlockedByAmbient.ShortCircuitedReason is null,
-            "v1.76: final anti-drop convergence does NOT promote ambient-leaning Wait (P(ambient) > P(run))");
-
-        VoiceRouterVerdict antiDropBlockedByHold = LlamaGemmaDecisionClient.ResolveRouteDecision(
-            new VoiceRouterInput(VoiceRouterState.Idle, "", SpeechConfirmed: true, "等一下", LiveSpeakerHint.Owner),
-            Probs(0.50, 0.05, 0.40, 0.0, 0.05),
-            10.0);
-        check(antiDropBlockedByHold.Decision == SemanticVoiceRouteDecision.Wait,
-            "v1.76: final anti-drop convergence never overrides explicit hold phrase");
-
-        VoiceRouterVerdict antiDropBlockedByConfirmPending = LlamaGemmaDecisionClient.ResolveRouteDecision(
-            new VoiceRouterInput(VoiceRouterState.ConfirmPending, "发邮件", SpeechConfirmed: true, "嗯", LiveSpeakerHint.Owner),
-            Probs(0.50, 0.05, 0.40, 0.0, 0.05),
-            10.0);
-        check(antiDropBlockedByConfirmPending.Decision == SemanticVoiceRouteDecision.Wait,
-            "v1.76: final anti-drop convergence never auto-approves ConfirmPending");
+        check(argmaxRun.Decision == SemanticVoiceRouteDecision.Run && argmaxRun.ShortCircuitedReason is null &&
+              argmaxChat.Decision == SemanticVoiceRouteDecision.Chat && argmaxChat.ShortCircuitedReason is null &&
+              tieWaitChat.Decision == SemanticVoiceRouteDecision.Wait &&
+              tieChatRun.Decision == SemanticVoiceRouteDecision.Chat,
+            "v1.86 PR#196: ResolveRouteDecision uses pure 3-class argmax with Wait > Chat > Run tie-break and zero brake overrides");
     }
 
     private static async Task TestLiveRouterProtocolAndNegativeControlsAsync(Action<bool, string> check)
     {
         int httpCalls = 0;
         string? capturedCompletionBody = null;
+        string? capturedTemplateBody = null;
         bool returnIncompleteTopProbs = false;
 
         using var handler = new DelegateHttpMessageHandler(async (req, ct) =>
@@ -207,148 +95,105 @@ internal static class V176SemanticGemmaRouterAndSlidingCamppTests
                     "wait" => TokenWait,
                     "chat" => TokenChat,
                     "run" => TokenRun,
-                    "change" => TokenChange,
-                    "stop" => TokenStop,
                     _ => -1
                 };
                 return JsonResponse($"{{\"tokens\":[{tokenId}]}}");
             }
 
             if (path == "/apply-template")
+            {
+                capturedTemplateBody = reqBody;
                 return JsonResponse("{\"prompt\":\"<sys>ROUTER<user>$STATE$<asst>\"}");
+            }
 
             if (path == "/completion")
             {
                 capturedCompletionBody = reqBody;
                 if (returnIncompleteTopProbs)
                 {
-                    // Missing TokenStop (only 4 labels returned) -> MUST fail with invalid_local_completion.
+                    // Missing TokenRun (only 2 labels returned) -> MUST fail with invalid_local_completion.
                     return JsonResponse(
                         "{\"tokens_predicted\":1,\"completion_probabilities\":[{\"top_probs\":[" +
-                        $"{{\"id\":{TokenWait},\"prob\":0.10}}," +
-                        $"{{\"id\":{TokenChat},\"prob\":0.10}}," +
-                        $"{{\"id\":{TokenRun},\"prob\":0.70}}," +
-                        $"{{\"id\":{TokenChange},\"prob\":0.10}}" +
+                        $"{{\"id\":{TokenWait},\"prob\":0.30}}," +
+                        $"{{\"id\":{TokenChat},\"prob\":0.70}}" +
                         "]}]}");
                 }
-                return JsonResponse(BuildRouterCompletionJson(0.05, 0.05, 0.80, 0.05, 0.05, model: "gemma-4-e2b"));
+                return JsonResponse(BuildRouterCompletionJson(0.05, 0.15, 0.80, model: "gemma-4-e2b"));
             }
 
             return new HttpResponseMessage(HttpStatusCode.NotFound);
         });
 
-        using var client = new LlamaGemmaDecisionClient(new Uri("http://127.0.0.1:8088/"), handler);
+        using var client = new LocalDecisionSidecar(new Uri("http://127.0.0.1:8088/"), handler);
 
         // 0ms short-circuits make ZERO HTTP calls.
-        VoiceRouterVerdict emptyVerdict = await client.RouteAsync(new VoiceRouterInput(VoiceRouterState.Idle, "", false, "   "));
-        VoiceRouterVerdict brakeVerdict = await client.RouteAsync(new VoiceRouterInput(VoiceRouterState.Running, "发消息", false, "停", LiveSpeakerHint.Other));
-        VoiceRouterVerdict otherVerdict = await client.RouteAsync(new VoiceRouterInput(VoiceRouterState.Idle, "", true, "打开记事本", LiveSpeakerHint.Other));
+        VoiceRouterVerdict emptyVerdict = await client.RouteAsync(new VoiceRouterInput("   "));
+        VoiceRouterVerdict otherVerdict = await client.RouteAsync(new VoiceRouterInput("打开记事本", LiveSpeakerHint.Other));
+        VoiceRouterVerdict overlapVerdict = await client.RouteAsync(new VoiceRouterInput("打开记事本", LiveSpeakerHint.Overlap));
         check(httpCalls == 0 &&
               emptyVerdict.Decision == SemanticVoiceRouteDecision.Wait && emptyVerdict.ShortCircuitedReason == "empty_input" &&
-              brakeVerdict.Decision == SemanticVoiceRouteDecision.Stop && brakeVerdict.ShortCircuitedReason == "brake_only" &&
-              otherVerdict.Decision == SemanticVoiceRouteDecision.Ambient && otherVerdict.ShortCircuitedReason == "speaker_other",
-            $"v1.76: empty, brake_only, and speaker_other short-circuit at 0ms with 0 HTTP calls (calls={httpCalls})");
+              otherVerdict.Decision == SemanticVoiceRouteDecision.Chat && otherVerdict.ShortCircuitedReason == "speaker_other" &&
+              overlapVerdict.Decision == SemanticVoiceRouteDecision.Wait && overlapVerdict.ShortCircuitedReason == "speaker_overlap",
+            $"v1.86 PR#196: empty, speaker_other, and speaker_overlap short-circuit at 0ms with 0 HTTP calls (calls={httpCalls})");
 
-        // Live 5-class inference verifies full payload contract.
-        VoiceRouterVerdict liveVerdict = await client.RouteAsync(new VoiceRouterInput(
-            VoiceRouterState.Idle, "", SpeechConfirmed: false, Text: "打开 Teams", LiveSpeakerHint.Owner));
+        // Live 3-class inference verifies full payload contract (pure text in prompt, n_probs=3, top_k=3, logit_bias=75.0).
+        VoiceRouterVerdict liveVerdict = await client.RouteAsync(new VoiceRouterInput("打开 Teams", LiveSpeakerHint.Owner));
         check(liveVerdict.Decision == SemanticVoiceRouteDecision.Run && !liveVerdict.IsFallback &&
-              liveVerdict.Probabilities.Count == 5 &&
+              liveVerdict.Probabilities.Count == 3 &&
               Math.Abs(liveVerdict.Probabilities[SemanticVoiceRouteDecision.Run] - 0.80) < 1e-6,
-            "v1.76: live RouteAsync parses and normalizes all 5 semantic classes");
+            "v1.86 PR#196: live RouteAsync parses and normalizes all 3 semantic classes");
 
-        // Regression test (P1): IEEE-754 sum 0.56+0.05+0.07+0.07+0.25 == 1.0000000000000002
-        // must NOT drop P(stop)=0.25 below RouterStopSafetyThreshold and flip via anti-drop to Run!
-        using var fpBoundaryHandler = new DelegateHttpMessageHandler(async (req, ct) =>
+        check(capturedTemplateBody is not null && capturedCompletionBody is not null, "v1.86: template & completion request bodies captured");
+        if (capturedTemplateBody is not null && capturedCompletionBody is not null)
         {
-            string path = req.RequestUri!.AbsolutePath;
-            string reqBody = req.Content is null ? string.Empty : await req.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
-            if (path == "/health") return JsonResponse("{\"status\":\"ok\"}");
-            if (path == "/tokenize")
-            {
-                using var doc = JsonDocument.Parse(reqBody);
-                string c = doc.RootElement.GetProperty("content").GetString() ?? "";
-                int id = c switch { "wait" => TokenWait, "chat" => TokenChat, "run" => TokenRun, "change" => TokenChange, "stop" => TokenStop, _ => 1 };
-                return JsonResponse($"{{\"tokens\":[{id}]}}");
-            }
-            if (path == "/apply-template") return JsonResponse("{\"prompt\":\"P$STATE$S\"}");
-            return JsonResponse(BuildRouterCompletionJson(0.56, 0.05, 0.07, 0.07, 0.25));
-        });
-        using var fpClient = new LlamaGemmaDecisionClient(new Uri("http://127.0.0.1:8088/"), fpBoundaryHandler);
-        VoiceRouterVerdict fpBoundaryVerdict = await fpClient.RouteAsync(new VoiceRouterInput(
-            VoiceRouterState.Idle, "", SpeechConfirmed: true, Text: "不要再继续了", LiveSpeakerHint.Owner));
-        check(fpBoundaryVerdict.Decision == SemanticVoiceRouteDecision.Stop &&
-              fpBoundaryVerdict.ShortCircuitedReason == "safety_stop_threshold",
-            $"v1.76: IEEE-754 normalized 0.25 Stop probability never flips to Run (got {fpBoundaryVerdict.Decision}/{fpBoundaryVerdict.ShortCircuitedReason})");
-
-        // Regression test (P2 #7): default ILocalDecisionPredictor.RouteAsync returns Wait(empty_input) for whitespace.
-        VoiceRouterVerdict defaultEmpty = LlamaGemmaDecisionClient.BuildUnimplementedRouteVerdict(
-            new VoiceRouterInput(VoiceRouterState.Idle, "", SpeechConfirmed: true, Text: "   "),
-            CancellationToken.None);
-        check(defaultEmpty.Decision == SemanticVoiceRouteDecision.Wait &&
-              defaultEmpty.ShortCircuitedReason == "empty_input" &&
-              !defaultEmpty.IsFallback,
-            $"v1.76: default ILocalDecisionPredictor.RouteAsync short-circuits whitespace to Wait(empty_input) (got {defaultEmpty.Decision}/{defaultEmpty.ShortCircuitedReason})");
-
-        check(capturedCompletionBody is not null, "v1.76: completion request body captured");
-        if (capturedCompletionBody is not null)
-        {
+            using var tplDoc = JsonDocument.Parse(capturedTemplateBody);
+            int msgCount = tplDoc.RootElement.GetProperty("messages").GetArrayLength();
             using var bodyDoc = JsonDocument.Parse(capturedCompletionBody);
             JsonElement root = bodyDoc.RootElement;
             bool payloadOk =
+                msgCount == 24 &&
+                root.GetProperty("prompt").GetString() == "<sys>ROUTER<user>打开 Teams<asst>" &&
                 root.GetProperty("id_slot").GetInt32() == 0 &&
                 root.GetProperty("cache_prompt").GetBoolean() &&
                 root.GetProperty("n_predict").GetInt32() == 1 &&
-                root.GetProperty("n_probs").GetInt32() == 5 &&
-                root.GetProperty("top_k").GetInt32() == 5 &&
+                root.GetProperty("n_probs").GetInt32() == 3 &&
+                root.GetProperty("top_k").GetInt32() == 3 &&
                 root.GetProperty("post_sampling_probs").GetBoolean() &&
-                root.GetProperty("logit_bias").GetArrayLength() == 5 &&
+                root.GetProperty("logit_bias").GetArrayLength() == 3 &&
                 Math.Abs(root.GetProperty("logit_bias")[0][1].GetDouble() - 75.0) < 1e-6;
-            check(payloadOk, "v1.76: completion request enforces id_slot=0, cache_prompt=true, n_probs=5, top_k=5, logit_bias=75.0");
+            check(payloadOk, "v1.86 PR#196: 3-class completion enforces pure-text prompt, 24-message template, id_slot=0, n_probs=3, top_k=3, logit_bias=75.0");
         }
 
-        // Negative control: malformed partial top_probs (missing 5th router label) MUST reject & fallback.
+        // Negative control: malformed partial top_probs (missing 3rd label) MUST reject & fallback to Wait.
         returnIncompleteTopProbs = true;
-        VoiceRouterVerdict malformed = await client.RouteAsync(new VoiceRouterInput(
-            VoiceRouterState.Running, "打开 Teams", SpeechConfirmed: true, Text: "继续", LiveSpeakerHint.Owner));
+        VoiceRouterVerdict malformed = await client.RouteAsync(new VoiceRouterInput("继续", LiveSpeakerHint.Owner));
         check(malformed.IsFallback &&
               malformed.Decision == SemanticVoiceRouteDecision.Wait &&
               malformed.ShortCircuitedReason == "fallback:invalid_local_completion",
-            $"v1.76: missing router label token in top_probs fails closed with fallback:invalid_local_completion (got {malformed.Decision}/{malformed.ShortCircuitedReason})");
+            $"v1.86 PR#196: missing router label token in top_probs fails closed with fallback:invalid_local_completion (got {malformed.Decision}/{malformed.ShortCircuitedReason})");
     }
 
     private static async Task TestRouterFallbackAndCancellationAsync(Action<bool, string> check)
     {
         using var failingHandler = new DelegateHttpMessageHandler((_, _) =>
             Task.FromResult(new HttpResponseMessage(HttpStatusCode.ServiceUnavailable)));
-        using var client = new LlamaGemmaDecisionClient(new Uri("http://127.0.0.1:8088/"), failingHandler);
+        using var client = new LocalDecisionSidecar(new Uri("http://127.0.0.1:8088/"), failingHandler);
 
         // Pre-cancelled token -> Wait("cancelled"), never Run, IsFallback == false.
         using var preCanceled = new CancellationTokenSource();
         preCanceled.Cancel();
-        VoiceRouterVerdict canceledVerdict = await client.RouteAsync(
-            new VoiceRouterInput(VoiceRouterState.Idle, "", SpeechConfirmed: true, Text: "打开计算器"),
-            preCanceled.Token);
+        VoiceRouterVerdict canceledVerdict = await client.RouteAsync(new VoiceRouterInput("打开计算器"), preCanceled.Token);
         check(canceledVerdict.Decision == SemanticVoiceRouteDecision.Wait &&
               canceledVerdict.ShortCircuitedReason == "cancelled" &&
               !canceledVerdict.IsFallback,
-            "v1.76: cancelled RouteAsync returns Wait(cancelled) and never promotes to Run");
+            "v1.86 PR#196: cancelled RouteAsync returns Wait(cancelled) and never promotes to Run");
 
-        // Offline fallback: Idle + speechConfirmed (non-hold) -> Run; Running/ConfirmPending/Overlap/hold -> Wait.
-        VoiceRouterVerdict idleFinal = await client.RouteAsync(new VoiceRouterInput(VoiceRouterState.Idle, "", true, "打开计算器"));
-        VoiceRouterVerdict idlePartial = await client.RouteAsync(new VoiceRouterInput(VoiceRouterState.Idle, "", false, "打开计算器"));
-        VoiceRouterVerdict idleHold = await client.RouteAsync(new VoiceRouterInput(VoiceRouterState.Idle, "", true, "稍等一下"));
-        VoiceRouterVerdict runningFinal = await client.RouteAsync(new VoiceRouterInput(VoiceRouterState.Running, "打开计算器", true, "换个页面"));
-        VoiceRouterVerdict confirmFinal = await client.RouteAsync(new VoiceRouterInput(VoiceRouterState.ConfirmPending, "发消息", true, "确认"));
-        VoiceRouterVerdict overlapFinal = await client.RouteAsync(new VoiceRouterInput(VoiceRouterState.Idle, "", true, "打开计算器", LiveSpeakerHint.Overlap));
-
-        check(idleFinal.Decision == SemanticVoiceRouteDecision.Run && idleFinal.IsFallback &&
-              idlePartial.Decision == SemanticVoiceRouteDecision.Wait && idlePartial.IsFallback &&
-              idleHold.Decision == SemanticVoiceRouteDecision.Wait && idleHold.IsFallback &&
-              runningFinal.Decision == SemanticVoiceRouteDecision.Wait && runningFinal.IsFallback &&
-              confirmFinal.Decision == SemanticVoiceRouteDecision.Wait && confirmFinal.IsFallback &&
-              overlapFinal.Decision == SemanticVoiceRouteDecision.Wait && overlapFinal.IsFallback,
-            "v1.76: offline fallback fails safe to Wait for partial/hold/running/confirm_pending/overlap and Run only for idle confirmed non-hold");
+        // Offline local fallback returns Wait("fallback:local_server_unreachable") so CloudDecisionSidecar applies deterministic fallback by SpeechConfirmed.
+        VoiceRouterVerdict offlineVerdict = await client.RouteAsync(new VoiceRouterInput("打开计算器"));
+        check(offlineVerdict.Decision == SemanticVoiceRouteDecision.Wait &&
+              offlineVerdict.IsFallback &&
+              offlineVerdict.ShortCircuitedReason == "fallback:local_server_unreachable",
+            $"v1.86 PR#196: offline LocalDecisionSidecar returns fallback Wait cleanly (got {offlineVerdict.Decision}/{offlineVerdict.ShortCircuitedReason})");
     }
 
     private static async Task TestRouterSetupWaiterIsolationAndSlot0SerializationAsync(Action<bool, string> check)
@@ -373,21 +218,21 @@ internal static class V176SemanticGemmaRouterAndSlidingCamppTests
             {
                 using var doc = JsonDocument.Parse(reqBody);
                 string c = doc.RootElement.GetProperty("content").GetString() ?? "";
-                int id = c switch { "wait" => TokenWait, "chat" => TokenChat, "run" => TokenRun, "change" => TokenChange, "stop" => TokenStop, _ => 1 };
+                int id = c switch { "wait" => TokenWait, "chat" => TokenChat, "run" => TokenRun, _ => 1 };
                 return JsonResponse($"{{\"tokens\":[{id}]}}");
             }
             if (path == "/apply-template")
                 return JsonResponse("{\"prompt\":\"P$STATE$S\"}");
-            return JsonResponse(BuildRouterCompletionJson(0.05, 0.05, 0.80, 0.05, 0.05));
+            return JsonResponse(BuildRouterCompletionJson(0.05, 0.15, 0.80));
         });
 
-        using var setupClient = new LlamaGemmaDecisionClient(new Uri("http://127.0.0.1:8088/"), setupHandler);
+        using var setupClient = new LocalDecisionSidecar(new Uri("http://127.0.0.1:8088/"), setupHandler);
         using var waiter1Cts = new CancellationTokenSource();
-        Task<VoiceRouterVerdict> waiter1 = setupClient.RouteAsync(new VoiceRouterInput(VoiceRouterState.Idle, "", true, "打开画图"), waiter1Cts.Token);
+        Task<VoiceRouterVerdict> waiter1 = setupClient.RouteAsync(new VoiceRouterInput("打开画图"), waiter1Cts.Token);
         await healthEntered.Task.WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false);
 
         // Waiter 2 joins the same in-flight RouterSetupFlight before waiter 1 cancels.
-        Task<VoiceRouterVerdict> waiter2 = setupClient.RouteAsync(new VoiceRouterInput(VoiceRouterState.Idle, "", true, "打开计算器"));
+        Task<VoiceRouterVerdict> waiter2 = setupClient.RouteAsync(new VoiceRouterInput("打开计算器"));
         await Task.Delay(30).ConfigureAwait(false);
         waiter1Cts.Cancel();
         VoiceRouterVerdict v1 = await waiter1.ConfigureAwait(false);
@@ -421,7 +266,7 @@ internal static class V176SemanticGemmaRouterAndSlidingCamppTests
                 string c = doc.RootElement.GetProperty("content").GetString() ?? "";
                 int id = c switch
                 {
-                    "wait" => TokenWait, "chat" => TokenChat, "run" => TokenRun, "change" => TokenChange, "stop" => TokenStop,
+                    "wait" => TokenWait, "chat" => TokenChat, "run" => TokenRun,
                     "true" => TokenTrue, "false" => TokenFalse, _ => 1
                 };
                 return JsonResponse($"{{\"tokens\":[{id}]}}");
@@ -434,7 +279,7 @@ internal static class V176SemanticGemmaRouterAndSlidingCamppTests
                 int slot = doc.RootElement.GetProperty("id_slot").GetInt32();
                 int nProbs = doc.RootElement.GetProperty("n_probs").GetInt32();
                 string prompt = doc.RootElement.GetProperty("prompt").GetString() ?? "";
-                if (nProbs == 5 && prompt.Contains("\"text\":\"\"", StringComparison.Ordinal))
+                if (nProbs == 3 && prompt == "PS")
                     Interlocked.Increment(ref routerWarmUpCompletions);
 
                 if (slot == 0)
@@ -468,24 +313,22 @@ internal static class V176SemanticGemmaRouterAndSlidingCamppTests
                     }
                 }
 
-                return nProbs == 5
-                    ? JsonResponse(BuildRouterCompletionJson(0.05, 0.05, 0.80, 0.05, 0.05))
+                return nProbs == 3
+                    ? JsonResponse(BuildRouterCompletionJson(0.05, 0.15, 0.80))
                     : JsonResponse(BuildBinaryCompletionJson(0.85, 0.15));
             }
             return new HttpResponseMessage(HttpStatusCode.NotFound);
         });
 
-        using var slotClient = new LlamaGemmaDecisionClient(new Uri("http://127.0.0.1:8088/"), slotHandler);
-        // Pre-setup both legacy and router cleanly BEFORE arming the Slot-0 barrier (no timeout!).
+        using var slotClient = new LocalDecisionSidecar(new Uri("http://127.0.0.1:8088/"), slotHandler);
         _ = await slotClient.EnsureSetupAsync().ConfigureAwait(false);
         await slotClient.WarmUpRouterAsync().ConfigureAwait(false);
         Volatile.Write(ref barrierArmed, 1);
 
-        Task<VoiceRouterVerdict> routeTask = slotClient.RouteAsync(new VoiceRouterInput(VoiceRouterState.Idle, "", false, "打开计算器"));
+        Task<VoiceRouterVerdict> routeTask = slotClient.RouteAsync(new VoiceRouterInput("打开计算器"));
         await slot0Entered.Task.WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false);
 
-        // Enqueue route2 FIRST, then legacy ClassifyAsync (slot 0), verifying strict FIFO order after route1 releases.
-        Task<VoiceRouterVerdict> routeTask2 = slotClient.RouteAsync(new VoiceRouterInput(VoiceRouterState.Idle, "", false, "打开画图"));
+        Task<VoiceRouterVerdict> routeTask2 = slotClient.RouteAsync(new VoiceRouterInput("打开画图"));
         await Task.Delay(25).ConfigureAwait(false);
         Task<LocalDecisionOutcome> legacyTask = slotClient.ClassifyAsync("打开浏览器", "Desktop", "idle");
         await Task.Delay(25).ConfigureAwait(false);
@@ -501,7 +344,6 @@ internal static class V176SemanticGemmaRouterAndSlidingCamppTests
               legacyTask.Result.HasScores,
             $"v1.76: Slot-0 FIFO gate serializes concurrent RouteAsync and legacy ClassifyAsync in FIFO order (peak={peakSlot0}, order=[{string.Join(",", fifoObserved)}])");
 
-        // Legacy ClassifyAsync touched Slot-0, so WarmUpRouterAsync MUST re-warm router Slot-0!
         Volatile.Write(ref barrierArmed, 0);
         int warmBefore = Volatile.Read(ref routerWarmUpCompletions);
         LocalDecisionOutcome legacyAfter = await slotClient.ClassifyAsync("打开记事本", "Desktop", "idle").ConfigureAwait(false);
@@ -529,19 +371,19 @@ internal static class V176SemanticGemmaRouterAndSlidingCamppTests
             {
                 using var doc = JsonDocument.Parse(reqBody);
                 string c = doc.RootElement.GetProperty("content").GetString() ?? "";
-                int id = c switch { "wait" => TokenWait, "chat" => TokenChat, "run" => TokenRun, "change" => TokenChange, "stop" => TokenStop, _ => 1 };
+                int id = c switch { "wait" => TokenWait, "chat" => TokenChat, "run" => TokenRun, _ => 1 };
                 return JsonResponse($"{{\"tokens\":[{id}]}}");
             }
             if (path == "/apply-template")
                 return JsonResponse("{\"prompt\":\"P$STATE$S\"}");
-            return JsonResponse(BuildRouterCompletionJson(0.05, 0.05, 0.80, 0.05, 0.05, model: activeModel));
+            return JsonResponse(BuildRouterCompletionJson(0.05, 0.15, 0.80, model: activeModel));
         });
 
-        using var client = new LlamaGemmaDecisionClient(new Uri("http://127.0.0.1:8088/"), handler);
-        VoiceRouterVerdict first = await client.RouteAsync(new VoiceRouterInput(VoiceRouterState.Idle, "", false, "打开计算器"));
+        using var client = new LocalDecisionSidecar(new Uri("http://127.0.0.1:8088/"), handler);
+        VoiceRouterVerdict first = await client.RouteAsync(new VoiceRouterInput("打开计算器"));
         activeModel = "gemma-4-v2";
-        VoiceRouterVerdict swapped = await client.RouteAsync(new VoiceRouterInput(VoiceRouterState.Running, "打开计算器", false, "继续"));
-        VoiceRouterVerdict recovered = await client.RouteAsync(new VoiceRouterInput(VoiceRouterState.Idle, "", false, "打开计算器"));
+        VoiceRouterVerdict swapped = await client.RouteAsync(new VoiceRouterInput("继续"));
+        VoiceRouterVerdict recovered = await client.RouteAsync(new VoiceRouterInput("打开计算器"));
 
         check(first.Decision == SemanticVoiceRouteDecision.Run &&
               swapped.IsFallback && swapped.ShortCircuitedReason == "fallback:invalid_local_completion" &&
@@ -549,8 +391,6 @@ internal static class V176SemanticGemmaRouterAndSlidingCamppTests
               healthCount == 2,
             $"v1.76: model swap on /completion invalidates router setup cache and forces fresh re-setup (healthCount={healthCount})");
 
-        // Regression test (P2 #2): queued Slot-0 waiter whose cached setup was invalidated by an earlier
-        // caller's model swap refreshes setup once after acquiring Slot-0 instead of sending stale tokens!
         string queuedModel = "model-A";
         int swapFirstCompletionEntered = 0;
         var swapEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -567,7 +407,7 @@ internal static class V176SemanticGemmaRouterAndSlidingCamppTests
                 using var doc = JsonDocument.Parse(reqBody);
                 string c = doc.RootElement.GetProperty("content").GetString() ?? "";
                 int offset = queuedModel == "model-A" ? 0 : 500;
-                int id = c switch { "wait" => TokenWait + offset, "chat" => TokenChat + offset, "run" => TokenRun + offset, "change" => TokenChange + offset, "stop" => TokenStop + offset, _ => 1 };
+                int id = c switch { "wait" => TokenWait + offset, "chat" => TokenChat + offset, "run" => TokenRun + offset, _ => 1 };
                 return JsonResponse($"{{\"tokens\":[{id}]}}");
             }
             if (path == "/apply-template")
@@ -588,28 +428,27 @@ internal static class V176SemanticGemmaRouterAndSlidingCamppTests
                     swapEntered.TrySetResult();
                     await releaseSwap.Task.WaitAsync(ct).ConfigureAwait(false);
                     queuedModel = "model-B";
-                    return JsonResponse(BuildRouterCompletionJson(0.05, 0.05, 0.80, 0.05, 0.05, model: "model-B"));
+                    return JsonResponse(BuildRouterCompletionJson(0.05, 0.15, 0.80, model: "model-B"));
                 }
 
                 int off = queuedModel == "model-A" ? 0 : 500;
                 string json = $"{{\"model\":\"{queuedModel}\",\"tokens_predicted\":1,\"completion_probabilities\":[{{\"top_probs\":[" +
-                    $"{{\"id\":{TokenWait + off},\"prob\":0.05}},{{\"id\":{TokenChat + off},\"prob\":0.05}},{{\"id\":{TokenRun + off},\"prob\":0.80}},{{\"id\":{TokenChange + off},\"prob\":0.05}},{{\"id\":{TokenStop + off},\"prob\":0.05}}" +
+                    $"{{\"id\":{TokenWait + off},\"prob\":0.05}},{{\"id\":{TokenChat + off},\"prob\":0.15}},{{\"id\":{TokenRun + off},\"prob\":0.80}}" +
                     "]}]}" ;
                 return JsonResponse(json);
             }
             return new HttpResponseMessage(HttpStatusCode.NotFound);
         });
 
-        using var queuedSwapClient = new LlamaGemmaDecisionClient(new Uri("http://127.0.0.1:8088/"), queuedSwapHandler);
-        VoiceRouterVerdict warmBaseline = await queuedSwapClient.RouteAsync(new VoiceRouterInput(VoiceRouterState.Idle, "", false, "打开计算器")).ConfigureAwait(false);
+        using var queuedSwapClient = new LocalDecisionSidecar(new Uri("http://127.0.0.1:8088/"), queuedSwapHandler);
+        VoiceRouterVerdict warmBaseline = await queuedSwapClient.RouteAsync(new VoiceRouterInput("打开计算器")).ConfigureAwait(false);
         check(warmBaseline.Decision == SemanticVoiceRouteDecision.Run && !warmBaseline.IsFallback,
             "v1.76: queued model-swap test establishes model-A baseline cleanly");
 
-        Task<VoiceRouterVerdict> callerA = queuedSwapClient.RouteAsync(new VoiceRouterInput(VoiceRouterState.Running, "打开计算器", false, "触发换模"));
+        Task<VoiceRouterVerdict> callerA = queuedSwapClient.RouteAsync(new VoiceRouterInput("触发换模"));
         await swapEntered.Task.WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false);
 
-        // Caller B acquires cached model-A setup and queues behind caller A on Slot-0.
-        Task<VoiceRouterVerdict> callerB = queuedSwapClient.RouteAsync(new VoiceRouterInput(VoiceRouterState.Idle, "", false, "打开画图"));
+        Task<VoiceRouterVerdict> callerB = queuedSwapClient.RouteAsync(new VoiceRouterInput("打开画图"));
         await Task.Delay(30).ConfigureAwait(false);
         releaseSwap.TrySetResult();
 
@@ -791,16 +630,14 @@ internal static class V176SemanticGemmaRouterAndSlidingCamppTests
     }
 
     private static string BuildRouterCompletionJson(
-        double pWait, double pChat, double pRun, double pChange, double pStop, string? model = null)
+        double pWait, double pChat, double pRun, string? model = null)
     {
         string modelField = model is null ? string.Empty : $"\"model\":\"{model}\",";
         return "{" + modelField +
             "\"tokens_predicted\":1,\"completion_probabilities\":[{\"top_probs\":[" +
             $"{{\"id\":{TokenWait},\"prob\":{pWait:0.####}}}," +
             $"{{\"id\":{TokenChat},\"prob\":{pChat:0.####}}}," +
-            $"{{\"id\":{TokenRun},\"prob\":{pRun:0.####}}}," +
-            $"{{\"id\":{TokenChange},\"prob\":{pChange:0.####}}}," +
-            $"{{\"id\":{TokenStop},\"prob\":{pStop:0.####}}}" +
+            $"{{\"id\":{TokenRun},\"prob\":{pRun:0.####}}}" +
             "]}]}";
     }
 
