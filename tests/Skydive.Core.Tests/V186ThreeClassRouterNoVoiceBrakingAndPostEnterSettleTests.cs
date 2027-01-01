@@ -313,9 +313,62 @@ internal static class V186ThreeClassRouterNoVoiceBrakingAndPostEnterSettleTests
                 !routedTexts.Any(t => t.Contains("普通闲聊A", StringComparison.Ordinal)) &&
                 coordHost.RunGoals.Count == 1 &&
                 !coordHost.RunGoals[0].Contains("普通闲聊A", StringComparison.Ordinal) &&
-                coordHost.RunGoals[0].Contains("打开计算器B", StringComparison.Ordinal);
+                coordHost.RunGoals[0].Contains("打开计算器B", StringComparison.Ordinal) &&
+                coordHost.DiscardedUids.Contains("uConfirmOnlyA", StringComparer.Ordinal);
             check(prunedAOnlyBeforeRouter,
-                $"v1.86 R4 P1#5: expired ConfirmOnlyReviewId Final A is pruned per-UID before routing while preserving normal Final B (routed=[{string.Join("|", routedTexts)}], goals=[{string.Join("|", coordHost.RunGoals)}])");
+                $"v1.86 R4/R5 P1#5: expired ConfirmOnlyReviewId Final A is pruned per-UID before routing, releases voice hold via OnStaleTriggerDiscarded, and preserves normal Final B (routed=[{string.Join("|", routedTexts)}], discarded=[{string.Join("|", coordHost.DiscardedUids)}])");
+
+            // R5 P1#5 part 1 & 2:
+            // (a) Rejected-at-ingest ConfirmOnlyReviewId Final releases voice hold via OnStaleTriggerDiscarded;
+            // (b) A stale preHost=Running snapshot must NOT prune a brand-new Review's concurrent confirm-only Final!
+            coordHost.DiscardedUids.Clear();
+            coordHost.State = VoiceRouterState.Running;
+            coordHost.ActiveReviewId = null;
+            Guid staleRev = Guid.NewGuid();
+            coord.IngestFinal("别点", "uRejectedAtIngest",
+                trigger: new VoiceRouteTriggerContext("uRejectedAtIngest", OnsetReviewId: staleRev, IsAuthoritativeFinal: true, ConfirmOnlyReviewId: staleRev));
+            check(coordHost.DiscardedUids.Contains("uRejectedAtIngest", StringComparer.Ordinal),
+                "v1.86 R5 P1#5: rejected-at-ingest ConfirmOnlyReviewId Final calls OnStaleTriggerDiscarded to release voice hold");
+
+            Guid newRevId = Guid.NewGuid();
+            int captureHookFired = 0;
+            var r5Done = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var r5Host = new ConfirmOnlyFakeHost
+            {
+                State = VoiceRouterState.Running,
+                ActiveReviewId = null,
+                OnConfirmPendingVoiceRunHook = (txt, revId) =>
+                {
+                    if (revId == newRevId && txt.Contains("取消新卡片", StringComparison.Ordinal))
+                        r5Done.TrySetResult(true);
+                }
+            };
+            using var r5Coord = new SingleTrackVoiceCoordinator(
+                r5Host,
+                (input, _, _, _, _) => Task.FromResult(new VoiceRouterVerdict(SemanticVoiceRouteDecision.Run, new Dictionary<SemanticVoiceRouteDecision, double>(), 1.0)));
+            r5Host.OnCaptureStateHook = () =>
+            {
+                // On the drain loop's first preHost capture (after partial seeded feed), return Running,
+                // then concurrently open newRevId and ingest a legitimate confirm-only cancel Final BEFORE drain locks _gate!
+                if (Interlocked.Increment(ref captureHookFired) == 2)
+                {
+                    var staleSnapshot = new SingleTrackHostState(VoiceRouterState.Running, 1, null, null, false, false, "TestApp");
+                    r5Host.State = VoiceRouterState.ConfirmPending;
+                    r5Host.ActiveReviewId = newRevId;
+                    r5Host.ReviewOnsetUtteranceId = "uNewRevCancel";
+                    r5Coord.IngestFinal("取消新卡片", "uNewRevCancel",
+                        trigger: new VoiceRouteTriggerContext("uNewRevCancel", OnsetReviewId: newRevId, IsAuthoritativeFinal: true, ConfirmOnlyReviewId: newRevId));
+                    return staleSnapshot;
+                }
+                return null;
+            };
+            r5Coord.IngestPartial("背景部分", "uBgPartial");
+            bool r5Completed = await r5Done.Task.WaitAsync(TimeSpan.FromSeconds(3)).ConfigureAwait(false);
+            await r5Coord.WhenIdle.WaitAsync(TimeSpan.FromSeconds(2)).ConfigureAwait(false);
+            check(r5Completed &&
+                  r5Host.ConfirmFinals.Any(f => f.ReviewId == newRevId && f.Text.Contains("取消新卡片", StringComparison.Ordinal)) &&
+                  !r5Host.DiscardedUids.Contains("uNewRevCancel", StringComparer.Ordinal),
+                $"v1.86 R5 P1#5: stale preHost=Running snapshot never prunes concurrent new Review confirm-only cancel Final (confirmFinals={r5Host.ConfirmFinals.Count}, discarded=[{string.Join("|", r5Host.DiscardedUids)}])");
         }
     }
 
@@ -666,8 +719,20 @@ internal static class V186ThreeClassRouterNoVoiceBrakingAndPostEnterSettleTests
         public VoiceRouterState State { get; set; } = VoiceRouterState.Idle;
         public long TurnEpoch { get; set; } = 1;
         public Guid? ActiveReviewId { get; set; }
+        public string? ReviewOnsetUtteranceId { get; set; }
         public List<string> RunGoals { get; } = [];
-        public SingleTrackHostState CaptureState() => new(State, TurnEpoch, ActiveReviewId, null, false, false, "TestApp");
+        public List<string> DiscardedUids { get; } = [];
+        public List<(string Text, string? UtteranceId, Guid ReviewId)> ConfirmFinals { get; } = [];
+        public Action<string, Guid>? OnConfirmPendingVoiceRunHook { get; set; }
+        public void OnStaleTriggerDiscarded(IReadOnlyList<string> utteranceIds, VoiceRouteTriggerContext? trigger)
+        {
+            foreach (string uid in utteranceIds)
+                if (!string.IsNullOrEmpty(uid))
+                    DiscardedUids.Add(uid);
+        }
+        public Func<SingleTrackHostState?>? OnCaptureStateHook { get; set; }
+        public SingleTrackHostState CaptureState() =>
+            OnCaptureStateHook?.Invoke() ?? new(State, TurnEpoch, ActiveReviewId, ReviewOnsetUtteranceId, false, false, "TestApp");
         public LiveSpeakerHint GetLiveSpeakerHint(string? utteranceId) => LiveSpeakerHint.Unknown;
         public Task OnRunFromIdleAsync(string goal, IReadOnlyList<string> utteranceIds, bool speechConfirmed, long preAwaitEpoch, CancellationToken ct)
         {
@@ -677,6 +742,21 @@ internal static class V186ThreeClassRouterNoVoiceBrakingAndPostEnterSettleTests
         public Task OnRedirectConfirmedAsync(string replacementGoal, IReadOnlyList<string> utteranceIds, long preAwaitEpoch, CancellationToken ct) => Task.CompletedTask;
         public Task OnCancelPartialRedirectAsync(long preAwaitEpoch, CancellationToken ct) => Task.CompletedTask;
         public Task OnStopAsync(VoiceRouterState originState, long preAwaitEpoch, Guid? originReviewId, IReadOnlyList<string> retiredUtteranceIds, CancellationToken ct) => Task.CompletedTask;
+        public Task<Task<AgentTurnReport?>?> OnConfirmPendingVoiceRunAsync(
+            string finalText,
+            IReadOnlyList<string> utteranceIds,
+            IReadOnlyList<SingleTrackPlan.GoalSegment> segments,
+            long preAwaitEpoch,
+            Guid reviewId,
+            ActionReviewVoiceMatch deterministicMatch,
+            VoiceRouteTriggerContext? trigger,
+            CancellationToken ct)
+        {
+            string? uid = utteranceIds.Count > 0 ? utteranceIds[0] : null;
+            ConfirmFinals.Add((finalText, uid, reviewId));
+            OnConfirmPendingVoiceRunHook?.Invoke(finalText, reviewId);
+            return Task.FromResult<Task<AgentTurnReport?>?>(null);
+        }
         public Task OnConfirmPendingFinalAsync(string finalText, string? utteranceId, Guid reviewId, ActionReviewVoiceMatch deterministicMatch, CancellationToken ct) => Task.CompletedTask;
         public Task OnCancelUnconfirmedTurnAsync(long preAwaitEpoch, CancellationToken ct) => Task.CompletedTask;
     }

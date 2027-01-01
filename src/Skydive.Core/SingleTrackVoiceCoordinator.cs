@@ -619,7 +619,7 @@ public sealed class SingleTrackVoiceCoordinator : IDisposable
     private readonly RouterRecentAmbientBuffer _ambientBuffer;
     private readonly CancellationTokenSource _disposeCts = new();
     private readonly List<FinalRouteWaiter> _pendingFinalWaiters = [];
-    private readonly Dictionary<string, Guid> _confirmOnlyReviewIdByUid = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, (Guid ReviewId, ulong IngestedFeedRevision)> _confirmOnlyReviewIdByUid = new(StringComparer.Ordinal);
 
     private VoiceRouteTriggerContext? _latestTriggerContext;
     private VoiceRouterState? _lastEvaluatedRouterState;
@@ -1057,26 +1057,32 @@ public sealed class SingleTrackVoiceCoordinator : IDisposable
         string? normUid = string.IsNullOrWhiteSpace(utteranceId) ? null : utteranceId.Trim();
         cancelEpoch = hostState.TurnEpoch;
         bool runInline = false;
+        bool rejectedExpiredConfirmOnly = false;
+        VoiceRouteTriggerContext effectiveTrigger = trigger ?? new VoiceRouteTriggerContext(normUid, IsAuthoritativeFinal: true);
 
         lock (_gate)
         {
             if (_disposed)
                 return false;
 
-            VoiceRouteTriggerContext effectiveTrigger = trigger ?? new VoiceRouteTriggerContext(normUid, IsAuthoritativeFinal: true);
-            if (effectiveTrigger.ConfirmOnlyReviewId is { } confirmOnlyId)
+            if (effectiveTrigger.ConfirmOnlyReviewId is { } confirmOnlyId &&
+                (hostState.State != VoiceRouterState.ConfirmPending || hostState.ActiveReviewId != confirmOnlyId))
             {
-                if (hostState.State != VoiceRouterState.ConfirmPending || hostState.ActiveReviewId != confirmOnlyId)
-                    return false;
-                if (normUid is not null)
-                    _confirmOnlyReviewIdByUid[normUid] = confirmOnlyId;
+                rejectedExpiredConfirmOnly = true;
             }
-            else if (normUid is not null)
+            else
             {
-                _confirmOnlyReviewIdByUid.Remove(normUid);
-            }
-            UpdateLatestTriggerContextLocked(effectiveTrigger);
-            bool hadContent = _feed.IngestFinal(text, normUid, now, activeNewerUtteranceId, singleUtteranceOnly: singleUid);
+                UpdateLatestTriggerContextLocked(effectiveTrigger);
+                bool hadContent = _feed.IngestFinal(text, normUid, now, activeNewerUtteranceId, singleUtteranceOnly: singleUid);
+                if (effectiveTrigger.ConfirmOnlyReviewId is { } validConfirmOnlyId)
+                {
+                    if (normUid is not null)
+                        _confirmOnlyReviewIdByUid[normUid] = (validConfirmOnlyId, _feed.Revision);
+                }
+                else if (normUid is not null)
+                {
+                    _confirmOnlyReviewIdByUid.Remove(normUid);
+                }
 
             if (trimmed.Length == 0)
             {
@@ -1128,6 +1134,13 @@ public sealed class SingleTrackVoiceCoordinator : IDisposable
                     ScheduleDrainLocked();
                 }
             }
+            }
+        }
+
+        if (rejectedExpiredConfirmOnly)
+        {
+            _host.OnStaleTriggerDiscarded(normUid is not null ? [normUid] : [], effectiveTrigger);
+            return false;
         }
 
         return runInline;
@@ -1230,21 +1243,56 @@ public sealed class SingleTrackVoiceCoordinator : IDisposable
         _ = RetireAllWorkAndReset(clearCompletedAnchor: clearCompletedAnchor, clearAmbient: true);
     }
 
-    private bool PruneExpiredConfirmOnlySegmentsLocked(SingleTrackHostState hostState)
+    private void SyncConfirmOnlyTrackingWithFeedLocked()
     {
+        if (_confirmOnlyReviewIdByUid.Count == 0)
+            return;
+        if (_feed.IsEmpty)
+        {
+            _confirmOnlyReviewIdByUid.Clear();
+            return;
+        }
+        HashSet<string> live = new(_feed.UtteranceIds, StringComparer.Ordinal);
+        List<string>? dead = null;
+        foreach (string uid in _confirmOnlyReviewIdByUid.Keys)
+        {
+            if (!live.Contains(uid))
+                (dead ??= []).Add(uid);
+        }
+        if (dead is not null)
+        {
+            foreach (string uid in dead)
+                _confirmOnlyReviewIdByUid.Remove(uid);
+        }
+    }
+
+    private bool PruneExpiredConfirmOnlySegmentsLocked(
+        SingleTrackHostState hostState,
+        ulong maxRevisionToPrune,
+        out List<string>? prunedUids)
+    {
+        prunedUids = null;
+        SyncConfirmOnlyTrackingWithFeedLocked();
         if (_confirmOnlyReviewIdByUid.Count == 0)
             return false;
         HashSet<string>? expired = null;
-        foreach (var (uid, reqRevId) in _confirmOnlyReviewIdByUid)
+        foreach (var (uid, entry) in _confirmOnlyReviewIdByUid)
         {
-            if (hostState.State != VoiceRouterState.ConfirmPending || hostState.ActiveReviewId != reqRevId)
+            // PR #196 R5 P1#5: Strictly bound pruning to entries ingested at or before maxRevisionToPrune
+            // (which was captured BEFORE hostState!) so an older Running snapshot can NEVER prune a newer
+            // Review's confirm-only cancel Final that arrived concurrently!
+            if (entry.IngestedFeedRevision > maxRevisionToPrune)
+                continue;
+            if (hostState.State != VoiceRouterState.ConfirmPending || hostState.ActiveReviewId != entry.ReviewId)
                 (expired ??= new HashSet<string>(StringComparer.Ordinal)).Add(uid);
         }
         if (expired is null)
             return false;
+        prunedUids = new List<string>(expired.Count);
         foreach (string uid in expired)
         {
             _confirmOnlyReviewIdByUid.Remove(uid);
+            prunedUids.Add(uid);
             if (string.Equals(_latestTriggerContext?.TriggerUid, uid, StringComparison.Ordinal))
                 _latestTriggerContext = null;
         }
@@ -1298,7 +1346,16 @@ public sealed class SingleTrackVoiceCoordinator : IDisposable
         {
             while (!ct.IsCancellationRequested)
             {
-                // 1. Capture host state outside coordinator lock, then snapshot feed + plan atomically under _gate.
+                // 1. Freeze feed revision BEFORE capturing host state so preHost ONLY prunes confirm-only
+                //    entries already ingested before preHost was observed!
+                ulong preCaptureFeedRevision;
+                lock (_gate)
+                {
+                    if (_disposed || _drainGeneration != startGeneration)
+                        return;
+                    preCaptureFeedRevision = _feed.Revision;
+                }
+
                 SingleTrackHostState preHost = _host.CaptureState();
                 if (preHost.IsMutedOrUnavailable)
                 {
@@ -1306,6 +1363,7 @@ public sealed class SingleTrackVoiceCoordinator : IDisposable
                     lock (_gate)
                     {
                         _feed.Clear();
+                        _confirmOnlyReviewIdByUid.Clear();
                         mutedWaiters = new List<FinalRouteWaiter>(_pendingFinalWaiters);
                         _pendingFinalWaiters.Clear();
                     }
@@ -1325,7 +1383,10 @@ public sealed class SingleTrackVoiceCoordinator : IDisposable
                 VoiceRouterState? prevEvalState;
                 LiveSpeakerHint? prevEvalSpeaker;
                 bool suppressedByCompletedAnchor = false;
+                bool feedEmptyAfterPrePrune = false;
+                bool needFreshHostReSample = false;
                 List<FinalRouteWaiter>? suppressedWaiters = null;
+                List<string>? prePrunedConfirmUids = null;
                 double now = _clock();
 
                 lock (_gate)
@@ -1335,38 +1396,79 @@ public sealed class SingleTrackVoiceCoordinator : IDisposable
 
                     _drainNeedsRepass = false;
                     _feed.PruneExpired(now);
-                    _ = PruneExpiredConfirmOnlySegmentsLocked(preHost);
+                    _ = PruneExpiredConfirmOnlySegmentsLocked(preHost, preCaptureFeedRevision, out prePrunedConfirmUids);
                     if (_feed.IsEmpty)
                     {
                         suppressedWaiters = new List<FinalRouteWaiter>(_pendingFinalWaiters);
                         _pendingFinalWaiters.Clear();
-                        if (suppressedWaiters.Count > 0)
-                            ResolveWaiters(suppressedWaiters, null);
-                        break;
+                        feedEmptyAfterPrePrune = true;
+                        text = string.Empty;
+                        uids = [];
+                        snapshotSegmentKeys = [];
+                        speechConfirmed = false;
+                        revision = 0;
+                        lastEvalRev = 0;
+                        activeGoal = string.Empty;
+                        activeUid = null;
+                        triggerCtx = null;
+                        prevEvalState = null;
+                        prevEvalSpeaker = null;
                     }
-
-                    revision = _feed.Revision;
-                    lastEvalRev = _feed.LastEvaluatedRevision;
-                    text = _feed.Text;
-                    uids = _feed.UtteranceIds;
-                    snapshotSegmentKeys = _feed.SnapshotSegmentKeys();
-                    speechConfirmed = _feed.SpeechConfirmed;
-                    triggerCtx = _latestTriggerContext;
-                    activeUid = triggerCtx?.TriggerUid ?? _feed.ActiveUtteranceId ?? (uids.Count > 0 ? uids[^1] : null);
-                    activeGoal = _plan.IsActive ? _plan.ActiveGoal : string.Empty;
-                    prevEvalState = _lastEvaluatedRouterState;
-                    prevEvalSpeaker = _lastEvaluatedLiveSpeaker;
-
-                    if (preHost.State == VoiceRouterState.Idle &&
-                        speechConfirmed &&
-                        _plan.ShouldSuppressCompletedFinal(text, uids, now))
+                    else if (_feed.Revision != preCaptureFeedRevision && _confirmOnlyReviewIdByUid.Count > 0)
                     {
-                        _ = _feed.ConsumeAll();
-                        _latestTriggerContext = null;
-                        suppressedWaiters = DetachWaitersUpToLocked(revision);
-                        suppressedByCompletedAnchor = true;
+                        // A confirm-only Final arrived concurrently after preCaptureFeedRevision; re-sample preHost!
+                        needFreshHostReSample = true;
+                        text = string.Empty;
+                        uids = [];
+                        snapshotSegmentKeys = [];
+                        speechConfirmed = false;
+                        revision = 0;
+                        lastEvalRev = 0;
+                        activeGoal = string.Empty;
+                        activeUid = null;
+                        triggerCtx = null;
+                        prevEvalState = null;
+                        prevEvalSpeaker = null;
+                    }
+                    else
+                    {
+                        revision = _feed.Revision;
+                        lastEvalRev = _feed.LastEvaluatedRevision;
+                        text = _feed.Text;
+                        uids = _feed.UtteranceIds;
+                        snapshotSegmentKeys = _feed.SnapshotSegmentKeys();
+                        speechConfirmed = _feed.SpeechConfirmed;
+                        triggerCtx = _latestTriggerContext;
+                        activeUid = triggerCtx?.TriggerUid ?? _feed.ActiveUtteranceId ?? (uids.Count > 0 ? uids[^1] : null);
+                        activeGoal = _plan.IsActive ? _plan.ActiveGoal : string.Empty;
+                        prevEvalState = _lastEvaluatedRouterState;
+                        prevEvalSpeaker = _lastEvaluatedLiveSpeaker;
+
+                        if (preHost.State == VoiceRouterState.Idle &&
+                            speechConfirmed &&
+                            _plan.ShouldSuppressCompletedFinal(text, uids, now))
+                        {
+                            _ = _feed.ConsumeAll();
+                            _confirmOnlyReviewIdByUid.Clear();
+                            _latestTriggerContext = null;
+                            suppressedWaiters = DetachWaitersUpToLocked(revision);
+                            suppressedByCompletedAnchor = true;
+                        }
                     }
                 }
+
+                if (prePrunedConfirmUids is { Count: > 0 })
+                    _host.OnStaleTriggerDiscarded(prePrunedConfirmUids, null);
+
+                if (feedEmptyAfterPrePrune)
+                {
+                    if (suppressedWaiters is { Count: > 0 })
+                        ResolveWaiters(suppressedWaiters, null);
+                    break;
+                }
+
+                if (needFreshHostReSample)
+                    continue;
 
                 if (suppressedByCompletedAnchor)
                 {
@@ -1589,6 +1691,7 @@ public sealed class SingleTrackVoiceCoordinator : IDisposable
                 IReadOnlyList<string> inFlightGoalUids = [];
                 IReadOnlyList<string> consumedInFlightUids = [];
                 bool dispatchChat = false;
+                List<string>? postPrunedConfirmUids = null;
 
                 lock (_gate)
                 {
@@ -1603,7 +1706,7 @@ public sealed class SingleTrackVoiceCoordinator : IDisposable
                         _plan.TurnEpoch == (ulong)Math.Max(0, postHost.TurnEpoch) &&
                         !string.IsNullOrEmpty(activeUid) &&
                         _plan.UtteranceIds.Contains(activeUid, StringComparer.Ordinal);
-                    bool confirmOnlyPruned = PruneExpiredConfirmOnlySegmentsLocked(postHost);
+                    bool confirmOnlyPruned = PruneExpiredConfirmOnlySegmentsLocked(postHost, revision, out postPrunedConfirmUids);
                     bool confirmOnlyExpired =
                         triggerCtx?.ConfirmOnlyReviewId is { } confirmOnlyId &&
                         (postHost.State != VoiceRouterState.ConfirmPending || postHost.ActiveReviewId != confirmOnlyId);
@@ -1742,9 +1845,13 @@ public sealed class SingleTrackVoiceCoordinator : IDisposable
                     }
                 }
 
+                if (postPrunedConfirmUids is { Count: > 0 })
+                    _host.OnStaleTriggerDiscarded(postPrunedConfirmUids, null);
+
                 if (staleFrozenEpoch)
                 {
-                    _host.OnStaleTriggerDiscarded(uids, triggerCtx);
+                    if (postPrunedConfirmUids is null)
+                        _host.OnStaleTriggerDiscarded(uids, triggerCtx);
                     ResolveWaiters(settledWaiters, null);
                     continue;
                 }
