@@ -186,6 +186,73 @@ internal static class V186ThreeClassRouterNoVoiceBrakingAndPostEnterSettleTests
             check(cancelFedCleanly,
                 $"v1.86 #196: Confirm Gate voice Final cancel truncates trailing commands ({desktop.ExecutedTools.Count}) and feeds [Action review] status=cancelled_by_user + text to LLM ({cancelFedCleanly})");
         }
+
+        // 3. Codex R1 P1#3 + P1#4 + P1#6:
+        //    (a) HideAsync crossing review deadline after voice cancel still reports status=cancelled_by_user (NEVER Elapsed);
+        //    (b) Voice turned on MID text-turn still delivers [Updated goal] on Confirm correction;
+        //    (c) Focus drift during HideAsync after voice cancel fails closed (Interrupted)!
+        {
+            // (a) + (b): Text turn starts WITHOUT voice -> Confirm appears -> OnVoiceSessionStarted() mid-turn ->
+            //            voice cancel arrives BEFORE 60ms deadline -> HideAsync waits 90ms crossing deadline ->
+            //            still reports status=cancelled_by_user AND delivers [Updated goal]!
+            var hideDelayHost = new DelayHideReviewHost(hideDelayMs: 90);
+            var desktop = new V186Desktop { ReviewHost = hideDelayHost };
+            var model = new ScriptedTurnModel(
+                (_, _) => Task.FromResult("confirm 60 20,20\n"),
+                (_, _) => Task.FromResult("say \"Cancelled cleanly\"\ndone\n"));
+            using var session = CreateSession(model, desktop);
+            // Notice: voice is NOT started before SubmitTurnAsync (text turn)!
+            Task<AgentTurnReport> turn = session.SubmitTurnAsync("Text-origin send email", fromVoice: false);
+            _ = await WaitForReviewAsync(session).ConfigureAwait(false);
+            session.OnVoiceSessionStarted(); // Voice enabled mid-text-turn!
+            session.OnVoiceSpeechStarted("uMidVoiceCancel");
+            _ = await session.HandleVoiceFinalTranscriptAsync("别发了", near, "uMidVoiceCancel").ConfigureAwait(false);
+            AgentTurnReport rep = await turn.WaitAsync(TimeSpan.FromSeconds(3)).ConfigureAwait(false);
+            ModelTurnRequest? round2 = model.Requests.Count >= 2 ? model.Requests[1] : null;
+            bool cancelSurvivedHideDeadlineAndMidTurnVoice =
+                rep.Completed &&
+                round2 is not null &&
+                round2.UserText.Contains("[Action review] status=cancelled_by_user", StringComparison.Ordinal) &&
+                !round2.UserText.Contains("status=elapsed", StringComparison.Ordinal) &&
+                round2.UserText.Contains("别发了", StringComparison.Ordinal);
+
+            // (c): Focus drift during HideAsync after voice cancel MUST fail closed (Interrupted, 0 round-2 calls)!
+            var driftHideGate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var driftHideEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var driftHost = new DelayHideReviewHost(hideDelayMs: 0, onHideEntered: driftHideEntered, hideGate: driftHideGate);
+            var driftDesktop = new V186Desktop { ReviewHost = driftHost };
+            var driftModel = new ScriptedTurnModel(
+                (_, _) => Task.FromResult("confirm 15000 20,20\n"),
+                (_, _) => Task.FromResult("done\n"));
+            using var driftSession = CreateSession(driftModel, driftDesktop);
+            driftSession.OnVoiceSessionStarted();
+            Task<AgentTurnReport> driftTurn = driftSession.SubmitTurnAsync("Drift cancel", fromVoice: false);
+            _ = await WaitForReviewAsync(driftSession).ConfigureAwait(false);
+            driftSession.OnVoiceSpeechStarted("uDriftCancel");
+            _ = await driftSession.HandleVoiceFinalTranscriptAsync("别发了", near, "uDriftCancel").ConfigureAwait(false);
+            await driftHideEntered.Task.WaitAsync(TimeSpan.FromSeconds(2)).ConfigureAwait(false);
+            driftDesktop.CurrentFocus = new LiveFocusIdentity(999, 9999, 1); // Focus drifted during HideAsync!
+            driftHideGate.TrySetResult();
+            AgentTurnReport driftRep = await driftTurn.WaitAsync(TimeSpan.FromSeconds(3)).ConfigureAwait(false);
+            bool focusDriftFailedClosed = driftRep.Interrupted && driftModel.Requests.Count == 1;
+
+            // (d) Codex R1 P1#5: MeetingAssist + Active confirms bound Owner cancel while rejecting high-conf Other!
+            var policy = new VoiceAdmissionPolicy();
+            var ownerMatch = new SpeakerMatchResult(SpeakerLabel.Owner, 0.90f, SpeakerMatchConfidence.High, true, 1200, AudioDeviceBucket.BuiltInMic,
+                new AcousticProximityMetrics(0.1, 0.002, 20, 5, AcousticProximityBand.Near), false);
+            var otherMatch = new SpeakerMatchResult(SpeakerLabel.Other(1), 0.15f, SpeakerMatchConfidence.High, true, 1200, AudioDeviceBucket.BuiltInMic,
+                new AcousticProximityMetrics(0.1, 0.002, 20, 5, AcousticProximityBand.Near), false);
+            var ownerBoundMeetingCancel = policy.EvaluateAddressee("别发了", ownerMatch, [], VoiceInteractionMode.MeetingAssist, true, 100.0, confirmPendingActive: true);
+            var otherBoundMeetingCancel = policy.EvaluateAddressee("别发了", otherMatch, [], VoiceInteractionMode.MeetingAssist, true, 100.0, confirmPendingActive: true);
+            var unheldPttBoundCancel = policy.EvaluateAddressee("别发了", ownerMatch, [], VoiceInteractionMode.PushToTalk, true, 100.0, isPushToTalkActive: false, confirmPendingActive: true);
+            bool meetingConfirmOk =
+                ownerBoundMeetingCancel.Kind == VoiceAdmissionDecisionKind.Admit &&
+                otherBoundMeetingCancel.Kind == VoiceAdmissionDecisionKind.IgnoreAmbient &&
+                unheldPttBoundCancel.Kind == VoiceAdmissionDecisionKind.IgnoreAmbient;
+
+            check(cancelSurvivedHideDeadlineAndMidTurnVoice && focusDriftFailedClosed && meetingConfirmOk,
+                $"v1.86 R1 P1#3/#4/#5/#6: hide-deadline cancel+mid-turn voice ({cancelSurvivedHideDeadlineAndMidTurnVoice}), focus-drift fail-closed ({focusDriftFailedClosed}), MeetingAssist bound confirm ({meetingConfirmOk})");
+        }
     }
 
     private static async Task TestIgnoredBargeInRemovesOnlyUnconfirmedPartialSegmentAsync(Action<bool, string> check)
@@ -258,8 +325,9 @@ internal static class V186ThreeClassRouterNoVoiceBrakingAndPostEnterSettleTests
               !AdaptiveWaitController.ShouldApplyPostEnterSettle([Cmd("press enter"), Cmd("done")]) &&
               !AdaptiveWaitController.ShouldApplyPostEnterSettle([Cmd("press enter"), Cmd("sleep 500")]) &&
               !AdaptiveWaitController.ShouldApplyPostEnterSettle([Cmd("press enter")], isLauncherContext: true) &&
+              !AdaptiveWaitController.ShouldApplyPostEnterSettle([Cmd("press enter")], lastCommandSucceeded: false) &&
               !AdaptiveWaitController.ShouldApplyPostEnterSettle([Cmd("hotkey win+s"), Cmd("text \"calc\""), Cmd("press return")]),
-            "v1.86 #196: ShouldApplyPostEnterSettle skips held Shift, trailing done/sleep, launcher context, and Windows Search hotkey batches");
+            "v1.86 #196: ShouldApplyPostEnterSettle skips held Shift, trailing done/sleep, failed last command, launcher context, and Windows Search hotkey batches");
     }
 
     private static async Task TestPostEnterSettleLiveSessionInterruptAndLauncherExemptionAsync(Action<bool, string> check)
@@ -324,6 +392,35 @@ internal static class V186ThreeClassRouterNoVoiceBrakingAndPostEnterSettleTests
                 actualMs < 900;
             check(wokeFast,
                 $"v1.86 #196: post-Enter settle interrupts immediately on epoch advance/stop (interrupted={rep.Interrupted}, actual_ms={settleEvent.Fields?["actual_ms"]})");
+        }
+
+        // 4. Codex R1 P1#8: Screen-access revocation during post-Enter settle wakes immediately AND skips CaptureScreenAsync!
+        {
+            var telemetry = new CapturingTelemetry();
+            var pressExecuted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var desktop = new V186Desktop
+            {
+                OnExecute = cmd => { if (cmd.Action is PressKeysAction) pressExecuted.TrySetResult(); }
+            };
+            var model = new ScriptedTurnModel(
+                (_, _) => Task.FromResult("press enter\n"),
+                (_, _) => Task.FromResult("done\n"));
+            using var session = CreateSession(model, desktop, telemetry, postEnterSettleMs: 1500);
+            Task<AgentTurnReport> turn = session.SubmitTurnAsync("Revoke screen during settle", fromVoice: false);
+            await pressExecuted.Task.WaitAsync(TimeSpan.FromSeconds(2)).ConfigureAwait(false);
+            int capturesBeforeRevoke = desktop.CaptureScreenCalls;
+            await Task.Delay(40).ConfigureAwait(false);
+            session.ScreenAccessEnabled = false;
+            AgentTurnReport rep = await turn.WaitAsync(TimeSpan.FromSeconds(2)).ConfigureAwait(false);
+            var settleEvent = telemetry.Events.FirstOrDefault(e => e.Name == "capture.post_enter_settle");
+            bool revokedNoCapture =
+                settleEvent.Name == "capture.post_enter_settle" &&
+                Equals(settleEvent.Fields["interrupted"], true) &&
+                settleEvent.Fields["actual_ms"] is int actualMs &&
+                actualMs < 900 &&
+                desktop.CaptureScreenCalls == capturesBeforeRevoke;
+            check(revokedNoCapture,
+                $"v1.86 R1 P1#8: screen-access revocation interrupts post-Enter settle immediately and skips CaptureScreenAsync (captures={desktop.CaptureScreenCalls}/{capturesBeforeRevoke}, actual_ms={settleEvent.Fields?["actual_ms"]})");
         }
     }
 
@@ -391,6 +488,29 @@ internal static class V186ThreeClassRouterNoVoiceBrakingAndPostEnterSettleTests
         public Task HideAsync(Guid id) => Task.CompletedTask;
     }
 
+    private sealed class DelayHideReviewHost(
+        int hideDelayMs,
+        TaskCompletionSource? onHideEntered = null,
+        TaskCompletionSource? hideGate = null) : IActionReviewHost
+    {
+        public Action<Guid, bool>? Respond { get; private set; }
+        public Task<ActionReviewTarget?> InspectAsync(WireAction action, CapturedFrame frame, DesktopPixel? anchor, LiveFocusIdentity focus, CancellationToken ct) =>
+            Task.FromResult<ActionReviewTarget?>(new ActionReviewTarget(ReviewActionKind.Pacing, new DesktopPixel(20, 20), focus, "TestApp"));
+        public Task<bool> ShowAsync(ActionReviewPrompt prompt, Action<Guid, bool> respond, CancellationToken ct)
+        {
+            Respond = respond;
+            return Task.FromResult(true);
+        }
+        public async Task HideAsync(Guid id)
+        {
+            onHideEntered?.TrySetResult();
+            if (hideGate is not null)
+                await hideGate.Task.ConfigureAwait(false);
+            if (hideDelayMs > 0)
+                await Task.Delay(hideDelayMs).ConfigureAwait(false);
+        }
+    }
+
     private sealed class ScriptedTurnModel(params Func<ModelTurnRequest, CancellationToken, Task<string>>[] turns) : IAgentModelClient
     {
         private int _index;
@@ -416,6 +536,7 @@ internal static class V186ThreeClassRouterNoVoiceBrakingAndPostEnterSettleTests
         private int _frameId;
         public ConcurrentQueue<string> ExecutedTools { get; } = new();
         public int WaitForSettleCalls { get; private set; }
+        public int CaptureScreenCalls => Volatile.Read(ref _frameId);
         public Action<WireCommand>? OnExecute { get; set; }
         public IActionReviewHost? ReviewHost { get; set; }
         public string ActiveAppName => "TestApp";

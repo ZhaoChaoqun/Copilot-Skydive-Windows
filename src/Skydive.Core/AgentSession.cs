@@ -3712,7 +3712,7 @@ public sealed partial class AgentSession : IDisposable
 
                 // Single-track dirty-goal drain: captures a mandatory fresh post-input screenshot (fail-closed on capture
                 // failure or revoked screen access!) and queues a single_track_drain continuation with full ActiveGoal!
-                async Task<AgentTurnReport?> PrepareSingleTrackDirtyGoalContinuationAsync(SingleTrackPlan.DirtyGoalSnapshot dirtyGoal)
+                async Task<(bool Queued, AgentTurnReport? TerminalReport)> PrepareSingleTrackDirtyGoalContinuationAsync(SingleTrackPlan.DirtyGoalSnapshot dirtyGoal)
                 {
                     long? dirtyVoiceGen = dirtyGoal.VoiceGeneration;
                     if (!dirtyGoal.SpeechConfirmed)
@@ -3730,7 +3730,7 @@ public sealed partial class AgentSession : IDisposable
                                 currentTurn.HardRevoked ||
                                 turnCt.IsCancellationRequested)
                             {
-                                return BuildInterruptedReport(currentTurn, stepsExecuted, totalToolCalls, turnStopwatch.ElapsedMilliseconds);
+                                return (false, BuildInterruptedReport(currentTurn, stepsExecuted, totalToolCalls, turnStopwatch.ElapsedMilliseconds));
                             }
                             dirtyVoiceGen ??= _voiceSessionGeneration;
                             currentTurn.SpeechConfirmedForDispatchedGoal = false;
@@ -3775,7 +3775,7 @@ public sealed partial class AgentSession : IDisposable
                     {
                         const string capFailMsg = "无法获取操作后的屏幕画面，已暂停验证。";
                         EmitSay(capFailMsg);
-                        return CompleteTurn(
+                        return (false, CompleteTurn(
                             currentTurn,
                             completed: false,
                             budgetExhausted: false,
@@ -3786,13 +3786,23 @@ public sealed partial class AgentSession : IDisposable
                             totalCaptureMs: totalCaptureMs,
                             firstTtfbMs: firstTtfbMs,
                             totalToolExecMs: totalToolExecMs,
-                            turnDoneMs: turnStopwatch.ElapsedMilliseconds);
+                            turnDoneMs: turnStopwatch.ElapsedMilliseconds));
+                    }
+
+                    // PR #196 R1 P1#7: Re-verify plan revision AFTER async screenshot capture so an unconfirmed
+                    // partial removed by voice.barge_in_ignored during capture is NEVER submitted to the main LLM!
+                    if (!_voiceCoordinator.IsPlanRevisionCurrent(currentTurn.Epoch, dirtyGoal.PlanRevision))
+                    {
+                        if (_voiceCoordinator.PeekDirtyGoalForContinuation(currentTurn.Epoch) is not { } refreshed)
+                            return (false, null);
+                        dirtyGoal = refreshed;
+                        dirtyVoiceGen = refreshed.VoiceGeneration ?? dirtyVoiceGen;
                     }
 
                     if (!dirtyGoal.SpeechConfirmed &&
                         !VerifyAndDowngradeUnconfirmedDirtyVoice(currentTurn, dirtyVoiceGen, turnCt))
                     {
-                        return BuildInterruptedReport(currentTurn, stepsExecuted, totalToolCalls, turnStopwatch.ElapsedMilliseconds);
+                        return (false, BuildInterruptedReport(currentTurn, stepsExecuted, totalToolCalls, turnStopwatch.ElapsedMilliseconds));
                     }
 
                     activeFrame = freshFrame;
@@ -3826,7 +3836,7 @@ public sealed partial class AgentSession : IDisposable
                         ["picture_w"] = freshFrame.ImageWidth,
                         ["picture_h"] = freshFrame.ImageHeight
                     });
-                    return null;
+                    return (true, null);
                 }
 
                 ModelTurnOutcome outcome;
@@ -3891,6 +3901,33 @@ public sealed partial class AgentSession : IDisposable
                         {
                             currentTurn.PhysicalInput?.FinishPicture(stepGeneration, committed: false);
                             return BuildInterruptedReport(currentTurn, stepsExecuted, totalToolCalls, turnStopwatch.ElapsedMilliseconds);
+                        }
+                        // PR #196 R1 P1#7: Re-verify dirty plan revision immediately before StreamTurnAsync so a
+                        // partial discarded by voice.barge_in_ignored between capture and send is NEVER sent to the LLM!
+                        if (currentStepDirtyGoalAck is { } pendingDirtyAck &&
+                            !_voiceCoordinator.IsPlanRevisionCurrent(currentTurn.Epoch, pendingDirtyAck.PlanRevision))
+                        {
+                            currentTurn.PhysicalInput?.FinishPicture(stepGeneration, committed: false);
+                            if (_voiceCoordinator.PeekDirtyGoalForContinuation(currentTurn.Epoch) is { } refreshedBeforeSend)
+                            {
+                                var (reQueued, reTerm) = await PrepareSingleTrackDirtyGoalContinuationAsync(refreshedBeforeSend).ConfigureAwait(false);
+                                if (reTerm is not null)
+                                    return reTerm;
+                                if (reQueued)
+                                    continue;
+                            }
+                            return CompleteTurn(
+                                currentTurn,
+                                completed: true,
+                                budgetExhausted: false,
+                                finalSay: string.Empty,
+                                stepsExecuted: stepsExecuted,
+                                totalToolCalls: totalToolCalls,
+                                stopReason: "completed",
+                                totalCaptureMs: totalCaptureMs,
+                                firstTtfbMs: firstTtfbMs,
+                                totalToolExecMs: totalToolExecMs,
+                                turnDoneMs: turnStopwatch.ElapsedMilliseconds);
                         }
                         outcome = await _model.StreamTurnAsync(
                             request,
@@ -4409,9 +4446,11 @@ public sealed partial class AgentSession : IDisposable
                     }
                     if (dirtyBeforePlainDone is { } plainDirtyGoal)
                     {
-                        if (await PrepareSingleTrackDirtyGoalContinuationAsync(plainDirtyGoal).ConfigureAwait(false) is { } failReport)
+                        var (queued, failReport) = await PrepareSingleTrackDirtyGoalContinuationAsync(plainDirtyGoal).ConfigureAwait(false);
+                        if (failReport is not null)
                             return failReport;
-                        continue;
+                        if (queued)
+                            continue;
                     }
                     if (_desktop.HeldInputs.Count > 0)
                         await SafeReleaseAllHeldInputsAsync().ConfigureAwait(false);
@@ -4461,7 +4500,6 @@ public sealed partial class AgentSession : IDisposable
 
                 // Execute parsed commands serially in FIFO order.
                 var executedCommands = new List<WireCommand>(parsedCommands.Count);
-                var succeededCommands = new List<WireCommand>(parsedCommands.Count);
                 var lineResults = new List<WireLineResult>(parsedCommands.Count);
                 var batchSayLines = new List<string>();
                 var recalledAttachments = new List<FrameAttachment>();
@@ -4470,6 +4508,7 @@ public sealed partial class AgentSession : IDisposable
                 long? explicitAttachmentsAccessRev = null;
                 var sleepCapturedFrames = new List<CapturedFrame>();
                 bool anyFailed = false;
+                bool lastExecutedCommandSucceeded = false;
                 bool batchTruncated = false;
                 bool needsPostActionSettle = false;
                 bool submittedLauncherCommitInBatch = false;
@@ -6749,8 +6788,7 @@ public sealed partial class AgentSession : IDisposable
                     totalToolExecMs += toolSw.ElapsedMilliseconds;
 
                     executedCommands.Add(cmd);
-                    if (result.Ok)
-                        succeededCommands.Add(cmd);
+                    lastExecutedCommandSucceeded = result.Ok;
                     lineResults.Add(new WireLineResult(cmd.RawLine, cmd.ToolName, result.Ok, result.SummaryJson));
                     if (result.Ok && cmd.Action is not InvalidCommandAction)
                         effectiveCompletedCommandCount++;
@@ -7031,9 +7069,11 @@ public sealed partial class AgentSession : IDisposable
 
                 if (!shouldYieldBeforeTerminal && dirtyBeforeTerminal is { } terminalDirtyGoal)
                 {
-                    if (await PrepareSingleTrackDirtyGoalContinuationAsync(terminalDirtyGoal).ConfigureAwait(false) is { } failReport)
+                    var (queued, failReport) = await PrepareSingleTrackDirtyGoalContinuationAsync(terminalDirtyGoal).ConfigureAwait(false);
+                    if (failReport is not null)
                         return failReport;
-                    continue;
+                    if (queued)
+                        continue;
                 }
 
                 if (shouldYieldBeforeTerminal)
@@ -7322,9 +7362,11 @@ public sealed partial class AgentSession : IDisposable
                     if (!IsVoiceMutedNow &&
                         _voiceCoordinator.PeekDirtyGoalForContinuation(currentTurn.Epoch) is { } coalescedDirty)
                     {
-                        if (await PrepareSingleTrackDirtyGoalContinuationAsync(coalescedDirty).ConfigureAwait(false) is { } failReport)
+                        var (queued, failReport) = await PrepareSingleTrackDirtyGoalContinuationAsync(coalescedDirty).ConfigureAwait(false);
+                        if (failReport is not null)
                             return failReport;
-                        continue;
+                        if (queued)
+                            continue;
                     }
                 }
 
@@ -7333,9 +7375,11 @@ public sealed partial class AgentSession : IDisposable
                 if (!IsVoiceMutedNow &&
                     _voiceCoordinator.PeekDirtyGoalForContinuation(currentTurn.Epoch) is { } midTurnDirty)
                 {
-                    if (await PrepareSingleTrackDirtyGoalContinuationAsync(midTurnDirty).ConfigureAwait(false) is { } failReport)
+                    var (queued, failReport) = await PrepareSingleTrackDirtyGoalContinuationAsync(midTurnDirty).ConfigureAwait(false);
+                    if (failReport is not null)
                         return failReport;
-                    continue;
+                    if (queued)
+                        continue;
                 }
 
                 // Wait for screen settle after desktop mutations and build continuation screenshots
@@ -7343,7 +7387,7 @@ public sealed partial class AgentSession : IDisposable
                 // uses sequence-aware 32x20 motion stabilization for rapid unmodified keyboard bursts, per PR #36).
                 FrameAttachment? settledAttachment = null;
                 long? settledAttachmentAccessRev = null;
-                if ((needsPostActionSettle || requiresFreshObservation) && !abortedOnBatchCap && TryReadScreenAccessRevision(out long settleAccessRev))
+                if ((needsPostActionSettle || requiresFreshObservation) && !abortedOnBatchCap && TryReadScreenAccessRevision(out long settleAccessRev, out CancellationToken settleRevokeCt))
                 {
                     UpdateSnapshot(s => s with
                     {
@@ -7358,10 +7402,12 @@ public sealed partial class AgentSession : IDisposable
                     bool settled;
 
                     // PR #196: Configurable, interruptible post-Enter UI settle (default 350ms, 0 disables)
-                    // after commit keys (`press enter`/`return`/`ctrl+enter`) NOT followed by stop/sleep and NOT
-                    // submitting a Windows Search/Start launcher query, so Electron/web chat apps finish rendering
-                    // before the continuation screenshot without stacking a second WaitForSettleAsync wait.
+                    // after commit keys (`press enter`/`return`/`ctrl+enter`) where the actual final executed command
+                    // succeeded, NOT followed by stop/sleep and NOT submitting a Windows Search/Start launcher query,
+                    // linked to BOTH stepCt and screen-access revocation token so physical takeover & permission
+                    // revocations interrupt immediately without falling into plain CaptureScreenAsync!
                     bool postEnterSettled = false;
+                    bool postEnterScreenRevoked = false;
                     int postEnterSettleMs = (int)Math.Round(Math.Clamp(
                         double.IsFinite(_options.PostEnterSettleMs) ? _options.PostEnterSettleMs : SkydiveEnvConfig.DefaultPostEnterSettleMs,
                         0.0,
@@ -7379,37 +7425,44 @@ public sealed partial class AgentSession : IDisposable
                                 SessionCaptureCoordinator.ClassifySearchOverlay(liveSearchSnap) is SearchOverlayState.QueryReady or SearchOverlayState.ResultReady;
                         }
                         if (AdaptiveWaitController.ShouldApplyPostEnterSettle(
-                            succeededCommands,
+                            executedCommands,
                             isLauncherContext: submittedLauncherCommitInBatch || launcherVisibleNow,
-                            heldInputs: _desktop.HeldInputs))
+                            heldInputs: _desktop.HeldInputs,
+                            lastCommandSucceeded: lastExecutedCommandSucceeded))
                         {
-                            string commitKeyLabel = AdaptiveWaitController.ExtractCommitKeyLabel(succeededCommands[^1].Action);
+                            string commitKeyLabel = AdaptiveWaitController.ExtractCommitKeyLabel(executedCommands[^1].Action);
                             var postEnterSw = Stopwatch.StartNew();
                             CommandInputScope prevDemand = currentTurn.InputDemand;
                             currentTurn.InputDemand = CommandInputScope.MouseButton | CommandInputScope.Keyboard;
                             bool interrupted;
+                            bool physicalConflictDuringSettle;
+                            using var postEnterCts = CancellationTokenSource.CreateLinkedTokenSource(stepCt, settleRevokeCt);
                             try
                             {
                                 bool preInterrupted =
                                     turnCt.IsCancellationRequested ||
-                                    stepCt.IsCancellationRequested ||
+                                    postEnterCts.Token.IsCancellationRequested ||
+                                    !IsScreenAccessStillValid(settleAccessRev) ||
                                     !IsCurrentTurn(currentTurn.Epoch, turnCt) ||
                                     IsTurnHardRevoked(currentTurn) ||
                                     currentTurn.Permit.IsRevoked ||
                                     currentTurn.PhysicalInput?.Conflict(CommandInputScope.MouseButton | CommandInputScope.Keyboard) is not null ||
                                     _desktop.HasExternalInput;
                                 bool completed = !preInterrupted &&
-                                    await _waitController.SleepCheckingEpochAsync(postEnterSettleMs, currentTurn.Epoch, stepCt).ConfigureAwait(false);
+                                    await _waitController.SleepCheckingEpochAsync(postEnterSettleMs, currentTurn.Epoch, postEnterCts.Token).ConfigureAwait(false);
+                                physicalConflictDuringSettle =
+                                    currentTurn.PhysicalInput?.Conflict(CommandInputScope.MouseButton | CommandInputScope.Keyboard) is not null ||
+                                    _desktop.HasExternalInput;
                                 interrupted =
                                     preInterrupted ||
                                     !completed ||
                                     turnCt.IsCancellationRequested ||
-                                    stepCt.IsCancellationRequested ||
+                                    postEnterCts.Token.IsCancellationRequested ||
+                                    !IsScreenAccessStillValid(settleAccessRev) ||
                                     !IsCurrentTurn(currentTurn.Epoch, turnCt) ||
                                     IsTurnHardRevoked(currentTurn) ||
                                     currentTurn.Permit.IsRevoked ||
-                                    currentTurn.PhysicalInput?.Conflict(CommandInputScope.MouseButton | CommandInputScope.Keyboard) is not null ||
-                                    _desktop.HasExternalInput;
+                                    physicalConflictDuringSettle;
                             }
                             finally
                             {
@@ -7425,16 +7478,38 @@ public sealed partial class AgentSession : IDisposable
                                 ["key"] = commitKeyLabel
                             });
 
-                            if (interrupted &&
-                                (turnCt.IsCancellationRequested || !IsCurrentTurn(currentTurn.Epoch, turnCt) || IsTurnHardRevoked(currentTurn)))
+                            if (interrupted)
                             {
-                                return BuildInterruptedReport(currentTurn, stepsExecuted, totalToolCalls, turnStopwatch.ElapsedMilliseconds);
+                                if (turnCt.IsCancellationRequested || !IsCurrentTurn(currentTurn.Epoch, turnCt) || IsTurnHardRevoked(currentTurn))
+                                    return BuildInterruptedReport(currentTurn, stepsExecuted, totalToolCalls, turnStopwatch.ElapsedMilliseconds);
+                                if (!IsScreenAccessStillValid(settleAccessRev))
+                                {
+                                    postEnterScreenRevoked = true;
+                                }
+                                else if (IsSteeringYieldRequested())
+                                {
+                                    await PrepareSteeringYieldContinuationAsync(parsedCommands, parsedCommands.Count).ConfigureAwait(false);
+                                    continue;
+                                }
+                                else if (physicalConflictDuringSettle)
+                                {
+                                    TryYieldToPhysicalInput(currentTurn);
+                                    if (IsSteeringYieldRequested())
+                                    {
+                                        await PrepareSteeringYieldContinuationAsync(parsedCommands, parsedCommands.Count).ConfigureAwait(false);
+                                        continue;
+                                    }
+                                    requiresFreshObservation = true;
+                                }
                             }
-                            postEnterSettled = true;
+                            else
+                            {
+                                postEnterSettled = true;
+                            }
                         }
                     }
 
-                    bool isRapidKeyboardBatch = !postEnterSettled && AdaptiveWaitController.IsRapidKeyboardContinuation(
+                    bool isRapidKeyboardBatch = !postEnterSettled && !postEnterScreenRevoked && AdaptiveWaitController.IsRapidKeyboardContinuation(
                         executedCommands, _wire, _desktop.HeldInputs);
                     MotionStabilizationOutcome? motion = null;
                     if (isRapidKeyboardBatch && !requiresFreshObservation)
@@ -7446,7 +7521,13 @@ public sealed partial class AgentSession : IDisposable
                             turnCt).ConfigureAwait(false);
                     }
 
-                    if (requiresFreshObservation)
+                    if (postEnterScreenRevoked)
+                    {
+                        settledFrame = new CapturedFrame(0, DateTimeOffset.UtcNow, [], 0, 0, default, 0, 0, string.Empty, string.Empty);
+                        changed = false;
+                        settled = false;
+                    }
+                    else if (requiresFreshObservation)
                     {
                         try
                         {

@@ -27,11 +27,11 @@ public sealed partial class AgentSession
         {
             if (id != Prompt.Id)
                 return false;
+            // PR #196 R1 P1#2: Keep Invalidated strictly for external/lifecycle invalidation so the polling
+            // loop never misclassifies a verified voice correction as an external focus/lifecycle abort!
             if (Choice.TrySetResult(status))
             {
                 ResolvedFromVoiceFinal = true;
-                if (status == ActionReviewStatus.Invalidated)
-                    Invalidated = true;
                 return true;
             }
             return false;
@@ -142,6 +142,8 @@ public sealed partial class AgentSession
                     }
                     lock (_turnControlGate)
                     {
+                        if (pending.Choice.Task.IsCompleted)
+                            break;
                         if (!OwnsPlanLocked() || pending.Invalidated)
                         {
                             observedInvalidation = true;
@@ -215,11 +217,15 @@ public sealed partial class AgentSession
                     status = ActionReviewStatus.Invalidated;
                 }
 
+                // PR #196 R1 P1#4: Enforce identical live FocusMatches + non-drifted focus checks on voice
+                // continuation outcomes so a mid-hide app/focus switch fails closed cleanly!
                 bool fromVoiceFinal = pending.ResolvedFromVoiceFinal &&
                     status is ActionReviewStatus.Cancelled or ActionReviewStatus.Invalidated &&
                     !observedInvalidation &&
                     !stepCt.IsCancellationRequested &&
                     OwnsPlanLocked() &&
+                    FocusMatches(focus) &&
+                    !_focusDriftedDuringVoiceHold &&
                     !_desktop.HasExternalInput &&
                     DesktopControlEnabled &&
                     ScreenAccessEnabled &&

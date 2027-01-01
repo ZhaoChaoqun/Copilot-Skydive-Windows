@@ -519,10 +519,11 @@ public sealed class AdaptiveWaitController
     public static bool ShouldApplyPostEnterSettle(
         IReadOnlyList<WireCommand> executedCommands,
         bool isLauncherContext = false,
-        IReadOnlyCollection<string>? heldInputs = null)
+        IReadOnlyCollection<string>? heldInputs = null,
+        bool lastCommandSucceeded = true)
     {
         ArgumentNullException.ThrowIfNull(executedCommands);
-        if (isLauncherContext || executedCommands.Count == 0)
+        if (isLauncherContext || !lastCommandSucceeded || executedCommands.Count == 0)
             return false;
 
         WireCommand last = executedCommands[^1];

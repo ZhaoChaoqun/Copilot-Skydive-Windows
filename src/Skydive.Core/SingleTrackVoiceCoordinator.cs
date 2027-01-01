@@ -887,7 +887,8 @@ public sealed class SingleTrackVoiceCoordinator : IDisposable
         long? voiceGeneration,
         out string updatedGoal,
         out bool planConfirmed,
-        out bool planDirty)
+        out bool planDirty,
+        string? existingDispatchedGoal = null)
     {
         updatedGoal = string.Empty;
         planConfirmed = false;
@@ -908,15 +909,40 @@ public sealed class SingleTrackVoiceCoordinator : IDisposable
                 return false;
 
             if (!_plan.IsActive)
-                _plan.Begin(text, expectedEpochU, speechConfirmed, utteranceIds, segments, voiceGeneration);
+            {
+                // PR #196 R1 P1#6: If voice was enabled mid-text-turn (RetireAllWorkAndReset cleared _plan),
+                // re-seed LastDispatchedGoal from existingDispatchedGoal BEFORE applying the new spoken update
+                // so _plan.IsDirty == true and `[Updated goal]` is guaranteed to reach the next LLM round!
+                string seed = (existingDispatchedGoal ?? string.Empty).Trim();
+                if (seed.Length > 0 && !string.Equals(seed, text.Trim(), StringComparison.Ordinal))
+                {
+                    _plan.Begin(seed, expectedEpochU, speechConfirmed: true, []);
+                    _ = _plan.ApplyInFlightRun(text, speechConfirmed, utteranceIds, segments, voiceGeneration);
+                }
+                else
+                {
+                    _plan.Begin(text, expectedEpochU, speechConfirmed, utteranceIds, segments, voiceGeneration);
+                }
+            }
             else
+            {
                 _ = _plan.ApplyInFlightRun(text, speechConfirmed, utteranceIds, segments, voiceGeneration);
+            }
 
             updatedGoal = _plan.ActiveGoal;
             planConfirmed = _plan.SpeechConfirmed;
             planDirty = _plan.IsDirty;
             return updatedGoal.Length > 0;
         }
+    }
+
+    public bool IsPlanRevisionCurrent(long turnEpoch, long expectedPlanRevision)
+    {
+        if (turnEpoch < 0)
+            return false;
+        ulong epochU = (ulong)turnEpoch;
+        lock (_gate)
+            return !_disposed && _plan.IsActive && _plan.TurnEpoch == epochU && _plan.Revision == expectedPlanRevision;
     }
 
     public void RetireUtterance(string? utteranceId)

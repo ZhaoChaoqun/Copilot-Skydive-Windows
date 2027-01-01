@@ -697,7 +697,8 @@ public sealed class VoiceAdmissionPolicy
         bool hasActiveTurn,
         double? nowMonotonicSeconds = null,
         bool isPushToTalkActive = false,
-        bool includeTier2Header = true)
+        bool includeTier2Header = true,
+        bool confirmPendingActive = false)
     {
         string trimmed = (transcript ?? string.Empty).Trim();
         if (trimmed.Length == 0)
@@ -726,6 +727,17 @@ public sealed class VoiceAdmissionPolicy
             return isPushToTalkActive
                 ? VoiceAdmissionDecision.Admit(BuildHeader())
                 : VoiceAdmissionDecision.IgnoreAmbient(null);
+        }
+
+        // PR #196 R1 P1#5: When an utterance is onset-bound to a visible Confirm Gate review,
+        // preserve PTT & high-confidence non-owner speaker verification while bypassing generic
+        // MeetingAssist/Personal wake-word/verb filtering so near-field Owner replies ("别发了", "确认发送")
+        // reach the Confirm Gate handler cleanly.
+        if (confirmPendingActive)
+        {
+            if (IsHighConfidenceNonOwner(match))
+                return VoiceAdmissionDecision.IgnoreAmbient(null);
+            return VoiceAdmissionDecision.Admit(BuildHeader());
         }
 
         string speakerTag = match?.SpeakerLabel.DisplayTag ?? "unknown";

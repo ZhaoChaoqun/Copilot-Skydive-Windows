@@ -153,17 +153,26 @@ public sealed partial class ExecutionPermit
                 review.Id != expectedId || review.TurnEpoch != expectedEpoch)
                 return false;
 
+            // PR #196 R1 P1#3: Explicit user cancel (UI or verified voice Final) won BEFORE HideAsync
+            // MUST remain Cancelled even if HideAsync crossed the deadline (never overwrite with Elapsed!).
+            if (!approve)
+            {
+                if (review.Status is ActionReviewStatus.AwaitingUser or ActionReviewStatus.Elapsed or ActionReviewStatus.Expired)
+                    _lastReviewOutcome = review with { Status = ActionReviewStatus.Cancelled };
+                ClearReviewLocked();
+                return true;
+            }
+
             review = EvaluateReviewLocked(_monotonicSeconds())!;
-            if (approve && review.Status != ActionReviewStatus.AwaitingUser)
+            if (review.Status != ActionReviewStatus.AwaitingUser)
                 return false;
-            if (approve && (liveFocus is not { IsValid: true } focus || !review.Focus.MatchesKeyboard(focus)))
+            if (liveFocus is not { IsValid: true } focus || !review.Focus.MatchesKeyboard(focus))
             {
                 _lastReviewOutcome = _review = review with { Status = ActionReviewStatus.Invalidated };
                 return false;
             }
 
-            if (review.Status == ActionReviewStatus.AwaitingUser)
-                _lastReviewOutcome = review with { Status = approve ? ActionReviewStatus.Approved : ActionReviewStatus.Cancelled };
+            _lastReviewOutcome = review with { Status = ActionReviewStatus.Approved };
             ClearReviewLocked();
             return true;
         }

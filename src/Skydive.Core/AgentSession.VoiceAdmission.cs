@@ -370,7 +370,8 @@ public sealed partial class AgentSession
         bool isPushToTalkHeld,
         Func<bool> entryStillValid,
         CancellationToken ct = default,
-        (SpeakerAdmissionRuntimeMode Mode, long Epoch, CancellationToken Token)? preCapturedAdmission = null)
+        (SpeakerAdmissionRuntimeMode Mode, long Epoch, CancellationToken Token)? preCapturedAdmission = null,
+        bool confirmPendingActive = false)
     {
         VoiceInteractionMode interactionMode;
         lock (_voiceStateGate)
@@ -527,7 +528,8 @@ public sealed partial class AgentSession
             hasActiveTurn: HasActiveTurn,
             nowMonotonicSeconds: nowMono,
             isPushToTalkActive: isPushToTalkHeld,
-            includeTier2Header: false);
+            includeTier2Header: false,
+            confirmPendingActive: confirmPendingActive);
 
         int effectiveVoicedMs = match?.VoicedMs ?? (int)Math.Round(utteranceMetrics?.SpeechDurationMs ?? 0.0);
         RecordVoiceSpeakerShadowTelemetry(match, effectiveVoicedMs, interactionMode, admissionMode, decision, utteranceId);

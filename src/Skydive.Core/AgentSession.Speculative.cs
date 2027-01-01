@@ -1731,6 +1731,19 @@ public sealed partial class AgentSession
         string trimmedForAdmission = text.Trim();
         if (trimmedForAdmission.Length > 0 && !alreadyResolvedOrCancelledForAdmission)
         {
+            bool isBoundConfirmReview = false;
+            if (!string.IsNullOrEmpty(normalizedItemId))
+            {
+                lock (_turnControlGate)
+                {
+                    if (_activeTurn?.Review is { Visible: true, Invalidated: false } visibleRev &&
+                        string.Equals(visibleRev.VoiceUid, normalizedItemId, StringComparison.Ordinal))
+                    {
+                        isBoundConfirmReview = true;
+                    }
+                }
+            }
+
             // P1 #8 + R6 P1 #1a: Atomically claim UID AND snapshot Mode + Epoch + Token inside ONE _voiceAdmissionGate lock!
             (bool claimed, SpeakerAdmissionRuntimeMode claimedMode, long claimedEpoch, CancellationToken claimedToken) =
                 TryClaimUtteranceAndCaptureAdmissionModeEpoch(normalizedItemId);
@@ -1744,7 +1757,8 @@ public sealed partial class AgentSession
                 pttHeldAtOnset,
                 EffectiveEntryStillValid,
                 ct: ct,
-                preCapturedAdmission: (claimedMode, claimedEpoch, claimedToken)).ConfigureAwait(false);
+                preCapturedAdmission: (claimedMode, claimedEpoch, claimedToken),
+                confirmPendingActive: isBoundConfirmReview).ConfigureAwait(false);
             if (!EffectiveEntryStillValid())
                 return null;
 

@@ -499,6 +499,9 @@ public sealed partial class AgentSession : ISingleTrackVoiceHost
             ? ActionReviewStatus.Cancelled
             : ActionReviewStatus.Invalidated;
 
+        // PR #196 R1 P1#1 & P1#6: Atomically win Choice.TrySetResult FIRST inside `_turnControlGate` before
+        // touching SingleTrackPlan (so a voice Final that loses the race to UI Approve/Cancel NEVER pollutes
+        // the plan!), and pass turn.EffectiveUserInput so mid-text-turn voice enablement still marks IsDirty!
         lock (_turnControlGate)
         {
             if (_activeTurn is { } turn &&
@@ -507,8 +510,10 @@ public sealed partial class AgentSession : ISingleTrackVoiceHost
                 turn.Review is { Visible: true, Invalidated: false } pending &&
                 pending.Prompt.Id == reviewId &&
                 string.Equals(pending.VoiceUid, primaryUid, StringComparison.Ordinal) &&
-                pending.VoiceGeneration == voiceGen)
+                pending.VoiceGeneration == voiceGen &&
+                pending.ResolveFromVoice(reviewId, targetStatus))
             {
+                wakeContinuation = true;
                 if (_voiceCoordinator.TryApplyInFlightRunForEpoch(
                     expectedEpoch,
                     finalText,
@@ -518,7 +523,8 @@ public sealed partial class AgentSession : ISingleTrackVoiceHost
                     voiceGen,
                     out string updatedGoal,
                     out _,
-                    out bool planDirty))
+                    out bool planDirty,
+                    existingDispatchedGoal: turn.EffectiveUserInput))
                 {
                     updatedLiveTranscript = updatedGoal;
                     if (!planDirty)
@@ -529,8 +535,6 @@ public sealed partial class AgentSession : ISingleTrackVoiceHost
                             turn.EffectiveUtteranceId = primaryUid;
                     }
                 }
-                if (pending.ResolveFromVoice(reviewId, targetStatus))
-                    wakeContinuation = true;
             }
         }
 
