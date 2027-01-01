@@ -1023,7 +1023,6 @@ public sealed class DesktopAgentHost : IDisposable
             return;
         session.ScreenAccessEnabled = _screenAccessEnabled;
         session.DesktopControlEnabled = _desktopControlEnabled;
-        session.OnVoiceSessionStarted();
 
         _telemetry?.RecordEvent("voice_session_started", session.Snapshot.TurnId, new Dictionary<string, object?>
         {
@@ -1370,6 +1369,9 @@ public sealed class DesktopAgentHost : IDisposable
             _voiceClient = voice;
             _voiceCts = cts;
             _voiceActive = true;
+            // PR #195 R2 P1#1: Activate Core session strictly inside the same _sync publication lock
+            // serialized with StopVoiceCore / EmergencyStop so a superseded Start can NEVER clear a newer session.
+            session.OnVoiceSessionStarted();
             // Synchronize latest live mute state atomically on publish so a mute toggle racing
             // between construction and publication is NEVER missed!
             audio.NotifyMuteStateChanged(_voiceMuted);
@@ -1524,6 +1526,7 @@ public sealed class DesktopAgentHost : IDisposable
             _voiceCts = null;
             _audioEngine = null;
             _voiceActive = false;
+            _session?.InvalidateVoiceSessionGeneration(markSessionInactive: true);
             previousStop = _stopVoiceTask;
             if (wasVoiceActive)
             {
@@ -1698,6 +1701,7 @@ public sealed class DesktopAgentHost : IDisposable
             {
                 hadVoice = hasLiveVoice;
                 detachedVoice = _voiceClient;
+                _session?.InvalidateVoiceSessionGeneration(markSessionInactive: true);
                 detachedVoiceCts = _voiceCts;
                 _voiceClient = null;
                 _voiceCts = null;

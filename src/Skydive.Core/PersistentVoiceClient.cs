@@ -3262,12 +3262,18 @@ public sealed partial class PersistentVoiceClient : IDisposable
                 closedGeneration: null,
                 expectedConnection: wsGeneration,
                 handshakeMetrics: handshakeMetrics,
-                out VoiceHandshakeTelemetry? publishedHandshake);
+                deferNotifications: true,
+                out VoiceHandshakeTelemetry? publishedHandshake,
+                out Action? deferredStateNotify);
             if (wonReady)
             {
                 TouchActivity();
                 try
                 {
+                    // PR #195 R2 P1#2: Invoke deferred ConnectionStateChanged/DormancyChanged inside the
+                    // same try/finally that initializes ReceiveLoopAsync, dormancy, and keepalive so a
+                    // throwing external subscriber can NEVER leave the Ready socket without a receive loop!
+                    deferredStateNotify?.Invoke();
                     if (publishedHandshake is { } hs)
                     {
                         try
@@ -7021,17 +7027,20 @@ public sealed partial class PersistentVoiceClient : IDisposable
     }
 
     private void SetConnectionState(VoiceConnectionState state, long? closedGeneration = null, ulong? expectedConnection = null) =>
-        _ = SetConnectionState(state, closedGeneration, expectedConnection, handshakeMetrics: null, out _);
+        _ = SetConnectionState(state, closedGeneration, expectedConnection, handshakeMetrics: null, deferNotifications: false, out _, out _);
 
     private bool SetConnectionState(
         VoiceConnectionState state,
         long? closedGeneration,
         ulong? expectedConnection,
         PendingHandshakeMetrics? handshakeMetrics,
-        out VoiceHandshakeTelemetry? publishedHandshake)
+        bool deferNotifications,
+        out VoiceHandshakeTelemetry? publishedHandshake,
+        out Action? deferredStateNotify)
     {
         int prev;
         publishedHandshake = null;
+        deferredStateNotify = null;
         List<(string Uid, SpeechDiscardReason Reason)>? startupDiscards = null;
         // PR #195 R1 P1#2: Sample _nowProvider() BEFORE acquiring _stateLock so no external delegate executes
         // inside the critical section and revocation/Ready commit remain strictly atomic under _stateLock.
@@ -7112,14 +7121,32 @@ public sealed partial class PersistentVoiceClient : IDisposable
             }
             prev = Interlocked.Exchange(ref _connectionState, (int)state);
         }
-        EmitDiscards(startupDiscards);
-        if (prev != (int)state)
+        if (deferNotifications)
         {
-            ConnectionStateChanged?.Invoke(state);
-            bool wasDormant = prev == (int)VoiceConnectionState.Hibernating;
-            bool isDormant = state == VoiceConnectionState.Hibernating;
-            if (wasDormant != isDormant)
-                DormancyChanged?.Invoke(isDormant);
+            deferredStateNotify = () =>
+            {
+                EmitDiscards(startupDiscards);
+                if (prev != (int)state)
+                {
+                    ConnectionStateChanged?.Invoke(state);
+                    bool wasDormant = prev == (int)VoiceConnectionState.Hibernating;
+                    bool isDormant = state == VoiceConnectionState.Hibernating;
+                    if (wasDormant != isDormant)
+                        DormancyChanged?.Invoke(isDormant);
+                }
+            };
+        }
+        else
+        {
+            EmitDiscards(startupDiscards);
+            if (prev != (int)state)
+            {
+                ConnectionStateChanged?.Invoke(state);
+                bool wasDormant = prev == (int)VoiceConnectionState.Hibernating;
+                bool isDormant = state == VoiceConnectionState.Hibernating;
+                if (wasDormant != isDormant)
+                    DormancyChanged?.Invoke(isDormant);
+            }
         }
         return true;
     }

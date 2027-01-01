@@ -483,6 +483,40 @@ internal static class V185AsrHandshakeTelemetryAndLifecycleTests
 
         check(throwingTelemetry.ThrewCount == 1 && received == "ok",
             $"v1.85 #195 R1 P1#3: throwing transcription.connected telemetry still starts ReceiveLoopAsync and receives Final (threw={throwingTelemetry.ThrewCount}, received={received})");
+
+        // Codex R2 P1#2: Throwing ConnectionStateChanged subscriber on Ready MUST STILL initialize ReceiveLoopAsync!
+        int stateThrowCount = 0;
+        var completedAfterStateThrowTcs = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var client2 = new PersistentVoiceClient(
+            socketFactory: () => new StagedHandshakeSocket(autoAckAndCompleteCommits: true),
+            connectOnStart: true)
+        {
+            IdleDormancyTimeout = Timeout.InfiniteTimeSpan
+        };
+        client2.ConnectionStateChanged += state =>
+        {
+            if (state == VoiceConnectionState.Ready && Interlocked.Increment(ref stateThrowCount) == 1)
+                throw new InvalidOperationException("simulated ConnectionStateChanged Ready subscriber boom");
+        };
+        client2.CompletedTranscriptReceived += (_, text, _) => completedAfterStateThrowTcs.TrySetResult(text);
+
+        var ch2 = Channel.CreateUnbounded<byte[]>();
+        using var cts2 = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        Task run2 = client2.RunAsync(ch2.Reader.ReadAllAsync(cts2.Token), cts2.Token);
+
+        await WaitUntilAsync(() => client2.ConnectionState == VoiceConnectionState.Ready);
+        for (int i = 0; i < 15; i++)
+            await ch2.Writer.WriteAsync(CreateLoudChunk40ms(), cts2.Token);
+        for (int i = 0; i < 30; i++)
+            await ch2.Writer.WriteAsync(new byte[PersistentVoiceClient.ChunkBytes40ms], cts2.Token);
+
+        string received2 = await completedAfterStateThrowTcs.Task.WaitAsync(TimeSpan.FromSeconds(3));
+        ch2.Writer.TryComplete();
+        await client2.StopAsync();
+        await run2;
+
+        check(Volatile.Read(ref stateThrowCount) == 1 && received2 == "ok",
+            $"v1.85 #195 R2 P1#2: throwing ConnectionStateChanged(Ready) still initializes ReceiveLoopAsync and delivers Final (threw={stateThrowCount}, received={received2})");
     }
 
     private static async Task TestHandshakeFailureFactoryThrowAndWasapiFaultLifecycleHardeningAsync(Action<bool, string> check)
