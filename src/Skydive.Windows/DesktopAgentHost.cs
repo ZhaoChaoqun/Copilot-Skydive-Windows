@@ -1495,13 +1495,10 @@ public sealed class DesktopAgentHost : IDisposable
         long? expectedPostDisableGen = null)
     {
         _voiceShortcut.Reset();
-        // PR #33 Issue #28 + PR #129 R5/R7 P1 #3/#4: synchronously disable audio forwarding, advance Core voice
-        // generation, close voice admission, and cancel armed watchdog BEFORE stopping capture/WS or clearing annotations!
-        long disabledGen = expectedPostDisableGen ?? _voiceForwardingGate.DisableAndAdvance();
         if (expectedPostDisableGen is { } preCheckGen && _voiceForwardingGate.CurrentGeneration != preCheckGen)
             return preCheckGen;
-        _session?.InvalidateVoiceSessionGeneration(markSessionInactive: true);
 
+        long disabledGen;
         PersistentVoiceClient? voice;
         AudioCaptureEngine? audioToDetach;
         CancellationTokenSource? cts;
@@ -1510,8 +1507,20 @@ public sealed class DesktopAgentHost : IDisposable
         var syncTeardownBarrier = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         lock (_sync)
         {
-            if (expectedPostDisableGen is { } lockGen && _voiceForwardingGate.CurrentGeneration != lockGen)
-                return lockGen;
+            // PR #33 Issue #28 + PR #195 R3 P1#1: Atomically advance/validate the voice generation,
+            // invalidate Core voice session admission, detach the active client, and publish the
+            // _stopVoiceTask teardown barrier inside the SAME _sync lock so a concurrent StartVoiceCoreAsync
+            // can NEVER observe the post-disable generation with a stale completed stop barrier.
+            if (expectedPostDisableGen is { } lockGen)
+            {
+                if (_voiceForwardingGate.CurrentGeneration != lockGen)
+                    return lockGen;
+                disabledGen = lockGen;
+            }
+            else
+            {
+                disabledGen = _voiceForwardingGate.DisableAndAdvance();
+            }
             if (!keepRefreshPending)
             {
                 _voiceTransitionToken++;
@@ -1673,9 +1682,6 @@ public sealed class DesktopAgentHost : IDisposable
         //    concurrent EmergencyStop calls NEVER split voice vs turn ownership or trigger a spurious idle desktop clear!
         // 3) Async teardown closes ONLY the detached voice instance and gates clear/input-release/session-stop strictly
         //    on TurnEpoch == interruptToken.RevokedEpoch!
-        _voiceForwardingGate.DisableAndAdvance();
-        _session?.InvalidateVoiceSessionGeneration(markSessionInactive: true);
-
         PersistentVoiceClient? detachedVoice = null;
         CancellationTokenSource? detachedVoiceCts = null;
         Task previousStop = Task.CompletedTask;
@@ -1687,6 +1693,9 @@ public sealed class DesktopAgentHost : IDisposable
 
         lock (_sync)
         {
+            // PR #195 R3 P1#1: Disable forwarding generation inside _sync atomically with _stopVoiceTask
+            // publication so no concurrent StartVoiceCoreAsync can slip between DisableAndAdvance and barrier publish.
+            _voiceForwardingGate.DisableAndAdvance();
             bool hadRefreshPending = _voiceRefreshPending;
             _voiceTransitionToken++;
             _voiceRefreshPending = false;

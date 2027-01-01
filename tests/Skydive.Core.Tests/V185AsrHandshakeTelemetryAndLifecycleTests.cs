@@ -517,6 +517,53 @@ internal static class V185AsrHandshakeTelemetryAndLifecycleTests
 
         check(Volatile.Read(ref stateThrowCount) == 1 && received2 == "ok",
             $"v1.85 #195 R2 P1#2: throwing ConnectionStateChanged(Ready) still initializes ReceiveLoopAsync and delivers Final (threw={stateThrowCount}, received={received2})");
+
+        // Codex R3 P1#2: On connectOnStart=false (first spoken utterance triggers EnsureConnectedAsync via SendPreRoll),
+        // throwing ConnectionStateChanged(Ready) & TranscriptionConnected MUST NOT lose the first utterance or skip telemetry!
+        var telemetry3 = new CapturingTelemetrySink();
+        int wakeStateThrows = 0;
+        int wakeConnectedThrows = 0;
+        var wakeCompletedTcs = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var client3 = new PersistentVoiceClient(
+            socketFactory: () => new StagedHandshakeSocket(autoAckAndCompleteCommits: true),
+            connectOnStart: false,
+            telemetry: telemetry3)
+        {
+            IdleDormancyTimeout = Timeout.InfiniteTimeSpan
+        };
+        client3.ConnectionStateChanged += state =>
+        {
+            if (state == VoiceConnectionState.Ready && Interlocked.Increment(ref wakeStateThrows) == 1)
+                throw new InvalidOperationException("simulated wake ConnectionStateChanged boom");
+        };
+        client3.TranscriptionConnected += (_, _) =>
+        {
+            if (Interlocked.Increment(ref wakeConnectedThrows) == 1)
+                throw new InvalidOperationException("simulated wake TranscriptionConnected boom");
+        };
+        client3.CompletedTranscriptReceived += (_, text, _) => wakeCompletedTcs.TrySetResult(text);
+
+        var ch3 = Channel.CreateUnbounded<byte[]>();
+        using var cts3 = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        Task run3 = client3.RunAsync(ch3.Reader.ReadAllAsync(cts3.Token), cts3.Token);
+
+        for (int i = 0; i < 15; i++)
+            await ch3.Writer.WriteAsync(CreateLoudChunk40ms(), cts3.Token);
+        for (int i = 0; i < 30; i++)
+            await ch3.Writer.WriteAsync(new byte[PersistentVoiceClient.ChunkBytes40ms], cts3.Token);
+
+        string received3 = await wakeCompletedTcs.Task.WaitAsync(TimeSpan.FromSeconds(3));
+        var wakeTelemetryEvents = telemetry3.GetEvents("transcription.connected");
+        ch3.Writer.TryComplete();
+        await client3.StopAsync();
+        await run3;
+
+        check(Volatile.Read(ref wakeStateThrows) == 1 &&
+              Volatile.Read(ref wakeConnectedThrows) == 1 &&
+              received3 == "ok" &&
+              wakeTelemetryEvents.Length == 1 &&
+              Equals(wakeTelemetryEvents[0].Fields["connect_trigger"], "first_audio"),
+            $"v1.85 #195 R3 P1#2: connectOnStart=false speech wake preserves first utterance & telemetry when Ready subscribers throw (stateThrows={wakeStateThrows}, connThrows={wakeConnectedThrows}, events={wakeTelemetryEvents.Length}, received={received3})");
     }
 
     private static async Task TestHandshakeFailureFactoryThrowAndWasapiFaultLifecycleHardeningAsync(Action<bool, string> check)

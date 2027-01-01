@@ -3270,10 +3270,10 @@ public sealed partial class PersistentVoiceClient : IDisposable
                 TouchActivity();
                 try
                 {
-                    // PR #195 R2 P1#2: Invoke deferred ConnectionStateChanged/DormancyChanged inside the
-                    // same try/finally that initializes ReceiveLoopAsync, dormancy, and keepalive so a
-                    // throwing external subscriber can NEVER leave the Ready socket without a receive loop!
-                    deferredStateNotify?.Invoke();
+                    // PR #195 R1/R2/R3: Record transcription.connected telemetry BEFORE external subscriber
+                    // callbacks and isolate every external callback so a throwing ConnectionStateChanged,
+                    // DormancyChanged, TelemetrySink, or TranscriptionConnected subscriber can NEVER skip
+                    // telemetry, discard the first spoken utterance on wake, or skip ReceiveLoopAsync init!
                     if (publishedHandshake is { } hs)
                     {
                         try
@@ -3293,11 +3293,19 @@ public sealed partial class PersistentVoiceClient : IDisposable
                         }
                         catch
                         {
-                            // PR #195 R1 P1#3: Telemetry sink failures must never abort live ASR receive/keepalive loop initialization.
+                            // Telemetry sink failures must never abort live ASR startup or drop utterances.
                         }
                     }
+                    if (deferredStateNotify is not null)
+                    {
+                        try { deferredStateNotify(); }
+                        catch { /* Isolate external ConnectionStateChanged/DormancyChanged subscriber exceptions. */ }
+                    }
                     if (Volatile.Read(ref _stopped) == 0 && !ct.IsCancellationRequested)
-                        TranscriptionConnected?.Invoke(_speechModel, ActiveVadMode);
+                    {
+                        try { TranscriptionConnected?.Invoke(_speechModel, ActiveVadMode); }
+                        catch { /* Isolate external TranscriptionConnected subscriber exceptions. */ }
+                    }
                 }
                 finally
                 {
@@ -7125,14 +7133,16 @@ public sealed partial class PersistentVoiceClient : IDisposable
         {
             deferredStateNotify = () =>
             {
-                EmitDiscards(startupDiscards);
+                try { EmitDiscards(startupDiscards); } catch { }
                 if (prev != (int)state)
                 {
-                    ConnectionStateChanged?.Invoke(state);
+                    try { ConnectionStateChanged?.Invoke(state); } catch { }
                     bool wasDormant = prev == (int)VoiceConnectionState.Hibernating;
                     bool isDormant = state == VoiceConnectionState.Hibernating;
                     if (wasDormant != isDormant)
-                        DormancyChanged?.Invoke(isDormant);
+                    {
+                        try { DormancyChanged?.Invoke(isDormant); } catch { }
+                    }
                 }
             };
         }
