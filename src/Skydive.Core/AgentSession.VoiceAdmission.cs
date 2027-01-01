@@ -371,7 +371,7 @@ public sealed partial class AgentSession
         Func<bool> entryStillValid,
         CancellationToken ct = default,
         (SpeakerAdmissionRuntimeMode Mode, long Epoch, CancellationToken Token)? preCapturedAdmission = null,
-        bool confirmPendingActive = false)
+        Guid? boundConfirmReviewId = null)
     {
         VoiceInteractionMode interactionMode;
         lock (_voiceStateGate)
@@ -520,6 +520,22 @@ public sealed partial class AgentSession
             }
         }
 
+        // PR #196 R2 P1#5: Re-verify the exact bound Confirm Gate review is STILL visible & active AFTER
+        // awaiting 40ms speaker matching so a review that closed mid-wait never exempts ordinary chatter!
+        bool liveConfirmPendingActive = false;
+        if (boundConfirmReviewId is { } expectedRevId && !string.IsNullOrEmpty(utteranceId))
+        {
+            lock (_turnControlGate)
+            {
+                if (_activeTurn?.Review is { Visible: true, Invalidated: false } liveRev &&
+                    liveRev.Prompt.Id == expectedRevId &&
+                    string.Equals(liveRev.VoiceUid, utteranceId, StringComparison.Ordinal))
+                {
+                    liveConfirmPendingActive = true;
+                }
+            }
+        }
+
         VoiceAdmissionDecision decision = _voiceAdmissionPolicy.EvaluateAddressee(
             transcript: finalPrompt,
             match: match,
@@ -529,7 +545,7 @@ public sealed partial class AgentSession
             nowMonotonicSeconds: nowMono,
             isPushToTalkActive: isPushToTalkHeld,
             includeTier2Header: false,
-            confirmPendingActive: confirmPendingActive);
+            confirmPendingActive: liveConfirmPendingActive);
 
         int effectiveVoicedMs = match?.VoicedMs ?? (int)Math.Round(utteranceMetrics?.SpeechDurationMs ?? 0.0);
         RecordVoiceSpeakerShadowTelemetry(match, effectiveVoicedMs, interactionMode, admissionMode, decision, utteranceId);

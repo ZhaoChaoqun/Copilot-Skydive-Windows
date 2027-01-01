@@ -1731,7 +1731,7 @@ public sealed partial class AgentSession
         string trimmedForAdmission = text.Trim();
         if (trimmedForAdmission.Length > 0 && !alreadyResolvedOrCancelledForAdmission)
         {
-            bool isBoundConfirmReview = false;
+            Guid? boundConfirmReviewId = null;
             if (!string.IsNullOrEmpty(normalizedItemId))
             {
                 lock (_turnControlGate)
@@ -1739,7 +1739,7 @@ public sealed partial class AgentSession
                     if (_activeTurn?.Review is { Visible: true, Invalidated: false } visibleRev &&
                         string.Equals(visibleRev.VoiceUid, normalizedItemId, StringComparison.Ordinal))
                     {
-                        isBoundConfirmReview = true;
+                        boundConfirmReviewId = visibleRev.Prompt.Id;
                     }
                 }
             }
@@ -1758,7 +1758,7 @@ public sealed partial class AgentSession
                 EffectiveEntryStillValid,
                 ct: ct,
                 preCapturedAdmission: (claimedMode, claimedEpoch, claimedToken),
-                confirmPendingActive: isBoundConfirmReview).ConfigureAwait(false);
+                boundConfirmReviewId: boundConfirmReviewId).ConfigureAwait(false);
             if (!EffectiveEntryStillValid())
                 return null;
 

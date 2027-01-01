@@ -2523,6 +2523,8 @@ public sealed partial class AgentSession : IDisposable
             RolledBackRetryStepPayload? pendingRolledBackRetry = null;
             SingleTrackPlan.DirtyGoalSnapshot? queuedDirtyGoalForNextStep = null;
             long? queuedDirtyGoalVoiceGen = null;
+            bool queuedDirtyWasMidTurnContinuation = false;
+            bool queuedDirtyPriorDispatchedConfirmed = true;
             int maxSteps = _options.MaxStepsPerTurn <= 0 ? int.MaxValue : _options.MaxStepsPerTurn;
             int maxBatchCommands = _options.MaxCommandsPerBatch <= 0 ? int.MaxValue : _options.MaxCommandsPerBatch;
             int consecutiveParseErrorSteps = 0;
@@ -2975,6 +2977,8 @@ public sealed partial class AgentSession : IDisposable
                 string? stepFocusedUiSummary = null;
                 SingleTrackPlan.DirtyGoalSnapshot? currentStepDirtyGoalAck = null;
                 long? currentStepDirtyGoalVoiceGen = null;
+                bool currentStepDirtyWasMidTurnContinuation = false;
+                bool currentStepDirtyPriorDispatchedConfirmed = true;
                 bool stepGoalExplicitlyUnconfirmed = false;
                 if (pendingRolledBackRetry is { } replayStep)
                 {
@@ -3032,9 +3036,13 @@ public sealed partial class AgentSession : IDisposable
                 {
                     currentStepDirtyGoalAck = queuedDirtyGoalForNextStep;
                     currentStepDirtyGoalVoiceGen = queuedDirtyGoalVoiceGen;
+                    currentStepDirtyWasMidTurnContinuation = queuedDirtyWasMidTurnContinuation;
+                    currentStepDirtyPriorDispatchedConfirmed = queuedDirtyPriorDispatchedConfirmed;
                     stepGoalExplicitlyUnconfirmed = currentStepDirtyGoalAck is { SpeechConfirmed: false };
                     queuedDirtyGoalForNextStep = null;
                     queuedDirtyGoalVoiceGen = null;
+                    queuedDirtyWasMidTurnContinuation = false;
+                    queuedDirtyPriorDispatchedConfirmed = true;
                     // R4 P1: Downgrade turn-level confirmation & verify live voice generation/unmuted/ownership
                     // BEFORE the very first await (InspectFocusedUiAsync) so mute mid-UIA immediately cancels B!
                     if (stepGoalExplicitlyUnconfirmed &&
@@ -3712,9 +3720,14 @@ public sealed partial class AgentSession : IDisposable
 
                 // Single-track dirty-goal drain: captures a mandatory fresh post-input screenshot (fail-closed on capture
                 // failure or revoked screen access!) and queues a single_track_drain continuation with full ActiveGoal!
-                async Task<(bool Queued, AgentTurnReport? TerminalReport)> PrepareSingleTrackDirtyGoalContinuationAsync(SingleTrackPlan.DirtyGoalSnapshot dirtyGoal)
+                async Task<(bool Queued, AgentTurnReport? TerminalReport)> PrepareSingleTrackDirtyGoalContinuationAsync(
+                    SingleTrackPlan.DirtyGoalSnapshot dirtyGoal,
+                    bool isMidTurnContinuation = false)
                 {
                     long? dirtyVoiceGen = dirtyGoal.VoiceGeneration;
+                    bool priorDispatchedConfirmed;
+                    lock (_turnControlGate)
+                        priorDispatchedConfirmed = currentTurn.SpeechConfirmedForDispatchedGoal;
                     if (!dirtyGoal.SpeechConfirmed)
                     {
                         // R4/R5 P1: Before the very first await (SafeReleaseAllHeldInputsAsync / CaptureAfterInputAsync),
@@ -3789,14 +3802,30 @@ public sealed partial class AgentSession : IDisposable
                             turnDoneMs: turnStopwatch.ElapsedMilliseconds));
                     }
 
-                    // PR #196 R1 P1#7: Re-verify plan revision AFTER async screenshot capture so an unconfirmed
-                    // partial removed by voice.barge_in_ignored during capture is NEVER submitted to the main LLM!
+                    // PR #196 R1/R2 P1#7: Re-verify plan revision AFTER async screenshot capture so an unconfirmed
+                    // partial removed by voice.barge_in_ignored during capture is NEVER submitted to the main LLM
+                    // AND the original confirmed turn's SpeechConfirmedForDispatchedGoal is cleanly restored!
                     if (!_voiceCoordinator.IsPlanRevisionCurrent(currentTurn.Epoch, dirtyGoal.PlanRevision))
                     {
                         if (_voiceCoordinator.PeekDirtyGoalForContinuation(currentTurn.Epoch) is not { } refreshed)
+                        {
+                            lock (_turnControlGate)
+                            {
+                                if (ReferenceEquals(_activeTurn, currentTurn))
+                                    currentTurn.SpeechConfirmedForDispatchedGoal = priorDispatchedConfirmed;
+                            }
                             return (false, null);
+                        }
                         dirtyGoal = refreshed;
                         dirtyVoiceGen = refreshed.VoiceGeneration ?? dirtyVoiceGen;
+                        if (dirtyGoal.SpeechConfirmed)
+                        {
+                            lock (_turnControlGate)
+                            {
+                                if (ReferenceEquals(_activeTurn, currentTurn))
+                                    currentTurn.SpeechConfirmedForDispatchedGoal = priorDispatchedConfirmed;
+                            }
+                        }
                     }
 
                     if (!dirtyGoal.SpeechConfirmed &&
@@ -3819,6 +3848,8 @@ public sealed partial class AgentSession : IDisposable
                     nextLivePictureTime = freshFrame.CapturedAtMonotonic;
                     queuedDirtyGoalForNextStep = dirtyGoal;
                     queuedDirtyGoalVoiceGen = dirtyVoiceGen;
+                    queuedDirtyWasMidTurnContinuation = isMidTurnContinuation;
+                    queuedDirtyPriorDispatchedConfirmed = priorDispatchedConfirmed;
                     nextUserText = $"[Updated goal]\n{dirtyGoal.Goal}";
                     isContinuation = true;
                     if (step + 1 >= maxSteps && maxSteps < int.MaxValue)
@@ -3902,19 +3933,34 @@ public sealed partial class AgentSession : IDisposable
                             currentTurn.PhysicalInput?.FinishPicture(stepGeneration, committed: false);
                             return BuildInterruptedReport(currentTurn, stepsExecuted, totalToolCalls, turnStopwatch.ElapsedMilliseconds);
                         }
-                        // PR #196 R1 P1#7: Re-verify dirty plan revision immediately before StreamTurnAsync so a
-                        // partial discarded by voice.barge_in_ignored between capture and send is NEVER sent to the LLM!
+                        // PR #196 R1/R2 P1#7: Re-verify dirty plan revision immediately before StreamTurnAsync so a
+                        // partial discarded by voice.barge_in_ignored between capture and send is NEVER sent to the LLM;
+                        // if discarded on a mid-turn non-terminal continuation, restore prior confirmed state and continue
+                        // normal observation instead of prematurely completing an unfinished task!
                         if (currentStepDirtyGoalAck is { } pendingDirtyAck &&
                             !_voiceCoordinator.IsPlanRevisionCurrent(currentTurn.Epoch, pendingDirtyAck.PlanRevision))
                         {
                             currentTurn.PhysicalInput?.FinishPicture(stepGeneration, committed: false);
                             if (_voiceCoordinator.PeekDirtyGoalForContinuation(currentTurn.Epoch) is { } refreshedBeforeSend)
                             {
-                                var (reQueued, reTerm) = await PrepareSingleTrackDirtyGoalContinuationAsync(refreshedBeforeSend).ConfigureAwait(false);
+                                var (reQueued, reTerm) = await PrepareSingleTrackDirtyGoalContinuationAsync(
+                                    refreshedBeforeSend,
+                                    isMidTurnContinuation: currentStepDirtyWasMidTurnContinuation).ConfigureAwait(false);
                                 if (reTerm is not null)
                                     return reTerm;
                                 if (reQueued)
                                     continue;
+                            }
+                            lock (_turnControlGate)
+                            {
+                                if (ReferenceEquals(_activeTurn, currentTurn))
+                                    currentTurn.SpeechConfirmedForDispatchedGoal = currentStepDirtyPriorDispatchedConfirmed;
+                            }
+                            if (currentStepDirtyWasMidTurnContinuation)
+                            {
+                                nextUserText = string.Empty;
+                                isContinuation = true;
+                                continue;
                             }
                             return CompleteTurn(
                                 currentTurn,
@@ -7362,7 +7408,7 @@ public sealed partial class AgentSession : IDisposable
                     if (!IsVoiceMutedNow &&
                         _voiceCoordinator.PeekDirtyGoalForContinuation(currentTurn.Epoch) is { } coalescedDirty)
                     {
-                        var (queued, failReport) = await PrepareSingleTrackDirtyGoalContinuationAsync(coalescedDirty).ConfigureAwait(false);
+                        var (queued, failReport) = await PrepareSingleTrackDirtyGoalContinuationAsync(coalescedDirty, isMidTurnContinuation: true).ConfigureAwait(false);
                         if (failReport is not null)
                             return failReport;
                         if (queued)
@@ -7375,7 +7421,7 @@ public sealed partial class AgentSession : IDisposable
                 if (!IsVoiceMutedNow &&
                     _voiceCoordinator.PeekDirtyGoalForContinuation(currentTurn.Epoch) is { } midTurnDirty)
                 {
-                    var (queued, failReport) = await PrepareSingleTrackDirtyGoalContinuationAsync(midTurnDirty).ConfigureAwait(false);
+                    var (queued, failReport) = await PrepareSingleTrackDirtyGoalContinuationAsync(midTurnDirty, isMidTurnContinuation: true).ConfigureAwait(false);
                     if (failReport is not null)
                         return failReport;
                     if (queued)
@@ -7521,7 +7567,7 @@ public sealed partial class AgentSession : IDisposable
                             turnCt).ConfigureAwait(false);
                     }
 
-                    if (postEnterScreenRevoked)
+                    if (postEnterScreenRevoked || !IsScreenAccessStillValid(settleAccessRev))
                     {
                         settledFrame = new CapturedFrame(0, DateTimeOffset.UtcNow, [], 0, 0, default, 0, 0, string.Empty, string.Empty);
                         changed = false;
@@ -7529,10 +7575,11 @@ public sealed partial class AgentSession : IDisposable
                     }
                     else if (requiresFreshObservation)
                     {
+                        using var freshCapCts = CancellationTokenSource.CreateLinkedTokenSource(turnCt, settleRevokeCt);
                         try
                         {
                             settledFrame = await _desktop
-                                .CaptureAfterInputAsync(turnCt)
+                                .CaptureAfterInputAsync(freshCapCts.Token)
                                 .ConfigureAwait(false);
                         }
                         catch (OperationCanceledException) when (turnCt.IsCancellationRequested)
@@ -7548,11 +7595,25 @@ public sealed partial class AgentSession : IDisposable
                     }
                     else if (postEnterSettled || reviewBoundary || rejectedText || motion is not null)
                     {
-                        settledFrame = await _desktop
-                            .CaptureScreenAsync(highDetail: false, roiOnFullImage: null, turnCt)
-                            .ConfigureAwait(false);
-                        changed = true;
-                        settled = motion?.Reason != MotionStabilizationReason.Capped;
+                        using var settleCapCts = CancellationTokenSource.CreateLinkedTokenSource(turnCt, settleRevokeCt);
+                        try
+                        {
+                            settledFrame = await _desktop
+                                .CaptureScreenAsync(highDetail: false, roiOnFullImage: null, settleCapCts.Token)
+                                .ConfigureAwait(false);
+                            changed = true;
+                            settled = motion?.Reason != MotionStabilizationReason.Capped;
+                        }
+                        catch (OperationCanceledException) when (turnCt.IsCancellationRequested)
+                        {
+                            return BuildInterruptedReport(currentTurn, stepsExecuted, totalToolCalls, turnStopwatch.ElapsedMilliseconds);
+                        }
+                        catch (OperationCanceledException) when (!IsScreenAccessStillValid(settleAccessRev))
+                        {
+                            settledFrame = new CapturedFrame(0, DateTimeOffset.UtcNow, [], 0, 0, default, 0, 0, string.Empty, string.Empty);
+                            changed = false;
+                            settled = false;
+                        }
                     }
                     else if (activeFrame is not null)
                     {

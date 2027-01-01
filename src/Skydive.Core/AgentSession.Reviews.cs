@@ -217,11 +217,14 @@ public sealed partial class AgentSession
                     status = ActionReviewStatus.Invalidated;
                 }
 
-                // PR #196 R1 P1#4: Enforce identical live FocusMatches + non-drifted focus checks on voice
-                // continuation outcomes so a mid-hide app/focus switch fails closed cleanly!
+                // PR #196 R1/R2: Enforce identical live FocusMatches, non-drifted focus, active Review instance,
+                // non-invalidated lifecycle flag, and voice-generation ownership on voice continuation outcomes!
                 bool fromVoiceFinal = pending.ResolvedFromVoiceFinal &&
                     status is ActionReviewStatus.Cancelled or ActionReviewStatus.Invalidated &&
                     !observedInvalidation &&
+                    !pending.Invalidated &&
+                    ReferenceEquals(turn.Review, pending) &&
+                    Volatile.Read(ref _voiceSessionGeneration) == pending.VoiceGeneration &&
                     !stepCt.IsCancellationRequested &&
                     OwnsPlanLocked() &&
                     FocusMatches(focus) &&

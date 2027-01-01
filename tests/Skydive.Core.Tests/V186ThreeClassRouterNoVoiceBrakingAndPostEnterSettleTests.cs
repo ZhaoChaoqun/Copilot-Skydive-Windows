@@ -252,6 +252,27 @@ internal static class V186ThreeClassRouterNoVoiceBrakingAndPostEnterSettleTests
 
             check(cancelSurvivedHideDeadlineAndMidTurnVoice && focusDriftFailedClosed && meetingConfirmOk,
                 $"v1.86 R1 P1#3/#4/#5/#6: hide-deadline cancel+mid-turn voice ({cancelSurvivedHideDeadlineAndMidTurnVoice}), focus-drift fail-closed ({focusDriftFailedClosed}), MeetingAssist bound confirm ({meetingConfirmOk})");
+
+            // (e) Codex R2 P1#2/#4: Voice mute during HideAsync after voice correction MUST fail closed (Interrupted, 0 round-2 calls)!
+            var muteHideGate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var muteHideEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var muteHost = new DelayHideReviewHost(hideDelayMs: 0, onHideEntered: muteHideEntered, hideGate: muteHideGate);
+            var muteDesktop = new V186Desktop { ReviewHost = muteHost };
+            var muteModel = new ScriptedTurnModel(
+                (_, _) => Task.FromResult("confirm 15000 20,20\n"),
+                (_, _) => Task.FromResult("done\n"));
+            using var muteSession = CreateSession(muteModel, muteDesktop);
+            muteSession.OnVoiceSessionStarted();
+            Task<AgentTurnReport> muteTurn = muteSession.SubmitTurnAsync("Mute during hide", fromVoice: false);
+            _ = await WaitForReviewAsync(muteSession).ConfigureAwait(false);
+            muteSession.OnVoiceSpeechStarted("uMuteHide");
+            _ = await muteSession.HandleVoiceFinalTranscriptAsync("改成发给李四", near, "uMuteHide").ConfigureAwait(false);
+            await muteHideEntered.Task.WaitAsync(TimeSpan.FromSeconds(2)).ConfigureAwait(false);
+            muteSession.OnVoiceMutedChanged(true);
+            muteHideGate.TrySetResult();
+            AgentTurnReport muteRep = await muteTurn.WaitAsync(TimeSpan.FromSeconds(3)).ConfigureAwait(false);
+            check(muteRep.Interrupted && muteModel.Requests.Count == 1,
+                $"v1.86 R2 P1#2/#4: muting voice during HideAsync fails closed instead of continuing with wiped plan (interrupted={muteRep.Interrupted}, calls={muteModel.Requests.Count})");
         }
     }
 
