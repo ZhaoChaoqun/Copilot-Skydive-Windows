@@ -307,7 +307,7 @@ public sealed partial class PersistentVoiceClient : IDisposable
     private CancellationTokenSource? _activeRunCts;
     private Task? _backgroundRunTask;
     private VoiceOutbox? _activeOutbox;
-    private readonly List<(Guid Token, int Bytes, double EnqueuedAt)> _pendingDirectHandshakeAudio = [];
+    private readonly List<(Guid Token, int Bytes, double EnqueuedAt, ulong ClearEpoch, int MuteEpoch)> _pendingDirectHandshakeAudio = [];
     private VoiceHandshakeTelemetry? _lastHandshakeTelemetry;
 
     public bool EmitsConnectedTelemetry => true;
@@ -1220,7 +1220,7 @@ public sealed partial class PersistentVoiceClient : IDisposable
                             {
                                 Guid tok = Guid.NewGuid();
                                 directPendingAudioToken = tok;
-                                _pendingDirectHandshakeAudio.Add((tok, pendingBytes, now));
+                                _pendingDirectHandshakeAudio.Add((tok, pendingBytes, now, startClearEpoch, Volatile.Read(ref _muteEpoch)));
                             }
                         }
                     }
@@ -1303,7 +1303,8 @@ public sealed partial class PersistentVoiceClient : IDisposable
                         }
                         if (neededWakeConnect || socketMissingNow)
                         {
-                            string directTrigger = neededWakeConnect || Volatile.Read(ref _connectCount) > 0
+                            string directTrigger = ConnectionState == VoiceConnectionState.Hibernating ||
+                                                   Volatile.Read(ref _connectCount) > 0
                                 ? "dormant_wake"
                                 : "first_audio";
                             try
@@ -1382,6 +1383,13 @@ public sealed partial class PersistentVoiceClient : IDisposable
                             EmitDiscards(appendErrDiscards);
                         }
                         throw;
+                    }
+
+                    if (directPendingAudioToken is { } sentTok)
+                    {
+                        directPendingAudioToken = null;
+                        lock (_stateLock)
+                            _pendingDirectHandshakeAudio.RemoveAll(e => e.Token == sentTok);
                     }
 
                     if (abortedByClearOrGen)
@@ -1578,6 +1586,7 @@ public sealed partial class PersistentVoiceClient : IDisposable
                     }
                     if (directPendingAudioToken is { } pendingTok)
                     {
+                        directPendingAudioToken = null;
                         lock (_stateLock)
                             _pendingDirectHandshakeAudio.RemoveAll(e => e.Token == pendingTok);
                     }
@@ -1852,6 +1861,7 @@ public sealed partial class PersistentVoiceClient : IDisposable
         lock (_stateLock)
         {
             unchecked { _audioBufferClearEpoch++; }
+            _pendingDirectHandshakeAudio.Clear();
             ResetManualAudioLocked();
             _hybridVad?.Reset();
             if (_activeOutbox is { } outbox)
@@ -2250,9 +2260,13 @@ public sealed partial class PersistentVoiceClient : IDisposable
         catch (Exception ex)
         {
             runFaulted = true;
-            // PR #195: Prevent an in-flight handshake from publishing Ready after WASAPI/audio failure
-            // BEFORE notifying Faulted on the host.
-            Interlocked.Exchange(ref _stopped, 1);
+            // PR #195 R1 P1#2: Atomically revoke active ownership under _stateLock BEFORE cancelling runCts
+            // and notifying Faulted so an in-flight handshake can never publish Ready after WASAPI/audio failure.
+            lock (_stateLock)
+            {
+                Interlocked.Exchange(ref _stopped, 1);
+                _activeConnectionGeneration = null;
+            }
             try { runCts.Cancel(); } catch { /* ignore */ }
             Faulted?.Invoke(ex);
             throw;
@@ -2304,13 +2318,13 @@ public sealed partial class PersistentVoiceClient : IDisposable
 
     public async Task StopAsync()
     {
-        Interlocked.Exchange(ref _stopped, 1);
-
         CancellationTokenSource? cts;
         Task? bgTask;
         Task<bool>? wakeTask;
         lock (_stateLock)
         {
+            Interlocked.Exchange(ref _stopped, 1);
+            _activeConnectionGeneration = null;
             CancelSocketDormancyTimerLocked();
             CancelKeepalivePingLoopLocked();
             cts = _activeRunCts;
@@ -3212,7 +3226,10 @@ public sealed partial class PersistentVoiceClient : IDisposable
             List<CancellationTokenSource>? staleReconnectCancels = null;
             lock (_stateLock)
             {
-                if (Volatile.Read(ref _stopped) != 0 || Volatile.Read(ref _disposed) != 0)
+                if (Volatile.Read(ref _stopped) != 0 ||
+                    Volatile.Read(ref _disposed) != 0 ||
+                    ct.IsCancellationRequested ||
+                    _activeRunCts is { IsCancellationRequested: true })
                 {
                     stoppedBeforePublish = true;
                 }
@@ -3248,45 +3265,58 @@ public sealed partial class PersistentVoiceClient : IDisposable
                 out VoiceHandshakeTelemetry? publishedHandshake);
             if (wonReady)
             {
-                if (publishedHandshake is { } hs)
+                TouchActivity();
+                try
                 {
-                    _telemetry.RecordEvent("transcription.connected", 0, new Dictionary<string, object?>
+                    if (publishedHandshake is { } hs)
                     {
-                        ["model"] = hs.Model,
-                        ["vad"] = hs.Vad,
-                        ["connect_trigger"] = hs.ConnectTrigger,
-                        ["auth_ms"] = hs.AuthMs,
-                        ["ws_open_ms"] = hs.WsOpenMs,
-                        ["session_updated_ms"] = hs.SessionUpdatedMs,
-                        ["buffered_pcm_ms"] = hs.BufferedPcmMs,
-                        ["oldest_pcm_age_ms"] = hs.OldestPcmAgeMs,
-                        ["connection_generation"] = hs.ConnectionGeneration
-                    });
+                        try
+                        {
+                            _telemetry.RecordEvent("transcription.connected", 0, new Dictionary<string, object?>
+                            {
+                                ["model"] = hs.Model,
+                                ["vad"] = hs.Vad,
+                                ["connect_trigger"] = hs.ConnectTrigger,
+                                ["auth_ms"] = hs.AuthMs,
+                                ["ws_open_ms"] = hs.WsOpenMs,
+                                ["session_updated_ms"] = hs.SessionUpdatedMs,
+                                ["buffered_pcm_ms"] = hs.BufferedPcmMs,
+                                ["oldest_pcm_age_ms"] = hs.OldestPcmAgeMs,
+                                ["connection_generation"] = hs.ConnectionGeneration
+                            });
+                        }
+                        catch
+                        {
+                            // PR #195 R1 P1#3: Telemetry sink failures must never abort live ASR receive/keepalive loop initialization.
+                        }
+                    }
+                    if (Volatile.Read(ref _stopped) == 0 && !ct.IsCancellationRequested)
+                        TranscriptionConnected?.Invoke(_speechModel, ActiveVadMode);
                 }
-                if (Volatile.Read(ref _stopped) == 0 && !ct.IsCancellationRequested)
-                    TranscriptionConnected?.Invoke(_speechModel, ActiveVadMode);
-            }
-            TouchActivity();
-            bool shouldStartLoops;
-            lock (_stateLock)
-            {
-                shouldStartLoops = _socketGeneration == generation &&
-                                   _activeConnectionGeneration == wsGeneration &&
-                                   ReferenceEquals(_socket, socket) &&
-                                   ConnectionState == VoiceConnectionState.Ready &&
-                                   !socketToken.IsCancellationRequested;
-            }
-            if (shouldStartLoops)
-            {
-                Task receiveTask = Task.Run(() => ReceiveLoopAsync(socket, generation, wsGeneration, socketToken), CancellationToken.None);
-                lock (_stateLock)
+                finally
                 {
-                    if (_socketGeneration == generation && _activeConnectionGeneration == wsGeneration &&
-                        ReferenceEquals(_socket, socket) && ConnectionState == VoiceConnectionState.Ready)
+                    bool shouldStartLoops;
+                    lock (_stateLock)
                     {
-                        _receiveTask = receiveTask;
-                        ScheduleSocketDormancyTimerLocked();
-                        StartKeepalivePingLoopLocked(generation, wsGeneration);
+                        shouldStartLoops = _socketGeneration == generation &&
+                                           _activeConnectionGeneration == wsGeneration &&
+                                           ReferenceEquals(_socket, socket) &&
+                                           ConnectionState == VoiceConnectionState.Ready &&
+                                           !socketToken.IsCancellationRequested;
+                    }
+                    if (shouldStartLoops)
+                    {
+                        Task receiveTask = Task.Run(() => ReceiveLoopAsync(socket, generation, wsGeneration, socketToken), CancellationToken.None);
+                        lock (_stateLock)
+                        {
+                            if (_socketGeneration == generation && _activeConnectionGeneration == wsGeneration &&
+                                ReferenceEquals(_socket, socket) && ConnectionState == VoiceConnectionState.Ready)
+                            {
+                                _receiveTask = receiveTask;
+                                ScheduleSocketDormancyTimerLocked();
+                                StartKeepalivePingLoopLocked(generation, wsGeneration);
+                            }
+                        }
                     }
                 }
             }
@@ -4674,6 +4704,7 @@ public sealed partial class PersistentVoiceClient : IDisposable
             Volatile.Write(ref _muted, 1);
             Interlocked.Increment(ref _muteEpoch);
             unchecked { _audioBufferClearEpoch++; }
+            _pendingDirectHandshakeAudio.Clear();
             ResetManualAudioLocked();
             ClearPreRollLocked();
             _hybridVad?.Reset();
@@ -4761,6 +4792,7 @@ public sealed partial class PersistentVoiceClient : IDisposable
         lock (_stateLock)
         {
             ClearPreRollLocked();
+            _pendingDirectHandshakeAudio.Clear();
             if (_activeOutbox is { } outbox)
             {
                 DiscardUnsentLocked(outbox, reason, ref discards);
@@ -7001,17 +7033,23 @@ public sealed partial class PersistentVoiceClient : IDisposable
         int prev;
         publishedHandshake = null;
         List<(string Uid, SpeechDiscardReason Reason)>? startupDiscards = null;
+        // PR #195 R1 P1#2: Sample _nowProvider() BEFORE acquiring _stateLock so no external delegate executes
+        // inside the critical section and revocation/Ready commit remain strictly atomic under _stateLock.
+        double now = state == VoiceConnectionState.Ready ? _nowProvider() : 0.0;
         lock (_stateLock)
         {
             if (expectedConnection.HasValue && expectedConnection != _connectionGeneration)
                 return false;
             if (expectedConnection.HasValue && state == VoiceConnectionState.Ready &&
-                (_activeConnectionGeneration != expectedConnection || Volatile.Read(ref _stopped) != 0 || Volatile.Read(ref _disposed) != 0))
+                (_activeConnectionGeneration != expectedConnection ||
+                 Volatile.Read(ref _stopped) != 0 ||
+                 Volatile.Read(ref _disposed) != 0 ||
+                 _activeRunCts is { IsCancellationRequested: true } ||
+                 (handshakeMetrics.HasValue && _socket is null)))
                 return false;
             if (closedGeneration.HasValue && (_socketGeneration != closedGeneration.Value + 1 ||
                 _socket is not null || ConnectionState == VoiceConnectionState.Connecting))
                 return false;
-            double now = _nowProvider();
             if (_activeOutbox is { } activeBox && state == VoiceConnectionState.Ready)
                 DiscardExpiredLocked(activeBox, now, HandshakeTimeout.TotalSeconds, ref startupDiscards);
             if (_activeOutbox is { Starting: true } startup &&
@@ -7036,14 +7074,22 @@ public sealed partial class PersistentVoiceClient : IDisposable
                     if (outboxOldest.HasValue && (!oldestEnqueuedAt.HasValue || outboxOldest.Value < oldestEnqueuedAt.Value))
                         oldestEnqueuedAt = outboxOldest.Value;
                 }
-                for (int i = 0; i < _pendingDirectHandshakeAudio.Count; i++)
+                int currentMuteEpoch = Volatile.Read(ref _muteEpoch);
+                if (!Muted)
                 {
-                    var entry = _pendingDirectHandshakeAudio[i];
-                    if (entry.Bytes <= 0)
-                        continue;
-                    totalBufferedBytes += entry.Bytes;
-                    if (entry.EnqueuedAt > 0.0 && (!oldestEnqueuedAt.HasValue || entry.EnqueuedAt < oldestEnqueuedAt.Value))
-                        oldestEnqueuedAt = entry.EnqueuedAt;
+                    for (int i = 0; i < _pendingDirectHandshakeAudio.Count; i++)
+                    {
+                        var entry = _pendingDirectHandshakeAudio[i];
+                        if (entry.Bytes <= 0 ||
+                            entry.ClearEpoch != _audioBufferClearEpoch ||
+                            entry.MuteEpoch != currentMuteEpoch)
+                        {
+                            continue;
+                        }
+                        totalBufferedBytes += entry.Bytes;
+                        if (!oldestEnqueuedAt.HasValue || entry.EnqueuedAt < oldestEnqueuedAt.Value)
+                            oldestEnqueuedAt = entry.EnqueuedAt;
+                    }
                 }
 
                 double bytesPerMs = SampleRate * sizeof(short) / 1000.0;
@@ -7112,7 +7158,7 @@ public sealed partial class PersistentVoiceClient : IDisposable
         double? EndpointLatencyMs = null,
         ResidualClear? Clear = null,
         double CreatedAt = 0.0,
-        double EnqueuedAt = 0.0);
+        double? EnqueuedAt = null);
 
     private sealed record CommittedTurnContext(
         string UtteranceId,

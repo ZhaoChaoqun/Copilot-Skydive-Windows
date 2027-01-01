@@ -123,9 +123,9 @@ public sealed partial class PersistentVoiceClient
                 if (cmd.Payload is not { Length: > 0 } payload)
                     continue;
                 totalBytes += payload.Length;
-                double ts = cmd.EnqueuedAt > 0.0 ? cmd.EnqueuedAt : cmd.CreatedAt;
-                if (ts > 0.0 && (!oldest.HasValue || ts < oldest.Value))
-                    oldest = ts;
+                double? ts = cmd.EnqueuedAt ?? (cmd.CreatedAt > 0.0 ? cmd.CreatedAt : null);
+                if (ts.HasValue && (!oldest.HasValue || ts.Value < oldest.Value))
+                    oldest = ts.Value;
             }
             return (totalBytes, oldest);
         }

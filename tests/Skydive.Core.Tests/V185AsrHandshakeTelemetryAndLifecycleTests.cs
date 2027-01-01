@@ -11,9 +11,11 @@ internal static class V185AsrHandshakeTelemetryAndLifecycleTests
     {
         await TestDeterministicHandshakeStageBreakdownAndVoiceResumeAsync(check);
         await TestBufferedPcmDepthOldestAgeAndFirstAudioTriggerAsync(check);
+        await TestZeroOriginClockPreservesOldestPcmAgeAsync(check);
         await TestProactiveWakeDormantWakeAndStopPrivacyBaselineAsync(check);
         await TestStallRecoveryReasonPropagatesToConnectTriggerAsync(check);
-        await TestHybridPendingDirectAudioAccountingAndCleanupAsync(check);
+        await TestHybridPendingDirectAudioAccountingClearAndCleanupAsync(check);
+        await TestTelemetryExceptionDoesNotSkipReceiveLoopInitAsync(check);
         await TestHandshakeFailureFactoryThrowAndWasapiFaultLifecycleHardeningAsync(check);
     }
 
@@ -185,6 +187,51 @@ internal static class V185AsrHandshakeTelemetryAndLifecycleTests
             $"v1.85 #195: first_audio samples 24kHz buffered_pcm_ms/oldest_pcm_age_ms accurately (hs={hs}) and excludes expired utterances before sampling (hs2={hs2})");
     }
 
+    private static async Task TestZeroOriginClockPreservesOldestPcmAgeAsync(Action<bool, string> check)
+    {
+        // Codex R1 P2#1: injected clock starting at 0.0 MUST NOT treat timestamp 0.0 as missing!
+        double now = 0.0;
+        var telemetry = new CapturingTelemetrySink();
+        var connectEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseConnect = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var detector = new ScriptedAcousticDetector();
+
+        using var client = new PersistentVoiceClient(
+            socketFactory: () => new StagedHandshakeSocket(
+                onConnectAsync: async ct =>
+                {
+                    connectEntered.TrySetResult();
+                    await releaseConnect.Task.WaitAsync(ct);
+                    now += 0.250;
+                }),
+            turnDetector: detector,
+            connectOnStart: false,
+            telemetry: telemetry,
+            nowProvider: () => now)
+        {
+            IdleDormancyTimeout = Timeout.InfiniteTimeSpan
+        };
+
+        var ch = Channel.CreateUnbounded<byte[]>();
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        Task run = client.RunAsync(ch.Reader.ReadAllAsync(cts.Token), cts.Token);
+
+        await ch.Writer.WriteAsync(CreateLoudChunk40ms(), cts.Token);
+        await connectEntered.Task.WaitAsync(TimeSpan.FromSeconds(2));
+        releaseConnect.TrySetResult();
+        await WaitUntilAsync(() => client.ConnectionState == VoiceConnectionState.Ready && telemetry.GetEvents("transcription.connected").Length == 1);
+
+        var hs = client.LastHandshakeTelemetry;
+        bool zeroOriginAccurate = hs is not null && hs.BufferedPcmMs == 20.0 && hs.OldestPcmAgeMs == 250.0;
+
+        ch.Writer.TryComplete();
+        await client.StopAsync();
+        await run;
+
+        check(zeroOriginAccurate,
+            $"v1.85 #195 R1 P2#1: injected clock starting at t=0.0 preserves oldest_pcm_age_ms (hs={hs})");
+    }
+
     private static async Task TestProactiveWakeDormantWakeAndStopPrivacyBaselineAsync(Action<bool, string> check)
     {
         var telemetry = new CapturingTelemetrySink();
@@ -285,19 +332,19 @@ internal static class V185AsrHandshakeTelemetryAndLifecycleTests
             $"v1.85 #195: unacknowledged commit timeout propagates exact connect_trigger (actual={recoveryTrigger}, count={connectedEvents.Length}, sockets={socketsCreated})");
     }
 
-    private static async Task TestHybridPendingDirectAudioAccountingAndCleanupAsync(Action<bool, string> check)
+    private static async Task TestHybridPendingDirectAudioAccountingClearAndCleanupAsync(Action<bool, string> check)
     {
+        // 1) Real HybridPredictorLiveMode (turnPredictor != null) cold start MUST tag "first_audio" (NOT "dormant_wake"),
+        //    count _pendingDirectHandshakeAudio accurately, and clear entries after send!
         double now = 300.0;
         var telemetry = new CapturingTelemetrySink();
         var connectEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var releaseConnect = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
 
-        // HybridVadConfiguration.Default: write loud frames until speech onset triggers direct live send + EnsureConnectedAsync.
-        var vadConfig = HybridVadConfiguration.Default;
-
         using var client = new PersistentVoiceClient(
-            vadConfiguration: vadConfig,
+            vadConfiguration: HybridVadConfiguration.Default,
             turnDetectionMode: AzureTurnDetectionMode.ClientEnergyVad,
+            turnPredictor: new AlwaysEndTurnPredictor(),
             telemetry: telemetry,
             nowProvider: () => now,
             socketFactory: () => new StagedHandshakeSocket(
@@ -332,7 +379,6 @@ internal static class V185AsrHandshakeTelemetryAndLifecycleTests
             firstHs.BufferedPcmMs >= 40.0 &&
             firstHs.OldestPcmAgeMs == 300.0;
 
-        // Release direct pending entry and verify a later proactive wake sees 0.0 buffered (no leaked entry)!
         for (int i = 0; i < 30; i++)
             await ch.Writer.WriteAsync(new byte[PersistentVoiceClient.ChunkBytes40ms], cts.Token);
         await WaitUntilAsync(() => client.ConnectionState == VoiceConnectionState.Hibernating, timeoutMs: 3000);
@@ -351,8 +397,92 @@ internal static class V185AsrHandshakeTelemetryAndLifecycleTests
         await client.StopAsync();
         await run;
 
-        check(hybridCounted && cleanedUp,
-            $"v1.85 #195: hybrid mode samples _pendingDirectHandshakeAudio accurately (first={firstHs}) and clears entries on exit (second={secondHs})");
+        // 2) Codex R1 P1#5: ClearAudioBufferAsync() during an in-flight Hybrid handshake invalidates pending direct audio
+        //    so Ready snapshot reports 0.0 buffered_pcm_ms and 0.0 oldest_pcm_age_ms!
+        double now2 = 400.0;
+        var telemetry2 = new CapturingTelemetrySink();
+        var connectEntered2 = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseConnect2 = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        using var client2 = new PersistentVoiceClient(
+            vadConfiguration: HybridVadConfiguration.Default,
+            turnDetectionMode: AzureTurnDetectionMode.ClientEnergyVad,
+            turnPredictor: new AlwaysEndTurnPredictor(),
+            telemetry: telemetry2,
+            nowProvider: () => now2,
+            socketFactory: () => new StagedHandshakeSocket(
+                onConnectAsync: async ct =>
+                {
+                    connectEntered2.TrySetResult();
+                    await releaseConnect2.Task.WaitAsync(ct);
+                    now2 += 0.250;
+                },
+                autoAckAndCompleteCommits: true),
+            connectOnStart: false)
+        {
+            IdleDormancyTimeout = Timeout.InfiniteTimeSpan
+        };
+
+        var ch2 = Channel.CreateUnbounded<byte[]>();
+        using var cts2 = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        Task run2 = client2.RunAsync(ch2.Reader.ReadAllAsync(cts2.Token), cts2.Token);
+
+        for (int i = 0; i < 6 && !connectEntered2.Task.IsCompleted; i++)
+            await ch2.Writer.WriteAsync(CreateLoudChunk40ms(), cts2.Token);
+        await connectEntered2.Task.WaitAsync(TimeSpan.FromSeconds(2));
+
+        await client2.ClearAudioBufferAsync();
+        releaseConnect2.TrySetResult();
+        await WaitUntilAsync(() => client2.ConnectionState == VoiceConnectionState.Ready && telemetry2.GetEvents("transcription.connected").Length == 1);
+
+        var clearedHs = client2.LastHandshakeTelemetry;
+        bool clearedExcluded =
+            clearedHs is not null &&
+            clearedHs.ConnectTrigger == "first_audio" &&
+            clearedHs.BufferedPcmMs == 0.0 &&
+            clearedHs.OldestPcmAgeMs == 0.0;
+
+        ch2.Writer.TryComplete();
+        await client2.StopAsync();
+        await run2;
+
+        check(hybridCounted && cleanedUp && clearedExcluded,
+            $"v1.85 #195 R1 P1#4/#5: real HybridPredictorLiveMode tags first_audio (first={firstHs}), cleans up (second={secondHs}), and excludes cleared audio (cleared={clearedHs})");
+    }
+
+    private static async Task TestTelemetryExceptionDoesNotSkipReceiveLoopInitAsync(Action<bool, string> check)
+    {
+        // Codex R1 P1#3: Throwing ITelemetrySink on transcription.connected MUST NOT skip ReceiveLoopAsync initialization!
+        var throwingTelemetry = new ThrowingConnectedTelemetrySink();
+        var completedTcs = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        using var client = new PersistentVoiceClient(
+            socketFactory: () => new StagedHandshakeSocket(autoAckAndCompleteCommits: true),
+            connectOnStart: true,
+            telemetry: throwingTelemetry)
+        {
+            IdleDormancyTimeout = Timeout.InfiniteTimeSpan
+        };
+
+        client.CompletedTranscriptReceived += (_, text, _) => completedTcs.TrySetResult(text);
+
+        var ch = Channel.CreateUnbounded<byte[]>();
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        Task run = client.RunAsync(ch.Reader.ReadAllAsync(cts.Token), cts.Token);
+
+        await WaitUntilAsync(() => client.ConnectionState == VoiceConnectionState.Ready);
+        for (int i = 0; i < 15; i++)
+            await ch.Writer.WriteAsync(CreateLoudChunk40ms(), cts.Token);
+        for (int i = 0; i < 30; i++)
+            await ch.Writer.WriteAsync(new byte[PersistentVoiceClient.ChunkBytes40ms], cts.Token);
+
+        string received = await completedTcs.Task.WaitAsync(TimeSpan.FromSeconds(3));
+        ch.Writer.TryComplete();
+        await client.StopAsync();
+        await run;
+
+        check(throwingTelemetry.ThrewCount == 1 && received == "ok",
+            $"v1.85 #195 R1 P1#3: throwing transcription.connected telemetry still starts ReceiveLoopAsync and receives Final (threw={throwingTelemetry.ThrewCount}, received={received})");
     }
 
     private static async Task TestHandshakeFailureFactoryThrowAndWasapiFaultLifecycleHardeningAsync(Action<bool, string> check)
@@ -461,6 +591,74 @@ internal static class V185AsrHandshakeTelemetryAndLifecycleTests
             check(blockedReadyOnFault,
                 $"v1.85 #195: WASAPI startup fault blocks late Ready/transcription.connected publication before notifying Faulted (threw={threw}, faulted={faultedObserved}, ready={sawReadyAfterFault}, events={telemetry2.GetEvents("transcription.connected").Length})");
         }
+
+        // 3) Codex R1 P1#2: Even when _nowProvider() blocks right before SetConnectionState(Ready) acquires _stateLock
+        //    and WASAPI faults during that pause, revocation inside _stateLock MUST prevent writing Ready or LastHandshakeTelemetry!
+        var telemetry3 = new CapturingTelemetrySink();
+        int nowCalls = 0;
+        var readyNowBlocked = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseReadyNow = new ManualResetEventSlim(false);
+        bool sawReady3 = false;
+
+        using (var client3 = new PersistentVoiceClient(
+            socketFactory: () => new StagedHandshakeSocket(
+                onConnectAsync: async ct => await Task.Yield()),
+            connectOnStart: true,
+            telemetry: telemetry3,
+            nowProvider: () =>
+            {
+                // Call 1: connectStart, Call 2: authEnd, Call 3: sessionCreatedAt, Call 4: sessionUpdatedAt,
+                // Call 5: SetConnectionState(Ready) now sample right before lock(_stateLock)!
+                int c = Interlocked.Increment(ref nowCalls);
+                if (c == 5)
+                {
+                    readyNowBlocked.TrySetResult();
+                    releaseReadyNow.Wait(TimeSpan.FromSeconds(3));
+                }
+                return 100.0 + c * 0.01;
+            })
+        {
+            IdleDormancyTimeout = Timeout.InfiniteTimeSpan
+        })
+        {
+            client3.ConnectionStateChanged += s => { if (s == VoiceConnectionState.Ready) sawReady3 = true; };
+            client3.Faulted += _ => releaseReadyNow.Set();
+
+            async IAsyncEnumerable<byte[]> FaultAfterNowBlockedAsync([EnumeratorCancellation] CancellationToken ct)
+            {
+                await readyNowBlocked.Task.WaitAsync(ct);
+                throw new InvalidOperationException("WASAPI fault while SetConnectionState(Ready) paused in _nowProvider");
+#pragma warning disable CS0162
+                yield break;
+#pragma warning restore CS0162
+            }
+
+            using var cts3 = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+            bool threw3 = false;
+            try
+            {
+                await client3.RunAsync(FaultAfterNowBlockedAsync(cts3.Token), cts3.Token);
+            }
+            catch (InvalidOperationException)
+            {
+                threw3 = true;
+            }
+            finally
+            {
+                releaseReadyNow.Set();
+            }
+
+            await Task.Delay(50);
+            bool atomicBlocked =
+                threw3 &&
+                !sawReady3 &&
+                client3.ConnectionState != VoiceConnectionState.Ready &&
+                client3.LastHandshakeTelemetry is null &&
+                telemetry3.GetEvents("transcription.connected").Length == 0;
+
+            check(atomicBlocked,
+                $"v1.85 #195 R1 P1#2: atomic _stateLock revocation prevents late Ready/LastHandshakeTelemetry even when _nowProvider blocks (threw={threw3}, ready={sawReady3}, hs={client3.LastHandshakeTelemetry})");
+        }
     }
 
     private static byte[] CreateLoudChunk40ms()
@@ -478,8 +676,37 @@ internal static class V185AsrHandshakeTelemetryAndLifecycleTests
     private static async Task WaitUntilAsync(Func<bool> cond, int timeoutMs = 3000)
     {
         var sw = System.Diagnostics.Stopwatch.StartNew();
-        while (!cond() && sw.ElapsedMilliseconds < timeoutMs)
+        while (!cond())
+        {
+            if (sw.ElapsedMilliseconds >= timeoutMs)
+                throw new TimeoutException($"Condition did not become true within {timeoutMs}ms.");
             await Task.Delay(10);
+        }
+    }
+
+    private sealed class AlwaysEndTurnPredictor : IAcousticTurnPredictor
+    {
+        public TurnPredictionResult? PredictEndOfTurn(ReadOnlySpan<byte> pcm24kMono) =>
+            new(Probability: 0.95, InferenceMs: 1.0);
+    }
+
+    private sealed class ThrowingConnectedTelemetrySink : ITelemetrySink
+    {
+        private int _threwCount;
+        public int ThrewCount => Volatile.Read(ref _threwCount);
+        public string? TelemetryDirectory => null;
+
+        public void RecordEvent(string eventName, int turnId, IReadOnlyDictionary<string, object?>? fields = null)
+        {
+            if (eventName == "transcription.connected")
+            {
+                Interlocked.Increment(ref _threwCount);
+                throw new IOException("simulated telemetry disk write failure");
+            }
+        }
+
+        public string? SaveFrame(int turn, int step, string tag, byte[] jpeg) => null;
+        public string? GenerateHtmlReport() => null;
     }
 
     private sealed class CapturingTelemetrySink : ITelemetrySink

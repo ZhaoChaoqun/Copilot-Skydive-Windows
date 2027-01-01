@@ -976,20 +976,26 @@ public sealed class DesktopAgentHost : IDisposable
         if (PushToTalkEnabled && (!_desktopAgentMode || _registeredHotKeys?.VoiceToggle.Registered != true))
             throw new AssistantException("按住说话需要桌面 Agent 模式和 Ctrl+Alt+Space。请解除快捷键冲突并重启，或改用文字。");
 
-        // PR #33 Issue #28: serialize StartVoiceAsync after any pending StopVoiceAsync teardown and gate via monotonic generation.
+        // PR #33 Issue #28 + PR #195 R1 P1#1: Atomically check active state, claim monotonic generation,
+        // and snapshot the pending stop barrier under the SAME _sync lock so concurrent StartVoiceAsync
+        // callers can NEVER overwrite an active client or orphan a capturing audio loop.
         long generation;
-        if (requiredGeneration is { } expectedGen)
-        {
-            if (!_voiceForwardingGate.TryBeginStartIfMatching(expectedGen, out generation))
-                return;
-        }
-        else
-        {
-            generation = _voiceForwardingGate.BeginStart();
-        }
         Task pendingStop;
         lock (_sync)
+        {
+            if (_disposed || _voiceActive || _voiceClient != null)
+                return;
+            if (requiredGeneration is { } expectedGen)
+            {
+                if (!_voiceForwardingGate.TryBeginStartIfMatching(expectedGen, out generation))
+                    return;
+            }
+            else
+            {
+                generation = _voiceForwardingGate.BeginStart();
+            }
             pendingStop = _stopVoiceTask;
+        }
         try { await pendingStop.ConfigureAwait(false); } catch { }
         if (_disposed || !_voiceForwardingGate.IsCurrent(generation))
             return;
@@ -1354,7 +1360,7 @@ public sealed class DesktopAgentHost : IDisposable
 
         lock (_sync)
         {
-            if (!_voiceForwardingGate.IsCurrent(generation) || _disposed)
+            if (!_voiceForwardingGate.IsCurrent(generation) || _disposed || _voiceActive || _voiceClient != null)
             {
                 cts.Dispose();
                 voice.Dispose();
